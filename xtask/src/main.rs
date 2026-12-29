@@ -22,7 +22,7 @@ Usage: cargo xtask <task> [options]  (from the repository root)
   image             Build samples and replace the selected QCOW2 disk
   run               Build and boot, creating the disk only if missing
   debug             As run, pausing at startup for GDB on localhost:1234
-  test-run          As run with test_jump.S in place of the Rust kernel
+  test-run          As run with tools/test_jump.S in place of the Rust kernel
   clean-app         Clean the sample binaries and their Cargo artifacts
   clean             Clean Cargo and generated files, retaining disk images
 
@@ -221,7 +221,7 @@ impl Options {
                     self.efi("build")?;
                     self.run(
                         Command::new("gcc")
-                            .arg(setting("TEST_KERNEL", "test_jump.S"))
+                            .arg(setting("TEST_KERNEL", "tools/test_jump.S"))
                             .args(["-no-pie", "-nostartfiles", "-o"])
                             .arg(self.boot_dir().join("kernel.img")),
                     )?;

@@ -1,0 +1,182 @@
+# Developing NeoOS
+
+Start with the [quick start](../README.md#boot-in-qemu). Run host commands
+from the repository root. `cargo x` is an alias for `cargo xtask`.
+
+## Build and boot
+
+The [toolchain file](../rust-toolchain.toml) pins the compiler and targets.
+Rustup, a native compiler and linker, and NASM are enough to build the
+loader, kernel and embedded init. The disk image also needs musl, BusyBox
+and filesystem tools. Use `cargo x setup --dry-run` to inspect the planned
+install commands. On macOS, setup uses Homebrew and image creation uses
+`hdiutil`. Apple Silicon is untested.
+
+| Task | Command |
+| --- | --- |
+| Stage the UEFI loader, kernel and boot configuration | `cargo kbuild --release` |
+| Stage programs with a local static x86-64 BusyBox | `BUSYBOX=/path/to/busybox cargo x samples` |
+| Require an existing disk | `cargo krun --release --reuse-disk` |
+| Use a separate work directory | `cargo krun --release --work-dir /tmp/neoos-dev` |
+| Run without KVM or networking | `cargo krun --release --tcg --no-net` |
+| Build the loader with a minimal assembly payload | `cargo x test-run` |
+| Check dependencies for an SFS image | `cargo x setup --fs sfs --check` |
+| Boot SFS on a separate disk | `cargo krun --release --fs sfs --disk sfs.img` |
+
+Set `UEFI` to override the firmware path. `MUSL_CC` and `MUSL_LIBC` select
+the musl compiler and Linux loader. Append `--dry-run` to inspect a command.
+The Makefile targets and `python3 x.py` delegate to xtask.
+
+**Back up the stopped VM's QCOW2 disk before replacing it.** The default
+work directory is `test`. A normal run refreshes the boot files in
+`esp/efi/boot` and keeps the selected disk. `cargo x image` replaces that
+disk, including its guest files. `disk.img.backup` is the original raw
+image. Use a new disk name to pick up updated sample programs.
+
+## Init and the console
+
+The default `boot.cfg` starts `/init` as PID 1. The kernel build embeds this
+small Rust userspace program so existing disks can boot it without an image
+rebuild. To boot a different executable from disk, set `first_proc` and
+`args` in `boot.cfg`.
+
+On each boot, init installs any missing BusyBox applets on uninitialized
+images and runs `/etc/init.d/rcS` with BusyBox ash if the file exists. The
+script runs once, before the interactive shell starts. Put long-running
+services in the background or the console will wait for them to exit.
+Older disks may need `mkdir -p /etc/init.d` before creating the script.
+
+* `exit` or Ctrl+D in the top-level shell starts a fresh shell. Init restores
+  the terminal settings and reaps orphaned processes.
+* Use `poweroff` or `halt` for a clean QEMU shutdown and `reboot` to restart
+  the guest. These BusyBox commands signal PID 1, which asks the kernel to
+  stop other processes and sync the filesystems before the power transition.
+  The power controls target QEMU PC and Q35. Ctrl+] then x exits QEMU
+  directly and skips guest shutdown.
+
+## Networking
+
+Linux defaults to QEMU user networking. The guest uses `192.168.179.233`
+and the host gateway is `192.168.179.1`. For the TCP regression test, run
+`cargo krun --release --forward 18080:8080`, start `/bin/tcp` in the guest
+and send `printf ping | nc -w 3 127.0.0.1 18080` from the host. Expect
+`pong`. Choose an unused host port if QEMU rejects the forwarding rule.
+
+Use `--tap` only with a preconfigured `tap0` accessible to the QEMU user.
+Port forwarding requires user networking. See the [TCP notes](zh/tcp-review.md)
+and [sample programs](../sample_programs/README.md) for more tests.
+
+## Logging and terminal controls
+
+QEMU uses COM1 for the interactive console and COM2 for kernel messages and
+panic traces. Run `tail -f test/kernel.log` on the host, adapting the path
+for `--work-dir`. On Unix, xtask also sends terminal size changes to the
+guest. Run `stty size` in the guest to check the dimensions.
+
+QEMU records device diagnostics in `qemu.log` in the same directory. OVMF
+may probe the TPM at `0xFED40000` before the bootloader starts, even when
+no TPM is configured. QEMU startup errors still go to the terminal.
+
+Use Home, End, Delete or Ctrl+A/E to edit commands in ash. Ctrl+U clears
+the line, Ctrl+W removes a word and Ctrl+L redraws the screen. Ctrl+C
+interrupts the foreground job. Ctrl+Z suspends it. Use `jobs`, `bg` and
+`fg` to manage suspended jobs. Ctrl+D on an empty line sends EOF.
+Press **Ctrl+] then x** to exit QEMU or **Ctrl+] then c** for its monitor.
+
+## Debugging with GDB
+
+To start QEMU paused with a GDB server on the loopback interface, run
+
+```sh
+cargo kdebug --reuse-disk --log-level debug
+```
+
+In a second terminal, connect GDB to QEMU and load the kernel symbols.
+
+```sh
+gdb target/x86_64-unknown-none/debug/kernel -ex 'target remote :1234'
+```
+
+## Memory and filesystem counters
+
+Use `free -h` to inspect memory managed by the physical frame allocator.
+The total excludes firmware and boot reservations. `MemAvailable` counts
+immediately free frames. Swap and reclaimable cache are currently zero.
+
+Use `df -h /` for the root volume and `df -a` to include virtual filesystems.
+On a default APFS image, available space is limited by the size of one
+checkpoint region. The space reserved for the next copy explains the gap
+between total, used and available. Pending writes count toward used space.
+Metadata sizes reflect the latest checkpoint. APFS has no fixed inode table,
+so `df -i` estimates remaining inodes at one per available block.
+
+## APFS persistence on Linux
+
+Linux image creation uses `mkapfs` or `mkfs.apfs` from apfsprogs.
+By default, xtask places a ustar archive after the APFS container. The
+kernel imports it until the first native checkpoint. Set `NEOOS_APFS_MOUNT=1`
+to populate the volume using a writable host APFS driver and `sudo mount`.
+
+NeoOS reads APFS volumes with 4096-byte blocks. The default `apfs_write`
+feature uses a 1 GiB redo log after the Linux xtask boot archive. It accepts
+the current `NEOLOG01` label and older `NEOTAR01` images with a ustar
+archive followed by exactly 1 GiB of space. Plain volumes without a
+reservation keep changes in memory and report unsupported sync after edits.
+
+NeoOS flushes each record before publishing a checksummed log header.
+On the default Linux image, `sync`, `fsync` and `fdatasync` also commit a
+native APFS checkpoint when there are pending changes. At 75% log usage
+the next mutation attempts a checkpoint automatically. NeoOS writes a
+complete copy of the files and trees to a separate region, flushes it,
+publishes the new container superblock in the checkpoint ring, then
+flushes it before reusing log space. The layout follows the
+[Apple File System Reference](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf).
+On restart, NeoOS loads the latest valid checkpoint and replays only
+records for that transaction. Native APFS tools see the last checkpoint.
+Log reuse does not shrink the QCOW2 file.
+
+Native commits currently support the default 400 MiB Linux `mkapfs`
+single-volume layout, starting from an empty volume or a previous NeoOS
+checkpoint. The two alternating regions each hold about 159 MiB including
+metadata. Sparse files count at full size. Oversized trees, unsupported
+layouts and incompatible filename folding keep their changes in the log.
+An unlinked file held open defers reclamation until a subsequent sync after
+close. A full log returns `ENOSPC`. Check `kernel.log` for replay, commit
+and deferral messages. Back up the stopped VM's QCOW2 disk before upgrading.
+Older kernels cannot replay the new log format after a native commit.
+
+Try `echo saved > /note` and `sync` in the guest, then use `poweroff` and repeat
+the same `cargo krun` command. Run `cat /note` to verify the saved data.
+
+To mount APFS read-only, disable the default features and select
+`multiprocessor,sfs,mount_apfs,raw_socket` along with the platform features.
+Run the APFS data and B-tree tests on the host from the repository root.
+
+```sh
+cargo test --manifest-path tools/Cargo.toml -p apfs-tests
+```
+
+To include mount, replay and checkpoint fault tests on Linux, create a disposable raw
+image with `mkapfs` from `apfsprogs`. The tests open the image read-only.
+
+```sh
+export NEOOS_APFS_IMAGE="$(mktemp)"
+truncate -s 128M "$NEOOS_APFS_IMAGE"
+mkapfs -L untitled "$NEOOS_APFS_IMAGE"
+cargo test --manifest-path tools/Cargo.toml -p apfs-tests -- --include-ignored
+cargo test --manifest-path tools/Cargo.toml -p apfs-tests --no-default-features -- --include-ignored
+apfsck "$NEOOS_APFS_IMAGE"
+```
+
+## Regression tests
+
+```sh
+cargo test --manifest-path xtask/Cargo.toml
+cargo test --manifest-path tools/Cargo.toml --workspace
+cargo kcheck --tcg
+cargo kcheck --fs sfs
+```
+
+On a fresh image, run `/bin/init_test`, `/bin/pipe_test` and `/bin/sysinfo`
+inside the guest. For terminal, signal, TCP and persistence checks, follow
+the [guest test guide](../sample_programs/README.md).
