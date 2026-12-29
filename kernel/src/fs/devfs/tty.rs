@@ -16,6 +16,9 @@ use crate::{
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
+mod pty;
+pub use pty::{open, Pty, Session};
+
 lazy_static! {
     pub static ref TTY: Arc<TtyInode> = Arc::new(TtyInode::new());
 }
@@ -166,6 +169,12 @@ const MAX_INPUT: usize = 65536;
 struct Input {
     termios: Termios,
     foreground: u64,
+    sid: u64,
+    locked: bool,
+    hung_up: bool,
+    slaves: usize,
+    opened: bool,
+    output: VecDeque<u8>,
     size: Winsize,
     resize: [u8; 10],
     resize_pos: usize,
@@ -446,12 +455,14 @@ struct ReadTimer {
 
 pub struct TtyInode {
     input: Mutex<Input>,
+    number: Option<usize>,
 }
 
 impl TtyInode {
     pub fn new() -> Self {
         Self {
             input: Mutex::new(Input::default()),
+            number: None,
         }
     }
 
@@ -466,7 +477,6 @@ impl TtyInode {
         let len = match cmd {
             TCGETS | TCSETS | TCSETSW | TCSETSF => size_of::<Termios>(),
             TIOCGWINSZ | TIOCSWINSZ => size_of::<Winsize>(),
-            TIOCGPGRP | TIOCSPGRP => size_of::<i32>(),
             _ => return Err(Errno::ENOTTY),
         };
         if addr == 0 || addr.checked_add(len as u64).is_none() {
@@ -474,7 +484,7 @@ impl TtyInode {
         }
         let thread = current()?;
         let vm = thread.vm.lock();
-        if matches!(cmd, TCGETS | TIOCGWINSZ | TIOCGPGRP) {
+        if matches!(cmd, TCGETS | TIOCGWINSZ) {
             vm.get_mut_slice::<u8>(addr, len)
                 .map_err(|_| Errno::EFAULT)?;
         } else {
@@ -494,6 +504,12 @@ impl TtyInode {
             return Ok(());
         }
         let thread = current()?;
+        {
+            let process = thread.parent.lock();
+            if process.detached || process.session.id != self.input.lock().sid {
+                return Ok(());
+            }
+        }
         let sig = if read {
             Signal::SIGTTIN
         } else {
@@ -507,7 +523,7 @@ impl TtyInode {
                     process.actions[sig as usize].sa_handler == SIG_IGN,
                 )
             };
-            if group == self.foreground() {
+            if self.foreground() == 0 || group == self.foreground() {
                 return Ok(());
             }
             if ignored || thread.inner.lock().sigmask.contains(sig as usize) {
@@ -558,6 +574,7 @@ impl TtyInode {
 
     // No printing or process table locks in the hardware interrupt path.
     pub fn service(&self) {
+        pty::service_hangups();
         let mut input = self.input.lock();
         if !input.requested_size {
             input.requested_size = true;
@@ -586,13 +603,17 @@ impl TtyInode {
             return Ok(0);
         }
         let mut timer = ReadTimer::default();
+        let mut data = alloc::vec![0; buf.len().min(MAX_CANON)];
         loop {
             self.check_job(true, None).await?;
             // Finish echoing a complete line before returning it to cat.
             let (n, echo) = {
                 let mut input = self.input.lock();
+                if input.hung_up {
+                    return Ok(0);
+                }
                 (
-                    input.read(buf, nonblock, &mut timer),
+                    input.read(&mut data, nonblock, &mut timer),
                     core::mem::take(&mut input.echo),
                 )
             };
@@ -600,6 +621,7 @@ impl TtyInode {
                 write_serial(0, &echo);
             }
             if let Some(n) = n {
+                buf[..n].copy_from_slice(&data[..n]);
                 return Ok(n);
             }
             if nonblock {
@@ -649,24 +671,6 @@ impl INode for TtyInode {
                 Ok(0)
             }
 
-            TIOCSPGRP => {
-                let pid = unsafe { (data as *const i32).read_unaligned() };
-                if pid <= 0 || search_by_group_id(pid as u64).is_empty() {
-                    return Err(FsError::InvalidParam);
-                }
-                self.set_foreground(pid as u64);
-
-                Ok(0)
-            }
-
-            TIOCGPGRP => {
-                let ptr = data as *mut i32;
-                unsafe {
-                    ptr.write_unaligned(self.input.lock().foreground as i32);
-                }
-
-                Ok(0)
-            }
             _ => Err(FsError::IOCTLError), // No such command.
         }
     }

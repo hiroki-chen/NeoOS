@@ -16,6 +16,26 @@ use crate::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Both Linux random sources are ready before the first user process.
+/// GRND_INSECURE is accepted but still gets the same strong bytes.
+pub fn sys_getrandom(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    const NONBLOCK: u32 = 1;
+    const RANDOM: u32 = 2;
+    const INSECURE: u32 = 4;
+    let flags = args[2] as u32;
+    if flags & !(NONBLOCK | RANDOM | INSECURE) != 0
+        || flags & (RANDOM | INSECURE) == (RANDOM | INSECURE)
+    {
+        return Err(Errno::EINVAL);
+    }
+
+    // Short reads bound work between scheduling points for large requests.
+    let len = (args[1] as usize).min(32 * 1024);
+    let buf = thread.vm.lock().get_mut_slice::<u8>(args[0], len)?;
+    crate::random::fill(buf);
+    Ok(len)
+}
+
 const ARCH_SET_GS: u64 = 0x1001;
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
@@ -40,6 +60,7 @@ pub fn sys_arch_prctl(
     let vm = thread.vm.lock();
 
     match code {
+        ARCH_SET_FS | ARCH_SET_GS if addr >= crate::arch::USER_MEM_TOP => Err(Errno::EPERM),
         ARCH_SET_FS => {
             ctx.get_user_context().regs.fs = addr;
             Ok(0)
@@ -192,7 +213,11 @@ pub fn sys_clock_gettime(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    let time = clock_now(syscall_registers[0])?;
+    let time = match syscall_registers[0] {
+        // CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID.
+        2 | 3 => thread.parent.lock().cpu.current().total(),
+        id => clock_now(id)?,
+    };
     unsafe {
         thread
             .vm

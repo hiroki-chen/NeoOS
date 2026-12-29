@@ -190,7 +190,7 @@ pub struct Timeval {
     pub tv_usec: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[repr(C)]
 pub struct Timespec {
     /// Seconds
@@ -225,6 +225,7 @@ bitflags! {
     pub struct PollEvents: u16 {
         /// There is data to read.
         const IN = 0x0001;
+        const PRI = 0x0002;
         /// Writing is now possible, though a write larger than the available space in a socket or pipe will still block.
         const OUT = 0x0004;
         /// Error condition (return only)
@@ -461,7 +462,7 @@ pub struct StatFs {
 
 const _: () = assert!(core::mem::size_of::<StatFs>() == 120);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 /// Struct representing file status information, as returned by the `newfstatat()` system call.
 #[repr(C)]
 pub struct Stat {
@@ -546,6 +547,19 @@ pub fn to_stat_mode(metadata: &Metadata) -> u32 {
 
     let mode = StatMode::from_bits_truncate(metadata.mode as u32);
     (type_ | mode).bits
+}
+
+impl Stat {
+    pub fn socket(inode: usize) -> Self {
+        Self {
+            st_dev: 6,
+            st_ino: inode as u64,
+            st_mode: StatMode::SOCKET.bits() | 0o777,
+            st_nlink: 1,
+            st_blksize: 4096,
+            ..Self::default()
+        }
+    }
 }
 
 impl From<Metadata> for Stat {

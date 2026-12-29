@@ -12,7 +12,7 @@ pub const BOOTSEG: u16 = 0x07C0;
 /// historical load address >> 4
 pub const SYSSEG: u16 = 0x1000;
 /// The current version.
-pub const KERN_VERSION: u8 = 0x01;
+pub const KERN_VERSION: u8 = 0x02;
 
 /// The boot header. See linux/arch/x86/boot/header.S
 /// Will be linked against the assembly code.
@@ -51,6 +51,8 @@ pub struct Header {
     pub args: *const u8,
     /// The length of the arguments.
     pub args_len: u64,
+    /// Physical address of 32 bytes from EFI_RNG_PROTOCOL, or zero if unavailable.
+    pub rng_seed: u64,
 }
 
 /// Graphic informations for printing to the console.

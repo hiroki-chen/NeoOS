@@ -20,6 +20,10 @@ Run `/bin/sysinfo` to check the memory and filesystem counters used by
 BusyBox `free -h` and `df -h`. The test opens a demand-paged path, reads
 proc files in seven-byte chunks and compares `statfs` with `fstatfs`.
 
+Run `/bin/security_test` in the guest to check I/O privileges, fault delivery,
+`getrandom`, the random character devices and ELF `AT_RANDOM`. The test
+expects two child processes to receive SIGSEGV on denied port reads.
+
 Run `/bin/init_test` to check orphan adoption and zombie reaping by PID 1.
 Run `echo $$ $PPID` in the top-level shell, type `exit`, then repeat the
 command. The shell PID should change and its parent should remain 1.
@@ -27,6 +31,18 @@ command. The shell PID should change and its parent should remain 1.
 Run `/bin/pipe_test` to check anonymous pipes, descriptor flags, blocking
 writes, EOF and SIGPIPE. In the shell, `yes | head -n 3` should print three
 lines and return to the prompt.
+
+Run `/bin/pty_test` to create independent pseudoterminals, attach a session,
+and start an interactive BusyBox ash using `forkpty`. It checks canonical
+and raw input, Ctrl+C, window changes, hangup and cleanup of devpts nodes.
+
+Run `/bin/ipc_test` for UNIX socket pairs, descriptor duplication, half-close,
+`select`, `pselect` and `ppoll`. It also checks that signal masks are restored
+when a pending signal interrupts a wait.
+
+Run `time /bin/usage_test` to check CPU time across sleep, fork, wait and
+reaping. Running `time` alone should print BusyBox usage and return status 1.
+The test also touches the tail of a partially requested mmap page.
 
 Run `/bin/tty_test` in the foreground. Type `x` at the first prompt and
 `xyz` at the second without pressing Enter. It checks terminal resizing,

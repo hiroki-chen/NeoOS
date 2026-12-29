@@ -205,7 +205,7 @@ pub struct IntelEthernetController {
 impl IntelEthernetController {
     pub fn new(irq: Option<u8>, header: usize, size: usize, name: String) -> Self {
         let mut config = Config::new();
-        config.random_seed = 0xdeadbeef;
+        config.random_seed = crate::random::next_u64();
         config
             .hardware_addr
             .replace(HardwareAddress::Ethernet(MacAddress::from_bytes(

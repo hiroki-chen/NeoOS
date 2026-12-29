@@ -8,10 +8,9 @@ use smoltcp::wire::IpProtocol;
 
 use crate::{
     arch::{interrupt::SYSCALL_REGS_NUM, io::IoVec},
-    dummy_impl,
     error::{Errno, KResult},
     fs::file::FileObject,
-    net::{RawSocket, Shutdown, Socket, TcpStream, UdpStream},
+    net::{unix::UnixSocket, RawSocket, Shutdown, Socket, TcpStream, UdpStream},
     process::thread::{Thread, ThreadContext},
     sys::{IpProto, MsgHdr, SockAddr, SocketOptions, SocketType, AF_INET, AF_UNIX},
 };
@@ -37,11 +36,11 @@ fn address(thread: &Arc<Thread>, ptr: u64, len: u64) -> KResult<SocketAddr> {
 }
 
 fn output(thread: &Arc<Thread>, ptr: u64, len: u64, bytes: &[u8], full_len: bool) -> KResult<()> {
-    let vm = thread.vm.lock();
-    let len = vm.get_mut_ptr::<u32>(len)?;
+    let len = thread.vm.lock().get_mut_ptr::<u32>(len)?;
     let n = bytes.len().min(unsafe { len.read()? } as usize);
     if n != 0 {
-        vm.get_mut_slice::<u8>(ptr, n)?.copy_from_slice(&bytes[..n]);
+        let dst = thread.vm.lock().get_mut_slice::<u8>(ptr, n)?;
+        dst.copy_from_slice(&bytes[..n]);
     }
     unsafe { len.write(if full_len { bytes.len() } else { n } as u32) }
 }
@@ -80,7 +79,8 @@ pub fn sys_socket(
     let ipproto_type = IpProto::from((protocol & 0xff) as u8);
 
     let mut socket: Box<dyn Socket> = match domain {
-        AF_INET | AF_UNIX => match socket_type {
+        AF_UNIX => return Err(Errno::EAFNOSUPPORT),
+        AF_INET => match socket_type {
             SocketType::SockStream => Box::new(TcpStream::new()),
             SocketType::SockDgram => Box::new(UdpStream::new()),
             SocketType::SockRaw => Box::new(RawSocket::new(IpProtocol::from(ipproto_type as u8))),
@@ -194,19 +194,37 @@ pub fn sys_setsockopt(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> K
 }
 
 pub fn sys_getsockopt(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
-    let bytes = socket(thread, r[0])?.getsockopt(SocketOptions::from(r[2]))?;
+    let s = socket(thread, r[0])?;
+    let bytes = if let Some(local) = s.as_any_ref().downcast_ref::<UnixSocket>() {
+        if r[1] != 1 {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        match r[2] {
+            3 => local.kind().to_ne_bytes().to_vec(),      // SO_TYPE
+            39 => (AF_UNIX as i32).to_ne_bytes().to_vec(), // SO_DOMAIN
+            _ => s.getsockopt(SocketOptions::from(r[2]))?,
+        }
+    } else {
+        s.getsockopt(SocketOptions::from(r[2]))?
+    };
     output(thread, r[3], r[4], &bytes, false).map(|_| 0)
 }
 
 pub fn sys_getpeername(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
-    let addr = socket(thread, r[0])?.peer_addr().ok_or(Errno::ENOTCONN)?;
+    let s = socket(thread, r[0])?;
+    if s.ty() == crate::net::SocketType::Unix {
+        return output(thread, r[1], r[2], &(AF_UNIX as u16).to_ne_bytes(), true).map(|_| 0);
+    }
+    let addr = s.peer_addr().ok_or(Errno::ENOTCONN)?;
     put_addr(thread, r[1], r[2], addr).map(|_| 0)
 }
 
 pub fn sys_getsockname(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
-    let addr = socket(thread, r[0])?
-        .addr()
-        .unwrap_or((Ipv4Addr::UNSPECIFIED, 0).into());
+    let s = socket(thread, r[0])?;
+    if s.ty() == crate::net::SocketType::Unix {
+        return output(thread, r[1], r[2], &(AF_UNIX as u16).to_ne_bytes(), true).map(|_| 0);
+    }
+    let addr = s.addr().unwrap_or((Ipv4Addr::UNSPECIFIED, 0).into());
     put_addr(thread, r[1], r[2], addr).map(|_| 0)
 }
 
@@ -223,7 +241,7 @@ pub async fn sys_sendto(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) ->
         } else {
             thread.vm.lock().get_slice::<u8>(r[1], r[2] as usize)?
         };
-        s.write(data, dst)
+        write_socket(&*s, data, dst, r[3])
     })
     .await
 }
@@ -236,19 +254,25 @@ pub async fn sys_recvfrom(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) 
         } else {
             thread.vm.lock().get_mut_slice::<u8>(r[1], r[2] as usize)?
         };
+        if let Some(local) = s.as_any_ref().downcast_ref::<UnixSocket>() {
+            return local.receive(buf, r[3]).map(|n| (n, None));
+        }
         s.read(buf)
     })
     .await?;
     if r[4] != 0 {
-        if let Some(addr) = peer {
+        if s.ty() == crate::net::SocketType::Unix {
+            super::write_user_record(thread, r[5], 0u32)?;
+        } else if let Some(addr) = peer {
             put_addr(thread, r[4], r[5], addr)?;
         }
     }
     Ok(n)
 }
 
-fn message(thread: &Arc<Thread>, ptr: u64) -> KResult<(u64, u64, u64, usize)> {
-    let msg = unsafe { thread.vm.lock().get_ptr::<MsgHdr>(ptr)?.read()? };
+fn message(thread: &Arc<Thread>, ptr: u64) -> KResult<(u64, u64, u64, usize, u64)> {
+    let ptr = thread.vm.lock().get_ptr::<MsgHdr>(ptr)?;
+    let msg = unsafe { ptr.read()? };
     if msg.msg_iovlen > 1024 {
         return Err(Errno::EINVAL);
     }
@@ -257,24 +281,29 @@ fn message(thread: &Arc<Thread>, ptr: u64) -> KResult<(u64, u64, u64, usize)> {
         msg.msg_namelen as u64,
         msg.msg_iov as u64,
         msg.msg_iovlen as usize,
+        msg.msg_controllen,
     ))
 }
 
 pub async fn sys_sendmsg(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
     let s = socket(thread, r[0])?;
-    let (ptr, len, iov, count) = message(thread, r[1])?;
+    let (ptr, len, iov, count, ancillary) = message(thread, r[1])?;
+    if ancillary != 0 && s.ty() == crate::net::SocketType::Unix {
+        // Never report successful descriptor passing if SCM_RIGHTS was ignored.
+        return Err(Errno::EOPNOTSUPP);
+    }
     let dst = if ptr == 0 {
         None
     } else {
         Some(address(thread, ptr, len)?)
     };
     let data = IoVec::get_all_iovecs(thread, iov as _, count)?.concat();
-    retry(&*s, r[2], true, || s.write(&data, dst)).await
+    retry(&*s, r[2], true, || write_socket(&*s, &data, dst, r[2])).await
 }
 
 pub async fn sys_recvmsg(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
     let s = socket(thread, r[0])?;
-    let (ptr, _, iov, count) = message(thread, r[1])?;
+    let (ptr, _, iov, count, _) = message(thread, r[1])?;
     if count == 0 {
         return Ok(0);
     }
@@ -284,8 +313,21 @@ pub async fn sys_recvmsg(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -
         .get_slice::<IoVec>(iov, count)?
         .iter()
         .fold(0usize, |n, v| n.saturating_add(v.iov_len));
-    let mut buf = alloc::vec![0;cap.min(crate::net::RECVBUF_LEN)];
-    let (n, peer) = retry(&*s, r[2], false, || s.read(&mut buf)).await?;
+    let local = s.as_any_ref().downcast_ref::<UnixSocket>();
+    let limit = if local.is_some() {
+        crate::net::unix::CAPACITY
+    } else {
+        crate::net::RECVBUF_LEN
+    };
+    let mut buf = alloc::vec![0;cap.min(limit)];
+    const MSG_TRUNC: u64 = 0x20;
+    let (n, peer) = retry(&*s, r[2], false, || {
+        if let Some(local) = local {
+            return local.receive(&mut buf, r[2] | MSG_TRUNC).map(|n| (n, None));
+        }
+        s.read(&mut buf)
+    })
+    .await?;
     if ptr != 0 {
         if let Some(addr) = peer {
             put_addr(
@@ -298,8 +340,65 @@ pub async fn sys_recvmsg(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -
     }
     let header = &mut thread.vm.lock().get_mut_slice::<MsgHdr>(r[1], 1)?[0];
     header.msg_controllen = 0;
-    header.msg_flags = 0;
-    IoVec::write_all_iovecs(thread, iov as _, count, &buf[..n])
+    if local.is_some() {
+        header.msg_namelen = 0;
+    }
+    header.msg_flags = if n > buf.len() { MSG_TRUNC as u32 } else { 0 };
+    let copied = IoVec::write_all_iovecs(thread, iov as _, count, &buf[..n.min(buf.len())])?;
+    Ok(if r[2] & MSG_TRUNC != 0 { n } else { copied })
 }
 
-dummy_impl!(sys_socketpair, Err(Errno::EACCES));
+pub(crate) fn write_socket(
+    socket: &dyn Socket,
+    data: &[u8],
+    dst: Option<SocketAddr>,
+    flags: u64,
+) -> KResult<usize> {
+    const MSG_NOSIGNAL: u64 = 0x4000;
+    let result = socket.write(data, dst);
+    if result == Err(Errno::EPIPE) && flags & MSG_NOSIGNAL == 0 {
+        use crate::signal::{send_signal, SigInfo, Signal};
+        let thread = crate::process::thread::current()?;
+        send_signal(
+            thread.parent.clone(),
+            thread.id as i64,
+            SigInfo::new(Signal::SIGPIPE as i32, 0),
+        );
+    }
+    result
+}
+
+pub fn sys_socketpair(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
+    const NONBLOCK: u32 = 0x800;
+    const CLOEXEC: u32 = 0x80000;
+    if r[0] != AF_UNIX {
+        return Err(Errno::EAFNOSUPPORT);
+    }
+    if r[2] != 0 {
+        return Err(Errno::EPROTONOSUPPORT);
+    }
+    let flags = r[1] as u32;
+    if flags & !(NONBLOCK | CLOEXEC | 15) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let kind = flags & 15;
+    if !matches!(kind, 1 | 2 | 5) {
+        return Err(Errno::ESOCKTNOSUPPORT);
+    }
+    let inode = crate::fs::INODE_COUNT.fetch_add(2, core::sync::atomic::Ordering::Relaxed);
+    let ends = UnixSocket::pair(
+        kind,
+        flags & NONBLOCK != 0,
+        flags & CLOEXEC != 0,
+        inode as usize,
+    );
+    let mut process = thread.parent.lock();
+    let fds = super::pair_fds(&process, thread, r[3])?;
+    for (mut end, fd) in ends.into_iter().zip(fds) {
+        end.set_fd(fd);
+        process
+            .opened_files
+            .insert(fd, FileObject::Socket(Box::new(end)));
+    }
+    Ok(0)
+}

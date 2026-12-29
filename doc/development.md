@@ -33,6 +33,22 @@ work directory is `test`. A normal run refreshes the boot files in
 disk, including its guest files. `disk.img.backup` is the original raw
 image. Use a new disk name to pick up updated sample programs.
 
+## Boot entropy
+
+The loader requests 32 bytes from the UEFI RNG protocol. The QEMU command
+includes `virtio-rng-pci` even without networking. If the firmware source
+is unavailable or returns a repeated word, the kernel tries RDSEED and
+then RDRAND with bounded retries. Without a usable seed, boot stops before
+networking and init. Check COM1 for the error and `kernel.log` for the
+selected source. Use a fresh boot when cloning a VM, since a live memory
+snapshot also copies the generator state.
+
+The kernel uses RustCrypto ChaCha20Rng for `getrandom(2)`, the read-only
+`/dev/random` and `/dev/urandom` devices, ELF `AT_RANDOM` and the network
+interface seed. The generator gets its entropy at boot and replaces its
+master key on each request. Applications should handle short reads from
+`getrandom` for requests larger than 32 KiB.
+
 ## Init and the console
 
 The default `boot.cfg` starts `/init` as PID 1. The kernel build embeds this
@@ -53,6 +69,28 @@ Older disks may need `mkdir -p /etc/init.d` before creating the script.
   stop other processes and sync the filesystems before the power transition.
   The power controls target QEMU PC and Q35. Ctrl+] then x exits QEMU
   directly and skips guest shutdown.
+
+## Pseudoterminals and local IPC
+
+Opening `/dev/ptmx` allocates a locked slave under `/dev/pts`. Use musl
+`openpty` or `forkpty` to open the pair. Each pair has separate termios,
+window size, input and output queues. A session created by `setsid` starts
+without a controlling terminal. The session leader can acquire a free
+slave with `TIOCSCTTY`. Opening `/dev/tty` follows the caller's controlling
+terminal. The last master close removes the node and queues a hangup for
+its foreground process group.
+
+`select`, `pselect6` and `ppoll` share descriptor readiness with `poll`.
+`socketpair(AF_UNIX, ...)` supports unnamed stream, datagram and sequenced
+packet pairs. Pathname sockets and descriptor passing are unsupported.
+
+## Process time
+
+`wait4`, `getrusage`, `times` and the CPU clocks use the calibrated x86
+timestamp counter. Only time spent running a task contributes to its CPU
+time. The kernel accounts for reaped descendants once. Each process has
+one thread, so process and thread CPU clocks currently agree. Resource
+counters other than CPU time are returned as zero.
 
 ## Networking
 

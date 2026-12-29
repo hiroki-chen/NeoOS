@@ -53,7 +53,7 @@ use buddy_system_allocator::Heap;
 use x86_64::{PhysAddr, VirtAddr};
 
 pub const USER_STACK_SIZE: usize = 0x0040_0000;
-pub const USER_STACK_START: usize = 0x0000_8000_0000_0000 - USER_STACK_SIZE;
+pub const USER_STACK_START: usize = USER_MEM_TOP as usize - USER_STACK_SIZE;
 pub const HEAP_UNIT: usize = 0x4000;
 pub const BITMAP_SIZE: usize = 256_000_000usize;
 pub const ELF_DEFAULT_ENTRY: u64 = 0x400000;
@@ -517,13 +517,13 @@ pub fn check_within_stack(bp: u64) -> bool {
 /// Checks whether the given memory region is within the kernel memory space.
 #[inline(always)]
 pub fn check_within_kernel(addr: u64, size: usize) -> bool {
-    !(addr < USER_MEM_TOP && (addr + size as u64) < USER_MEM_TOP)
+    addr >= !(USER_MEM_TOP - 1) && addr.checked_add(size as u64).is_some()
 }
 
-/// Checks whether the given memory region is within the user space (0x0 - 0xffff7fffffffffff) below kernel space.
+/// Require a non-null range wholly within the lower canonical half.
 #[inline(always)]
 pub fn check_within_user(addr: u64, size: usize) -> bool {
-    addr < PHYSICAL_MEMORY_START && (addr + size as u64) < PHYSICAL_MEMORY_START
+    addr != 0 && addr < USER_MEM_TOP && size as u64 <= USER_MEM_TOP - addr
 }
 
 /// Copies a buffer from the user space into kernel space. This is useful for kernel modules / drivers.

@@ -55,6 +55,14 @@ pub unsafe extern "C" fn _start(header: *const Header) -> ! {
     }
     kinfo!("initialized kernel page tables");
 
+    // Consume and wipe the loader buffer before reclaiming firmware memory.
+    let firmware_seed = if header.version == boot_header::KERN_VERSION && header.rng_seed != 0 {
+        Some(unsafe { &mut *(phys_to_virt(header.rng_seed) as *mut [u8; 32]) })
+    } else {
+        None
+    };
+    crate::random::init(firmware_seed);
+
     // Print boot header.
     kdebug!("boot header:\n{:#x?}", header);
     // Initialize the memory management (paging).

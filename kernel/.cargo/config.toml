@@ -2,4 +2,5 @@
 target = "x86_64-unknown-none"
 
 [target.x86_64-unknown-none]
-rustflags = ["-C", "force-frame-pointers=yes", "-C", "relocation-model=static", "-g"]
+# Never use SIMD in kernel code, including before FPU initialization.
+rustflags = ["-C", "force-frame-pointers=yes", "-C", "relocation-model=static", "-g", "--cfg", 'chacha20_backend="soft"']

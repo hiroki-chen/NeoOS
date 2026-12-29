@@ -129,6 +129,13 @@ fn mount_root(fs: Arc<dyn FileSystem>, kind: &str, writable: bool) -> Arc<dyn IN
     mount("sys", "sysfs", "ro", proc::SYS_FS.clone());
     mount("dev", "devfs", "rw", devfs::DEV_FS.clone());
     mount("proc", "proc", "ro", proc::PROC_FS.clone());
+    if let Ok(dev) = root.find(true, "dev") {
+        dev.find(false, "pts")
+            .expect("devpts mount point")
+            .mount(devfs::DEV_PTS.clone())
+            .expect("mount devpts");
+        writeln!(table, "devpts /dev/pts devpts rw 0 0").unwrap();
+    }
     MOUNTS.call_once(|| table);
     root
 }

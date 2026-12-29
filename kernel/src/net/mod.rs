@@ -29,6 +29,7 @@ mod raw;
 
 pub mod tcp;
 pub mod udp;
+pub mod unix;
 
 #[cfg(feature = "raw_socket")]
 pub use raw::*;
@@ -89,6 +90,7 @@ pub fn convert_addr(src: &SocketAddrV4) -> IpAddress {
 /// Socket types.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum SocketType {
+    Unix,
     /// A UDP socket.
     Udp,
     /// A TCP socket.

@@ -63,6 +63,9 @@ impl Options {
             "mon:stdio",
             "-echr",
             "29", // Ctrl+] leaves Ctrl+A available to ash.
+            // Supply EFI_RNG_PROTOCOL even on hosts without RDSEED/RDRAND.
+            "-device",
+            "virtio-rng-pci",
             "-smp",
             if self.tcg { "cores=1" } else { "cores=4" },
             "-m",
@@ -265,6 +268,9 @@ mod tests {
             assert!(args.windows(2).any(|pair| pair == ["-D", "qemu.log"]));
             assert!(args.windows(2).any(|pair| pair == ["-d", "guest_errors"]));
             assert!(args.windows(2).any(|pair| pair == ["-serial", "mon:stdio"]));
+            assert!(args
+                .windows(2)
+                .any(|pair| pair == ["-device", "virtio-rng-pci"]));
         }
     }
 

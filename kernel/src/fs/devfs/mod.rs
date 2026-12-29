@@ -22,6 +22,7 @@ use crate::{
 use super::INODE_COUNT;
 
 pub(crate) const DEVICE_ID: usize = 1;
+pub(crate) const DEVPTS_ID: usize = 5;
 
 pub mod null;
 pub mod random;
@@ -30,13 +31,19 @@ pub mod tty;
 pub mod zero;
 
 lazy_static! {
+    pub static ref DEV_PTS: Arc<DeviceFilesystem> = DeviceFilesystem::new(DEVPTS_ID);
     pub static ref DEV_FS: Arc<DeviceFilesystem> = {
-        let fs = DeviceFilesystem::new();
+        let fs = DeviceFilesystem::new(DEVICE_ID);
         let mut devices = Vec::<(String, Arc<dyn INode>)>::new();
         devices.push(("null".into(), Arc::new(NullINode::new())));
         devices.push(("zero".into(), Arc::new(ZeroINode::new())));
-        devices.push(("random".into(), Arc::new(Random::new())));
+        devices.push(("random".into(), Arc::new(Random::new(8))));
+        devices.push(("urandom".into(), Arc::new(Random::new(9))));
         devices.push(("tty".into(), TTY.clone()));
+        devices.push(("ptmx".into(), Arc::new(tty::Pty::Multiplexer)));
+        let pts = DeviceINode::new(DEVICE_ID, Some(Arc::downgrade(&fs.mount_point)));
+        *pts.fs.write() = Arc::downgrade(&fs);
+        devices.push(("pts".into(), pts));
         devices.extend(SerialINode::get_all_device_inodes().into_iter());
 
         fs.add_all_devices(devices);
@@ -52,9 +59,9 @@ pub struct DeviceFilesystem {
 }
 
 impl DeviceFilesystem {
-    pub fn new() -> Arc<Self> {
+    fn new(dev: usize) -> Arc<Self> {
         let fs = Arc::new(Self {
-            mount_point: DeviceINode::new(None),
+            mount_point: DeviceINode::new(dev, None),
         });
         *fs.mount_point.fs.write() = Arc::downgrade(&fs);
         fs
@@ -97,6 +104,8 @@ impl FileSystem for DeviceFilesystem {
 
 /// The INode which is the child of `mount_point`.
 pub struct DeviceINode {
+    dev: usize,
+    this: Weak<DeviceINode>,
     id: u64,
     parent_ptr: Weak<DeviceINode>,
     fs: RwLock<Weak<DeviceFilesystem>>,
@@ -105,11 +114,13 @@ pub struct DeviceINode {
 
 impl DeviceINode {
     /// Creates a new device inode with an opiton of a parent pointer.
-    pub fn new(parent: Option<Weak<DeviceINode>>) -> Arc<Self> {
+    fn new(dev: usize, parent: Option<Weak<DeviceINode>>) -> Arc<Self> {
         let id = INODE_COUNT.fetch_add(1, Ordering::SeqCst);
         let parent_ptr = parent.unwrap_or_default();
 
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            dev,
             id,
             parent_ptr,
             fs: RwLock::new(Weak::default()),
@@ -141,8 +152,12 @@ impl INode for DeviceINode {
 
     fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
         Ok(Metadata {
-            dev: DEVICE_ID,
-            inode: self.id as _,
+            dev: self.dev,
+            inode: if self.dev == DEVPTS_ID {
+                1
+            } else {
+                self.id as _
+            },
             size: self.children.read().len(),
             blk_size: 0,
             blocks: 0,
@@ -160,14 +175,18 @@ impl INode for DeviceINode {
 
     fn find(&self, name: &str) -> rcore_fs::vfs::Result<Arc<dyn INode>> {
         Ok(match name {
-            ".." => self.parent_ptr.upgrade().unwrap(),
-            "." => unsafe { Arc::from_raw(self) },
+            ".." => self
+                .parent_ptr
+                .upgrade()
+                .or_else(|| self.this.upgrade())
+                .ok_or(FsError::EntryNotFound)?,
+            "." => self.this.upgrade().ok_or(FsError::EntryNotFound)?,
             name => self
                 .children
                 .read()
                 .get(name)
                 .cloned()
-                .ok_or(FsError::NoDevice)?,
+                .ok_or(FsError::EntryNotFound)?,
         })
     }
 

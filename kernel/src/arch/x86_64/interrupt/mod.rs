@@ -242,6 +242,9 @@ pub struct Context {
 }
 
 impl Context {
+    /// Interrupts enabled, reserved bit 1 set, IOPL zero.
+    pub const USER_RFLAGS: u64 = 0x202;
+
     /// Returns the type of the system call. This value is stored in RAX.
     pub fn get_syscall_number(&self) -> u64 {
         self.regs.rax
@@ -293,6 +296,10 @@ impl Context {
     /// we are already in the kernel! Thus, we need to explicitly invoke `IRETD` (or `IRETQ` on x64) to jump back
     /// to the user mode and resume execution with the stack-stored register values.
     pub fn start(&mut self) {
+        // Both IRETQ and SYSRETQ must return with IOPL=0, NT=VM=0 and IF=1,
+        // including after fork, interrupt delivery and signal restoration.
+        const PRIVILEGED: u64 = (3 << 12) | (1 << 14) | (1 << 17);
+        self.regs.rflags = (self.regs.rflags & !PRIVILEGED) | Self::USER_RFLAGS;
         unsafe {
             __sysreturn(self);
         }

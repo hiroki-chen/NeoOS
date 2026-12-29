@@ -35,6 +35,7 @@ bitflags! {
         const O_CREATE = 1 << 6;
         /// error if CREATE and the file exists
         const EXCLUSIVE = 1 << 7;
+        const NOCTTY = 1 << 8;
         /// truncate file upon open
         const TRUNCATE = 1 << 9;
         /// append on each write
@@ -75,8 +76,11 @@ fn deadline(timeout: u64) -> Option<Duration> {
     (ms >= 0).then(|| tick_microsecond() + Duration::from_millis(ms as u64))
 }
 
-fn readiness(file: &FileObject, events: u16) -> u16 {
+pub(super) fn readiness(file: &FileObject, events: u16) -> u16 {
     if let FileObject::File(f) = file {
+        if let Some(pty) = f.pty() {
+            return crate::sys::poll_mask(events, file.poll().unwrap_or_default(), pty.hung_up());
+        }
         if let Some(pipe) = f.pipe() {
             let (status, hung_up) = pipe.readiness();
             return crate::sys::poll_mask(events, status, hung_up);
@@ -243,6 +247,7 @@ pub fn sys_openat(
         proc.read_inode_at(dir_fd, &path, true)?
     };
 
+    let inode = crate::fs::devfs::tty::open(inode, &mut proc, oflags.contains(Oflags::NOCTTY))?;
     let file = File::new(
         inode,
         &path,
@@ -291,6 +296,22 @@ pub fn sys_close(
     proc.remove_file(fd).map(|_| 0)
 }
 
+/// Reserve both descriptor numbers under the caller's file table lock.
+/// Copy the result before publishing either end, so EFAULT leaks no fds.
+pub(super) fn pair_fds(
+    proc: &crate::process::Process,
+    thread: &Thread,
+    addr: u64,
+) -> KResult<[u64; 2]> {
+    let mut free = (0..=i32::MAX as u64).filter(|fd| !proc.fd_exists(*fd));
+    let fds = [
+        free.next().ok_or(Errno::EMFILE)?,
+        free.next().ok_or(Errno::EMFILE)?,
+    ];
+    write_user_record(thread, addr, [fds[0] as i32, fds[1] as i32])?;
+    Ok(fds)
+}
+
 pub fn sys_pipe(thread: &Thread, addr: u64, flags: u64) -> KResult<usize> {
     let flags = flags as u32 as u64;
     if flags & !(Oflags::NONBLOCK | Oflags::CLOEXEC).bits() != 0 {
@@ -298,13 +319,7 @@ pub fn sys_pipe(thread: &Thread, addr: u64, flags: u64) -> KResult<usize> {
     }
     let flags = Oflags::from_bits_truncate(flags);
     let mut proc = thread.parent.lock();
-    let mut free = (0..=i32::MAX as u64).filter(|fd| !proc.fd_exists(*fd));
-    let read_fd = free.next().ok_or(Errno::EMFILE)?;
-    let write_fd = free.next().ok_or(Errno::EMFILE)?;
-
-    // Keep the table locked until both ends are installed. A bad output
-    // pointer must leave neither descriptor behind.
-    write_user_record(thread, addr, [read_fd as i32, write_fd as i32])?;
+    let [read_fd, write_fd] = pair_fds(&proc, thread, addr)?;
     let id = crate::fs::INODE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let (reader, writer) = pipe::PipeEnd::pair(id as usize);
     let path = alloc::format!("pipe:[{id}]");
@@ -340,6 +355,31 @@ pub async fn sys_ioctl(
     let arg3 = syscall_registers[4];
 
     let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
+    const FIONBIO: u32 = 0x5421;
+    if cmd as u32 == FIONBIO {
+        let enabled = thread.vm.lock().get_slice::<i32>(arg1, 1)?[0] != 0;
+        match file {
+            FileObject::Socket(mut socket) => socket.set_nonblocking(enabled)?,
+            FileObject::File(file) => file
+                .file_option
+                .write()
+                .open_option
+                .set(FileOpenOption::NON_BLOCKING, enabled),
+            _ => return Err(Errno::ENOTTY),
+        }
+        return Ok(0);
+    }
+    if let FileObject::Socket(s) = &file {
+        if let Some(local) = s
+            .as_any_ref()
+            .downcast_ref::<crate::net::unix::UnixSocket>()
+        {
+            match cmd as u32 {
+                0x541b => return write_user_record(thread, arg1, local.available() as i32),
+                _ => return Err(Errno::ENOTTY),
+            }
+        }
+    }
     if let FileObject::File(f) = &file {
         if let Some(pipe) = f.pipe() {
             const FIONREAD: u32 = 0x541b;
@@ -348,13 +388,8 @@ pub async fn sys_ioctl(
                 _ => Err(Errno::ENOTTY),
             };
         }
-        if let Some(tty) = f
-            .inode
-            .as_any_ref()
-            .downcast_ref::<crate::fs::devfs::tty::TtyInode>()
-        {
-            tty.check_job(false, Some(cmd as u32)).await?;
-            tty.validate_ioctl(cmd as u32, arg1)?;
+        if let Some((tty, master)) = f.terminal() {
+            return tty.ioctl(thread, master, cmd as u32, arg1).await;
         }
     }
     file.ioctl(cmd, [arg1, arg2, arg3])
@@ -363,12 +398,18 @@ pub async fn sys_ioctl(
 /// poll() performs a similar task to select(2): it waits for one of a set of file descriptors to become ready to perform I/O.
 pub async fn sys_poll(
     thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
+    ppoll: bool,
 ) -> KResult<usize> {
     let addr = syscall_registers[0];
     let count = syscall_registers[1] as usize;
-    let until = deadline(syscall_registers[2]);
+    let until = if ppoll {
+        let end = super::select::timeout(thread, syscall_registers[2], true)?;
+        super::select::temporary_mask(thread, syscall_registers[3], syscall_registers[4])?;
+        end
+    } else {
+        deadline(syscall_registers[2])
+    };
     if count > 65536 {
         return Err(Errno::EINVAL);
     }
@@ -470,7 +511,7 @@ pub async fn sys_write(
             } else {
                 thread.vm.lock().get_slice::<u8>(buf, len)?
             };
-            s.write(buf, None)
+            super::write_socket(&**s, buf, None, 0)
         })
         .await;
     }
@@ -664,7 +705,7 @@ pub fn sys_getcwd(
 
 /// Copy a Linux ABI record to userspace. These output buffers may be
 /// unaligned or span two pages, including pages not yet faulted in.
-fn write_user_record<T>(thread: &Thread, addr: u64, value: T) -> KResult<usize> {
+pub(crate) fn write_user_record<T>(thread: &Thread, addr: u64, value: T) -> KResult<usize> {
     let end = addr
         .checked_add(core::mem::size_of::<T>() as u64)
         .ok_or(Errno::EFAULT)?;
@@ -703,6 +744,8 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
     // The initial stdio descriptors refer directly to the tty, outside MountFS.
     let info = if dev == crate::fs::devfs::DEVICE_ID {
         crate::fs::devfs::DEV_FS.info()
+    } else if dev == crate::fs::devfs::DEVPTS_ID {
+        crate::fs::devfs::DEV_PTS.info()
     } else if dev == pipe::DEVICE_ID {
         rcore_fs::vfs::FsInfo {
             bsize: PAGE_SIZE,
@@ -720,6 +763,7 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
     let (magic, readonly) = match dev {
         crate::fs::devfs::DEVICE_ID => (0x1373, false),
         pipe::DEVICE_ID => (0x50495045, false),
+        crate::fs::devfs::DEVPTS_ID => (0x1cd1, false),
         crate::fs::proc::PROC_ID => (0x9fa0, true),
         crate::fs::proc::SYS_ID => (0x62656572, true),
         #[cfg(feature = "mount_apfs")]
@@ -1010,12 +1054,19 @@ pub fn sys_fstat(
     let fd = syscall_registers[0];
     let stat = syscall_registers[1];
 
-    let inode = match thread.parent.lock().get_fd_ref(fd)? {
-        FileObject::File(file) => file.inode(),
+    let file = thread.parent.lock().get_fd_ref(fd)?.clone();
+    let status = match file {
+        FileObject::File(file) => Stat::from(file.metadata().map_err(fserror_to_kerror)?),
+        FileObject::Socket(socket) => {
+            let local = socket
+                .as_any_ref()
+                .downcast_ref::<crate::net::unix::UnixSocket>()
+                .ok_or(Errno::EBADF)?;
+            Stat::socket(local.inode())
+        }
         _ => return Err(Errno::EBADF),
     };
-    let metadata = inode.metadata().map_err(fserror_to_kerror)?;
-    write_user_record(thread, stat, Stat::from(metadata))
+    write_user_record(thread, stat, status)
 }
 
 /// This system call is used to add, modify, or remove entries in the interest list of the epoll(7) instance referred to by the file descriptor epfd. It requests that the operation op be performed for the target file descriptor, fd.

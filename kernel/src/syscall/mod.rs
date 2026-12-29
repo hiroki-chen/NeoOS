@@ -19,6 +19,7 @@ mod mem;
 mod net;
 mod others;
 mod process;
+mod select;
 mod signal;
 
 pub use fs::*;
@@ -443,6 +444,9 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
         }
         result
     };
+    if matches!(syscall_number, SYS_PSELECT6 | SYS_PPOLL) && result != Err(Errno::EINTR) {
+        select::restore_mask(thread);
+    }
     // A signal may cancel a large pipe write while it waits for more room.
     // Report bytes already visible to the reader instead of replaying them.
     let result = if written > 0 && result == Err(Errno::EINTR) {
@@ -491,7 +495,12 @@ async fn do_handle_syscall(
             syscall_number == SYS_FDATASYNC,
         ),
         SYS_CLOSE => sys_close(thread, ctx, syscall_registers),
-        SYS_POLL => sys_poll(thread, ctx, syscall_registers).await,
+        SYS_POLL | SYS_PPOLL => {
+            sys_poll(thread, syscall_registers, syscall_number == SYS_PPOLL).await
+        }
+        SYS_SELECT | SYS_PSELECT6 => {
+            select::select(thread, syscall_registers, syscall_number == SYS_PSELECT6).await
+        }
         SYS_READV => sys_readv(thread, ctx, syscall_registers).await,
         SYS_WRITEV => sys_writev(thread, written, syscall_registers).await,
         SYS_LSEEK => sys_lseek(thread, ctx, syscall_registers),
@@ -611,6 +620,8 @@ async fn do_handle_syscall(
         SYS_GETGID => sys_getgid(thread, ctx, syscall_registers),
 
         SYS_GETPPID => sys_getppid(thread, ctx, syscall_registers),
+        SYS_SETSID => sys_setsid(thread),
+        SYS_GETSID => sys_getsid(thread, syscall_registers[0]),
         SYS_GETPGRP => Ok(thread.parent.lock().process_group_id as usize),
         SYS_GETPGID => sys_getpgid(thread, ctx, syscall_registers),
         SYS_SETPGID => sys_setpgid(thread, ctx, syscall_registers),
@@ -626,6 +637,10 @@ async fn do_handle_syscall(
         SYS_SCHED_YIELD => sys_sched_yield(thread, ctx, syscall_registers).await,
 
         SYS_ARCH_PRCTL => sys_arch_prctl(thread, ctx, syscall_registers),
+        SYS_GETRANDOM => sys_getrandom(thread, syscall_registers),
+        SYS_IOPL | SYS_IOPERM => Err(Errno::EPERM),
+        SYS_GETRUSAGE => sys_getrusage(thread, syscall_registers[0] as i32, syscall_registers[1]),
+        SYS_TIMES => sys_times(thread, syscall_registers[0]),
         SYS_GETTIMEOFDAY => sys_gettimeofday(thread, ctx, syscall_registers),
         SYS_TIME => sys_time(thread, ctx, syscall_registers),
         SYS_GETGROUPS => sys_getgroups(thread, ctx, syscall_registers),

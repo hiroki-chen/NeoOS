@@ -117,7 +117,11 @@ impl Future for FutureWithPageTable {
         // The previous thread may own the last reference to its address
         // space. Release it after switching CR3, before running the next task.
         drop(old);
-        self.future.lock().as_mut().poll(cx)
+        let mut task = self.future.lock();
+        self.thread.parent.lock().cpu.resume();
+        let result = task.as_mut().poll(cx);
+        self.thread.parent.lock().cpu.pause();
+        result
     }
 }
 
@@ -264,55 +268,6 @@ impl Arena {
         let other_end = page!(range.end).start_address().as_u64();
 
         !(self_end <= other_start || self_start >= other_end)
-    }
-
-    /// Checks whether a read request is valid, i.e., the given address + size should
-    /// not exceed `self.range`.
-    ///
-    /// - Returns non-zero value to indicate how many bytes can be read.
-    /// - Returns [`Errno::ENOMEM`] to indicate memory is not sufficient for page-allocation.
-    pub fn check_read<T>(&self, ptr: *const T, size: usize) -> KResult<usize>
-    where
-        T: Sized + 'static,
-    {
-        let arena_start = self.range.start;
-        let arena_end = self.range.end;
-
-        // Get page start and end regions.
-        let min = (ptr as u64).max(page!(arena_start).start_address().as_u64());
-        let max = ((ptr as u64) + (size * core::mem::size_of::<T>()) as u64).min(
-            page!(arena_end + PAGE_SIZE as u64 - 1)
-                .start_address()
-                .as_u64(),
-        );
-
-        if max >= min {
-            Ok((max - min) as usize)
-        } else {
-            Err(Errno::ENOMEM)
-        }
-    }
-
-    /// Checks whether a write request is valid, i.e., the given address + size should
-    /// not exceed `self.range`.
-    ///
-    /// Returns non-zero value to indicate how many bytes are written.
-    /// Returns [`Errno::EINVAL`] to indicate an invalid operation.
-    /// Returns [`Errno::EPERM`] to indicate a non-writable memory address.
-    pub fn check_write<T>(&self, ptr: *mut T, size: usize) -> KResult<usize>
-    where
-        T: Sized + 'static,
-    {
-        if !self.flags.writable {
-            kdebug!(
-                "checked_write(): error writing {:#x} with size {:#x}",
-                ptr as u64,
-                size
-            );
-            Err(Errno::EPERM)
-        } else {
-            self.check_read(ptr, size)
-        }
     }
 }
 
@@ -564,44 +519,53 @@ where
         Ok(())
     }
 
-    /// Checks whether a read request is valid, i.e., the given address + size should
-    /// not exceed `self.range`. If the pointer is valid, we convert it into a slice.
-    pub fn get_slice<T>(&self, mut addr: u64, size: usize) -> KResult<&'static [T]>
-    where
-        T: Sized + 'static,
-    {
-        let mut valid_size = 0;
-
-        for item in self.arena.iter() {
-            valid_size += item.check_read(addr as *const T, size).unwrap_or(0);
-
-            if valid_size >= core::mem::size_of::<T>() * size {
-                return unsafe { Ok(core::slice::from_raw_parts(addr as _, size)) };
-            }
-
-            addr += valid_size as u64;
+    /// Validate the whole slice before constructing a Rust reference. Arenas
+    /// are sorted. Advance only across contiguous accessible pages so that
+    /// overlapping page boundaries cannot compensate for a hole elsewhere.
+    fn check_user_slice<T>(&self, addr: u64, count: usize, write: bool) -> KResult<()> {
+        let bytes = count
+            .checked_mul(core::mem::size_of::<T>())
+            .ok_or(Errno::EFAULT)?;
+        if !crate::memory::check_within_user(addr, bytes)
+            || !addr.is_multiple_of(core::mem::align_of::<T>() as u64)
+        {
+            return Err(Errno::EFAULT);
         }
-
-        Err(Errno::EINVAL)
+        let end = addr + bytes as u64;
+        let mut cursor = addr;
+        for arena in &self.arena {
+            if page_frame_number(arena.range.start) > cursor {
+                break;
+            }
+            if !arena.flags.user_accessible
+                || (write && !arena.flags.writable)
+                || arena.ty == ArenaType::Reserved
+            {
+                continue;
+            }
+            let limit = arena.range.end.next_multiple_of(PAGE_SIZE as u64);
+            cursor = cursor.max(limit);
+            if cursor >= end {
+                return Ok(());
+            }
+        }
+        Err(Errno::EFAULT)
     }
 
-    /// Checks whether a read request is valid, i.e., the given address + size should
-    /// not exceed `self.range`. If the pointer is valid, we convert it into a slice.
-    pub fn get_mut_slice<T>(&self, addr: u64, size: usize) -> KResult<&'static mut [T]>
-    where
-        T: Sized + 'static,
-    {
-        let mut valid_size = 0;
-
-        for item in self.arena.iter() {
-            valid_size += item.check_write(addr as *mut T, size).unwrap_or(0);
-
-            if valid_size >= core::mem::size_of::<T>() * size {
-                return Ok(unsafe { core::slice::from_raw_parts_mut(addr as _, size) });
-            }
+    pub fn get_slice<T: 'static>(&self, addr: u64, count: usize) -> KResult<&'static [T]> {
+        if count == 0 {
+            return Ok(&[]);
         }
+        self.check_user_slice::<T>(addr, count, false)?;
+        Ok(unsafe { core::slice::from_raw_parts(addr as _, count) })
+    }
 
-        Err(Errno::EINVAL)
+    pub fn get_mut_slice<T: 'static>(&self, addr: u64, count: usize) -> KResult<&'static mut [T]> {
+        if count == 0 {
+            return Ok(&mut []);
+        }
+        self.check_user_slice::<T>(addr, count, true)?;
+        Ok(unsafe { core::slice::from_raw_parts_mut(addr as _, count) })
     }
 
     /// Checks whether a read request is valid for a given pointer.

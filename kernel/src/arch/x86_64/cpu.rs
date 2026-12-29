@@ -9,7 +9,6 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use raw_cpuid::{CpuId, CpuIdResult, FeatureInfo};
 use spin::Once;
-use x86::random::rdrand64;
 use x86_64::{
     registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags},
     structures::tss::TaskStateSegment,
@@ -28,6 +27,19 @@ pub const CPU_STACK_SIZE: usize = 0x200;
 pub const MAX_CPU_NUM: usize = 0x100;
 
 pub static CPU_FREQUENCY: Once<f64> = Once::new();
+static TSC_HZ: Once<u64> = Once::new();
+
+pub fn tsc() -> u64 {
+    let mut aux = 0;
+    // The same ordered counter is calibrated on the boot CPU.
+    unsafe { core::arch::x86_64::__rdtscp(&mut aux) }
+}
+
+pub fn tsc_duration(cycles: u64) -> core::time::Duration {
+    let hz = *TSC_HZ.get().expect("uncalibrated TSC");
+    let nanos = (cycles % hz) as u128 * 1_000_000_000 / hz as u128;
+    core::time::Duration::new(cycles / hz, nanos as u32)
+}
 
 /// How many cores are available after AP initialization.
 #[cfg(feature = "multiprocessor")]
@@ -353,6 +365,7 @@ pub fn measure_frequency() {
             countdown(10_000);
             let end = core::arch::x86_64::__rdtscp(&mut aux as *mut _);
 
+            TSC_HZ.call_once(|| (end - begin) * 100);
             let estimated_frequency = (end - begin) as f64 / 10_000_000f64;
             CPU_FREQUENCY.call_once(|| estimated_frequency);
             kinfo!("measure_frequency(): estimated frequency is {estimated_frequency} GHz.");
@@ -374,11 +387,45 @@ unsafe fn enable_float_processing_unit() {
     });
 }
 
-/// Wrapper function for getting random number in the CPU. Mounted as `/dev/random`.
-pub fn rdrand() -> u64 {
-    let mut ans = 0;
-    unsafe { rdrand64(&mut ans) };
-    ans
+/// Try both hardware sources, checking CPUID and the success flag on every
+/// instruction. RDSEED can temporarily exhaust its hardware entropy pool.
+pub fn hardware_seed(seed: &mut [u8; 32]) -> Option<&'static str> {
+    use core::arch::x86_64::{_rdrand64_step, _rdseed64_step};
+    use zeroize::Zeroize;
+
+    fn collect(seed: &mut [u8; 32], retries: usize, step: unsafe fn(&mut u64) -> i32) -> bool {
+        for chunk in seed.chunks_exact_mut(8) {
+            let mut word = 0;
+            if !(0..retries).any(|_| {
+                // The caller has checked the corresponding CPU feature.
+                if unsafe { step(&mut word) } == 1 {
+                    return true;
+                }
+                core::hint::spin_loop();
+                false
+            }) {
+                word.zeroize();
+                seed.zeroize();
+                return false;
+            }
+            chunk.copy_from_slice(&word.to_ne_bytes());
+            word.zeroize();
+        }
+        crate::random::valid_seed(seed)
+    }
+
+    let cpu = CpuId::new();
+    if cpu
+        .get_extended_feature_info()
+        .is_some_and(|f| f.has_rdseed())
+        && collect(seed, 64, _rdseed64_step)
+    {
+        return Some("RDSEED");
+    }
+    if cpu.get_feature_info().is_some_and(|f| f.has_rdrand()) && collect(seed, 10, _rdrand64_step) {
+        return Some("RDRAND");
+    }
+    None
 }
 
 /// Dump the flag register.

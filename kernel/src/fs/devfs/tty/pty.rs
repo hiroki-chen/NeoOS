@@ -1,0 +1,477 @@
+//! UNIX 98 PTYs. One line discipline per pair. Directory entries never
+//! count as open slave descriptors, and dup/fork share an open endpoint.
+use super::*;
+use crate::{
+    fs::{
+        devfs::{DEVPTS_ID, DEV_PTS},
+        file::{File, FileObject, FileType as Kind},
+    },
+    process::{thread::Thread, Process},
+    syscall::Oflags,
+};
+use alloc::{string::ToString, sync::Weak};
+
+const TIOCSCTTY: u32 = 0x540e;
+const TIOCNOTTY: u32 = 0x5422;
+const TIOCGSID: u32 = 0x5429;
+const TIOCGPTN: u32 = 0x80045430;
+const TIOCSPTLCK: u32 = 0x40045431;
+const TIOCGPTLCK: u32 = 0x80045439;
+const TIOCGPTPEER: u32 = 0x5441;
+const FIONREAD: u32 = 0x541b;
+const TCFLSH: u32 = 0x540b;
+const LIMIT: usize = 1024;
+
+pub struct Session {
+    pub id: u64,
+    terminal: Mutex<Weak<TtyInode>>,
+}
+
+impl Session {
+    pub fn new(id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            terminal: Mutex::new(Weak::new()),
+        })
+    }
+
+    fn tty(&self) -> Option<Arc<TtyInode>> {
+        self.terminal
+            .lock()
+            .upgrade()
+            .filter(|tty| tty.input.lock().sid == self.id)
+    }
+
+    pub fn attach(&self, tty: &Arc<TtyInode>, group: u64) -> KResult<()> {
+        let mut binding = self.terminal.lock();
+        if let Some(old) = binding.upgrade() {
+            if old.input.lock().sid == self.id && !Arc::ptr_eq(&old, tty) {
+                return Err(Errno::EPERM);
+            }
+        }
+        let mut state = tty.input.lock();
+        if state.hung_up || (state.sid != 0 && state.sid != self.id) {
+            return Err(Errno::EPERM);
+        }
+        if state.sid == 0 {
+            state.sid = self.id;
+            state.foreground = group;
+        }
+        *binding = Arc::downgrade(tty);
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        let mut binding = self.terminal.lock();
+        if let Some(tty) = binding.upgrade() {
+            let mut state = tty.input.lock();
+            if state.sid == self.id {
+                disconnect(&mut state);
+            }
+        }
+        *binding = Weak::new();
+    }
+}
+
+// Last close may run with the process table or file table locked.
+// Defer group lookup and signal delivery to the console service loop.
+static HANGUPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+fn disconnect(state: &mut Input) {
+    if state.foreground != 0 {
+        HANGUPS.lock().push((state.sid, state.foreground));
+    }
+    state.sid = 0;
+    state.foreground = 0;
+}
+
+pub(super) fn service_hangups() {
+    let pending = core::mem::take(&mut *HANGUPS.lock());
+    for (sid, group) in pending {
+        for process in search_by_group_id(group) {
+            if process.lock().session.id == sid {
+                for sig in [Signal::SIGHUP, Signal::SIGCONT] {
+                    send_signal(process.clone(), -1, SigInfo::new(sig as i32, 128));
+                }
+            }
+        }
+    }
+}
+
+pub enum Pty {
+    Multiplexer,
+    Node(Arc<TtyInode>),
+    Master(Arc<TtyInode>),
+    Slave(Arc<TtyInode>),
+}
+
+pub fn open(inode: Arc<dyn INode>, process: &mut Process, noctty: bool) -> KResult<Arc<dyn INode>> {
+    let tty = match inode.as_any_ref().downcast_ref::<Pty>() {
+        Some(Pty::Multiplexer) => {
+            let mut nodes = DEV_PTS.mount_point.children.write();
+            let n = (0..LIMIT)
+                .find(|n| !nodes.contains_key(&n.to_string()))
+                .ok_or(Errno::ENOSPC)?;
+            let tty = Arc::new(TtyInode {
+                number: Some(n),
+                input: Mutex::new(Input {
+                    locked: true,
+                    ..Input::default()
+                }),
+            });
+            nodes.insert(n.to_string(), Arc::new(Pty::Node(tty.clone())));
+            return Ok(Arc::new(Pty::Master(tty)));
+        }
+        Some(Pty::Node(tty)) => tty.clone(),
+        _ if inode.as_any_ref().is::<TtyInode>() => {
+            if process.detached {
+                return Err(Errno::ENXIO);
+            }
+            process.session.tty().ok_or(Errno::ENXIO)?
+        }
+        _ => return Ok(inode),
+    };
+    if tty.number.is_none() {
+        return Ok(tty);
+    }
+    let end = tty.open_slave()?;
+    if !noctty && process.process_id == process.session.id && process.session.tty().is_none() {
+        // Opening a terminal already owned by another session is permitted,
+        // but acquiring it as a controlling terminal is not.
+        if process
+            .session
+            .attach(&tty, process.process_group_id)
+            .is_ok()
+        {
+            process.detached = false;
+        }
+    }
+    Ok(end)
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        match self {
+            Pty::Master(tty) => {
+                DEV_PTS
+                    .mount_point
+                    .children
+                    .write()
+                    .remove(&tty.number.unwrap().to_string());
+                let mut state = tty.input.lock();
+                state.hung_up = true;
+                state.flush();
+                disconnect(&mut state);
+            }
+            Pty::Slave(tty) => {
+                let mut state = tty.input.lock();
+                state.slaves -= 1;
+                if state.slaves == 0 {
+                    state.flush();
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+impl TtyInode {
+    fn open_slave(self: &Arc<Self>) -> KResult<Arc<dyn INode>> {
+        let mut state = self.input.lock();
+        if state.locked || state.hung_up {
+            return Err(Errno::EIO);
+        }
+        state.slaves += 1;
+        state.opened = true;
+        Ok(Arc::new(Pty::Slave(self.clone())))
+    }
+
+    fn deliver(&self) {
+        let pending = core::mem::take(&mut self.input.lock().signals);
+        for (group, signal) in pending {
+            for process in search_by_group_id(group) {
+                send_signal(process, -1, SigInfo::new(signal as i32, 128));
+            }
+        }
+    }
+
+    pub async fn ioctl(
+        self: &Arc<Self>,
+        thread: &Thread,
+        master: bool,
+        cmd: u32,
+        arg: u64,
+    ) -> KResult<usize> {
+        let put_int = |value: i32| crate::syscall::write_user_record(thread, arg, value);
+        let get_int = || -> KResult<i32> {
+            let bytes = thread.vm.lock().get_slice::<u8>(arg, 4)?;
+            Ok(i32::from_ne_bytes(bytes.try_into().unwrap()))
+        };
+        if !master {
+            self.check_job(false, Some(cmd)).await?;
+        }
+        match cmd {
+            TIOCGPTN if master => return put_int(self.number.unwrap() as i32),
+            TIOCSPTLCK if master => {
+                let lock = get_int()?;
+                self.input.lock().locked = lock != 0;
+                return Ok(0);
+            }
+            TIOCGPTLCK if master => {
+                let locked = self.input.lock().locked;
+                return put_int(locked as i32);
+            }
+            TIOCGPTPEER if master => {
+                let flags = Oflags::from_bits_truncate(arg);
+                let file = File::new(
+                    self.open_slave()?,
+                    &alloc::format!("/dev/pts/{}", self.number.unwrap()),
+                    flags.contains(Oflags::CLOEXEC),
+                    flags.to_open_options(),
+                    Kind::CONVENTIONAL,
+                );
+                return thread
+                    .parent
+                    .lock()
+                    .add_file(FileObject::File(file))
+                    .map(|fd| fd as usize);
+            }
+            TIOCSCTTY if !master => {
+                let mut p = thread.parent.lock();
+                if p.session.id != p.process_id {
+                    return Err(Errno::EPERM);
+                }
+                p.session.attach(self, p.process_group_id)?;
+                p.detached = false;
+                return Ok(0);
+            }
+            TIOCNOTTY | TIOCGSID | TIOCGPGRP | TIOCSPGRP => {
+                let (session, pid, detached) = {
+                    let p = thread.parent.lock();
+                    (p.session.clone(), p.process_id, p.detached)
+                };
+                let sid = self.input.lock().sid;
+                if (!master || matches!(cmd, TIOCNOTTY | TIOCSPGRP))
+                    && (detached || session.id != sid)
+                {
+                    return Err(Errno::ENOTTY);
+                }
+                match cmd {
+                    TIOCNOTTY => {
+                        if pid == sid {
+                            session.disconnect();
+                        }
+                        thread.parent.lock().detached = true;
+                        return Ok(0);
+                    }
+                    TIOCGSID if sid == 0 => return Err(Errno::ENOTTY),
+                    TIOCGSID => return put_int(sid as i32),
+                    TIOCGPGRP => return put_int(self.foreground() as i32),
+                    _ => {
+                        let group = get_int()?;
+                        if group <= 0 {
+                            return Err(Errno::EINVAL);
+                        }
+                        if !search_by_group_id(group as u64)
+                            .iter()
+                            .any(|p| p.lock().session.id == sid)
+                        {
+                            return Err(Errno::EPERM);
+                        }
+                        self.set_foreground(group as u64);
+                        return Ok(0);
+                    }
+                }
+            }
+            FIONREAD => {
+                let count = {
+                    let state = self.input.lock();
+                    if master {
+                        state.output.len()
+                    } else {
+                        state.bytes.len()
+                    }
+                };
+                return put_int(count as i32);
+            }
+            TCFLSH => {
+                if arg > 2 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut state = self.input.lock();
+                if arg != 1 {
+                    state.flush();
+                }
+                if arg != 0 {
+                    state.output.clear();
+                }
+                return Ok(0);
+            }
+            _ => (),
+        }
+        self.validate_ioctl(cmd, arg)?;
+        let result = self
+            .io_control(cmd, arg as usize)
+            .map_err(crate::error::fserror_to_kerror);
+        if self.number.is_some() {
+            self.deliver();
+        }
+        result
+    }
+}
+
+impl Pty {
+    pub fn endpoint(&self) -> (&Arc<TtyInode>, bool) {
+        match self {
+            Self::Master(tty) => (tty, true),
+            Self::Slave(tty) | Self::Node(tty) => (tty, false),
+            Self::Multiplexer => unreachable!("unopened ptmx"),
+        }
+    }
+
+    pub fn hung_up(&self) -> bool {
+        let (tty, master) = self.endpoint();
+        let state = tty.input.lock();
+        if master {
+            state.opened && state.slaves == 0
+        } else {
+            state.hung_up
+        }
+    }
+
+    pub async fn read(&self, buf: &mut [u8], nonblock: bool) -> KResult<usize> {
+        let (tty, master) = self.endpoint();
+        if !master {
+            return tty.read(buf, nonblock).await;
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            {
+                let mut state = tty.input.lock();
+                if !state.output.is_empty() {
+                    let n = buf.len().min(state.output.len()).min(4096);
+                    let data: Vec<_> = state.output.drain(..n).collect();
+                    drop(state);
+                    buf[..n].copy_from_slice(&data);
+                    return Ok(n);
+                }
+                if state.opened && state.slaves == 0 {
+                    return Err(Errno::EIO);
+                }
+            }
+            if nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            wait_for_interrupt().await;
+        }
+    }
+
+    pub async fn write(&self, buf: &[u8], nonblock: bool) -> KResult<usize> {
+        let (tty, master) = self.endpoint();
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if !master {
+            tty.check_job(false, None).await?;
+        }
+        // Touch the user's potentially demand-paged buffer outside the IRQ lock.
+        let chunk = buf[..buf.len().min(4096)].to_vec();
+        loop {
+            let mut written = 0;
+            {
+                let mut state = tty.input.lock();
+                if state.hung_up {
+                    return Err(Errno::EIO);
+                }
+                for &ch in &chunk {
+                    if master {
+                        if !state.room_for_input() {
+                            break;
+                        }
+                        state.receive(ch);
+                        let Input { output, echo, .. } = &mut *state;
+                        output.extend(echo.drain(..).take(MAX_INPUT - output.len()));
+                    } else {
+                        let cr = ch == b'\n' && state.termios.crlf();
+                        if state.output.len() + 1 + cr as usize > MAX_INPUT {
+                            break;
+                        }
+                        if cr {
+                            state.output.push_back(b'\r');
+                        }
+                        state.output.push_back(ch);
+                    }
+                    written += 1;
+                }
+            }
+            if master {
+                tty.deliver();
+            }
+            if written != 0 {
+                return Ok(written);
+            }
+            if nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            wait_for_interrupt().await;
+        }
+    }
+}
+
+impl Input {
+    fn room_for_input(&self) -> bool {
+        self.bytes.len() + self.records.len() < MAX_INPUT
+            && (!self.modes().contains(LocalModes::ECHO) || self.output.len() + 2 <= MAX_INPUT)
+    }
+}
+
+impl INode for Pty {
+    fn read_at(&self, _: usize, _: &mut [u8]) -> rcore_fs::vfs::Result<usize> {
+        Err(FsError::NotSupported)
+    }
+    fn write_at(&self, _: usize, _: &[u8]) -> rcore_fs::vfs::Result<usize> {
+        Err(FsError::NotSupported)
+    }
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+    fn poll(&self) -> rcore_fs::vfs::Result<PollStatus> {
+        let (tty, master) = self.endpoint();
+        let state = tty.input.lock();
+        Ok(if master {
+            PollStatus {
+                read: !state.output.is_empty(),
+                write: state.room_for_input(),
+                error: false,
+            }
+        } else {
+            PollStatus {
+                read: state.hung_up || state.readable(),
+                write: state.output.len() < MAX_INPUT,
+                error: state.hung_up,
+            }
+        })
+    }
+    fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
+        let mut meta = TTY.metadata()?;
+        match self {
+            Self::Multiplexer | Self::Master(_) => {
+                meta.inode = 14;
+                meta.rdev = make_rdev(5, 2);
+            }
+            Self::Node(tty) | Self::Slave(tty) => {
+                let n = tty.number.unwrap();
+                meta.dev = DEVPTS_ID;
+                meta.inode = 2 + n;
+                meta.rdev = make_rdev(136 + n / 256, n % 256);
+                meta.mode = 0o620;
+            }
+        }
+        Ok(meta)
+    }
+    fn set_metadata(&self, _: &Metadata) -> rcore_fs::vfs::Result<()> {
+        Ok(())
+    }
+}

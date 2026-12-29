@@ -154,6 +154,21 @@ impl File {
         }
     }
 
+    pub fn pty(&self) -> Option<&crate::fs::devfs::tty::Pty> {
+        self.inode.as_any_ref().downcast_ref()
+    }
+
+    pub fn terminal(&self) -> Option<(&Arc<crate::fs::devfs::tty::TtyInode>, bool)> {
+        use crate::fs::devfs::tty::{TtyInode, TTY};
+        if let Some(pty) = self.pty() {
+            Some(pty.endpoint())
+        } else if self.inode.as_any_ref().is::<TtyInode>() {
+            Some((&TTY, false))
+        } else {
+            None
+        }
+    }
+
     pub fn pipe(&self) -> Option<&pipe::PipeEnd> {
         self.inode.as_any_ref().downcast_ref()
     }
@@ -222,6 +237,20 @@ impl File {
             }
             return pipe.read(buf, self.nonblocking()).await;
         }
+        if let Some(pty) = self.pty() {
+            if position.is_some() {
+                return Err(Errno::ESPIPE);
+            }
+            if !self
+                .file_option
+                .read()
+                .open_option
+                .contains(FileOpenOption::READ)
+            {
+                return Err(Errno::EBADF);
+            }
+            return pty.read(buf, self.nonblocking()).await;
+        }
         if let Some(tty) = self
             .inode
             .as_any_ref()
@@ -273,7 +302,7 @@ impl File {
     }
 
     fn write_inner(&self, position: Option<usize>, buf: &[u8]) -> KResult<usize> {
-        if self.ty == FileType::PIPE {
+        if self.ty == FileType::PIPE || self.pty().is_some() {
             return Err(Errno::ESPIPE);
         }
         let mut options = self.file_option.write();
@@ -308,7 +337,7 @@ impl File {
     }
 
     pub fn seek(&mut self, seek: Seek) -> KResult<usize> {
-        if self.ty == FileType::PIPE {
+        if self.ty == FileType::PIPE || self.pty().is_some() {
             return Err(Errno::ESPIPE);
         }
         let mut options = self.file_option.write();
@@ -513,6 +542,17 @@ impl FileObject {
                     }
                     return result;
                 }
+                if let Some(pty) = file.pty() {
+                    if !file
+                        .file_option
+                        .read()
+                        .open_option
+                        .contains(FileOpenOption::WRITE)
+                    {
+                        return Err(Errno::EBADF);
+                    }
+                    return pty.write(buf, file.nonblocking()).await;
+                }
                 if let Some(tty) = file
                     .inode
                     .as_any_ref()
@@ -523,7 +563,10 @@ impl FileObject {
                 file.write_buf(buf)
             }
             FileObject::Socket(socket) => {
-                crate::net::retry(&**socket, 0, true, || socket.write(buf, None)).await
+                crate::net::retry(&**socket, 0, true, || {
+                    crate::syscall::write_socket(&**socket, buf, None, 0)
+                })
+                .await
             }
 
             _ => Err(Errno::EBADF),

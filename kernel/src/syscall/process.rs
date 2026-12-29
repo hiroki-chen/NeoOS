@@ -3,7 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use crate::{
-    arch::interrupt::SYSCALL_REGS_NUM,
+    arch::interrupt::{Context, SYSCALL_REGS_NUM},
     error::{Errno, KResult},
     fs::file::FileObject,
     process::{
@@ -36,7 +36,8 @@ pub async fn sys_wait4(
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
     let pid = syscall_registers[0] as i32;
-    let wstatus = Ptr::<i32>::new(syscall_registers[1]);
+    let wstatus = syscall_registers[1];
+    let rusage = syscall_registers[3];
     let nohang = syscall_registers[2] & 1 != 0;
     loop {
         // Exit notifies the parent while holding the child lock. Take a
@@ -76,17 +77,24 @@ pub async fn sys_wait4(
                 if syscall_registers[2] & wanted == 0 {
                     continue;
                 }
-                child.job_status = None;
                 status
             };
-            drop(child);
-            if !wstatus.is_null() {
-                unsafe {
-                    wstatus.write(status)?;
-                }
+            let usage = child.cpu.with_children();
+            if wstatus != 0 {
+                super::write_user_record(thread, wstatus, status)?;
             }
+            if rusage != 0 {
+                super::write_user_record(thread, rusage, usage.rusage())?;
+            }
+            if !exited {
+                child.job_status = None;
+            }
+            drop(child);
             if exited {
-                thread.parent.lock().children.retain(|p| p.0 != id);
+                let mut parent = thread.parent.lock();
+                parent.cpu.children.add(usage);
+                parent.children.retain(|p| p.0 != id);
+                drop(parent);
                 remove_by_id(id);
             }
             return Ok(id as usize);
@@ -100,6 +108,28 @@ pub async fn sys_wait4(
         wait_for_event(bus.clone(), Event::CHILD_STATE_CHANGED).await;
         bus.lock().clear(Event::CHILD_STATE_CHANGED);
     }
+}
+
+pub fn sys_getrusage(thread: &Thread, who: i32, addr: u64) -> KResult<usize> {
+    let process = thread.parent.lock();
+    let usage = match who {
+        0 | 1 => process.cpu.current(),
+        -1 => process.cpu.children,
+        _ => return Err(Errno::EINVAL),
+    };
+    drop(process);
+    super::write_user_record(thread, addr, usage.rusage())
+}
+
+pub fn sys_times(thread: &Thread, addr: u64) -> KResult<usize> {
+    if addr != 0 {
+        let process = thread.parent.lock();
+        let [user, sys] = process.cpu.current().ticks();
+        let [child_user, child_sys] = process.cpu.children.ticks();
+        drop(process);
+        super::write_user_record(thread, addr, [user, sys, child_user, child_sys])?;
+    }
+    Ok((crate::arch::interrupt::timer::tick_microsecond().as_millis() / 10) as usize)
 }
 
 /// The system call set_tid_address() sets the clear_child_tid value for the calling thread to tidptr.
@@ -202,6 +232,28 @@ pub fn sys_gettid(
     Ok(thread.id as _)
 }
 
+pub fn sys_getsid(thread: &Thread, pid: u64) -> KResult<usize> {
+    if pid == 0 {
+        return Ok(thread.parent.lock().session.id as usize);
+    }
+    Ok(search_by_id(pid)?.lock().session.id as usize)
+}
+
+pub fn sys_setsid(thread: &Thread) -> KResult<usize> {
+    let pid = thread.parent.lock().process_id;
+    if !crate::process::search_by_group_id(pid).is_empty() {
+        return Err(Errno::EPERM);
+    }
+    let mut process = thread.parent.lock();
+    if process.process_group_id == pid {
+        return Err(Errno::EPERM);
+    }
+    process.process_group_id = pid;
+    process.session = crate::fs::devfs::tty::Session::new(pid);
+    process.detached = false;
+    Ok(pid as usize)
+}
+
 /// getpgid() returns the PGID of the process specified by pid. If pid is zero, the process ID of the calling process is used.
 pub fn sys_getpgid(
     thread: &Arc<Thread>,
@@ -239,12 +291,32 @@ pub fn sys_setpgid(
     } else {
         search_by_id(pid)?
     };
-    let caller = thread.parent.lock().process_id;
-    let mut proc = target.lock();
-    if proc.process_id != caller && proc.parent.0 != caller {
-        return Err(Errno::ESRCH);
+    let (caller, sid) = {
+        let p = thread.parent.lock();
+        (p.process_id, p.session.id)
+    };
+    let target_id = if pid == 0 { caller } else { pid };
+    let group = if pgid == 0 { target_id } else { pgid };
+    if group != target_id
+        && !crate::process::search_by_group_id(group)
+            .iter()
+            .any(|p| p.lock().session.id == sid)
+    {
+        return Err(Errno::EPERM);
     }
-    proc.process_group_id = if pgid == 0 { proc.process_id } else { pgid };
+    let mut proc = target.lock();
+    if proc.process_id != caller {
+        if proc.parent.0 != caller {
+            return Err(Errno::ESRCH);
+        }
+        if proc.execed {
+            return Err(Errno::EACCES);
+        }
+    }
+    if proc.session.id != sid || proc.session.id == target_id {
+        return Err(Errno::EPERM);
+    }
+    proc.process_group_id = group;
 
     Ok(0)
 }
@@ -335,6 +407,7 @@ pub fn sys_execve(
     }
 
     // Close files.
+    proc.execed = true;
     proc.exec_path = pathname.clone();
     let should_close = proc
         .opened_files
@@ -358,6 +431,7 @@ pub fn sys_execve(
 
     ctx.get_user_context().set_rip(elf_entry);
     ctx.get_user_context().set_rsp(stack_top);
+    ctx.get_user_context().regs.rflags = Context::USER_RFLAGS;
 
     Ok(0)
 }

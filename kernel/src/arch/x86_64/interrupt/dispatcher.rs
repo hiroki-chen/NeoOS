@@ -21,7 +21,7 @@ use crate::{
         scheduler::FIFO_SCHEDULER,
         thread::{current, Thread, ThreadContext},
     },
-    signal::{send_signal, SigInfo, Signal},
+    signal::{force_fault, Signal},
     syscall::handle_syscall,
 };
 
@@ -85,52 +85,23 @@ pub async fn trap_dispatcher_user(
         }
 
         INVALID_OPCODE_INTERRUPT => {
-            kerror!("spawn(): invalid opcode.");
+            force_fault(thread, Signal::SIGILL);
             true
         }
-        STACK_SEGMENT_FAULT_INTERRUPT => {
-            // Report SEGSEV.
-            send_signal(
-                thread.parent.clone(),
-                -1,
-                SigInfo::new(Signal::SIGSEGV as i32, 0),
-            );
+        STACK_SEGMENT_FAULT_INTERRUPT | GENERAL_PROTECTION_INTERRUPT => {
+            force_fault(thread, Signal::SIGSEGV);
             true
-        }
-        GENERAL_PROTECTION_INTERRUPT => {
-            kerror!(
-                "spawn(): illegal instruction. Dumped context is {:#x?}",
-                ctx.get_user_context()
-            );
-            false
         }
         PAGE_FAULT_INTERRUPT => {
-            let cr2 = get_pf_addr();
-
-            if !handle_page_fault(cr2, ctx.get_user_context().errno) {
-                // Report SEGSEV.
-                send_signal(
-                    thread.parent.clone(),
-                    -1,
-                    SigInfo::new(Signal::SIGSEGV as i32, 0),
-                );
-                panic!(
-                    "cannot handle page fault! Dumepd context is {:#x?}",
-                    ctx.get_user_context()
-                );
-                true
-            } else {
-                true
+            if !handle_page_fault(get_pf_addr(), ctx.get_user_context().errno) {
+                force_fault(thread, Signal::SIGSEGV);
             }
+            true
         }
         super::DIVIDE_BY_ZERO_INTERRUPT
         | FLOATING_POINT_INTERRUPT
         | super::SIMD_FLOATING_POINT_INTERRUPT => {
-            send_signal(
-                thread.parent.clone(),
-                thread.id as i64,
-                SigInfo::new(Signal::SIGFPE as i32, 0),
-            );
+            force_fault(thread, Signal::SIGFPE);
             true
         }
         IRQ_MIN..=IRQ_MAX => handle_irq(tf as _, true, Some(should_yield)),

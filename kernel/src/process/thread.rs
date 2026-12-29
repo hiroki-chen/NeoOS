@@ -230,6 +230,10 @@ impl Thread {
         let forked_process = Arc::new(Mutex::new(Process {
             process_id: id,
             process_group_id: lock.process_group_id,
+            session: lock.session.clone(),
+            detached: lock.detached,
+            execed: false,
+            cpu: Default::default(),
             threads: Vec::new(),
             vm: vm.clone(),
             exec_path: lock.exec_path.clone(),
@@ -416,8 +420,7 @@ impl Thread {
         );
         context.set_rip(elf_entry);
         context.set_rsp(stack_top);
-        // IOPL | IF | RSVD
-        context.regs.rflags = 0x3202;
+        context.regs.rflags = Context::USER_RFLAGS;
 
         // Get stdio files.
         let stdio = init_stdio();
@@ -427,6 +430,10 @@ impl Thread {
             parent: Arc::new(Mutex::new(Process {
                 process_id: DEBUG_PROC_ID,
                 process_group_id: 0,
+                session: crate::fs::devfs::tty::Session::new(super::INIT_PID),
+                detached: false,
+                execed: false,
+                cpu: Default::default(),
                 threads: Vec::new(),
                 vm: vm.clone(),
                 exec_path: path.into(),
@@ -510,10 +517,13 @@ pub struct ThreadContext {
 }
 
 impl ThreadContext {
-    pub fn switch(&mut self) {
+    pub fn switch(&mut self) -> u64 {
         self.fp_state.fxrstor();
+        let start = crate::arch::cpu::tsc();
         self.user_context.start();
+        let elapsed = crate::arch::cpu::tsc().saturating_sub(start);
         self.fp_state.fxsave();
+        elapsed
     }
 
     pub fn get_trapno(&self) -> usize {
@@ -608,7 +618,8 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
         loop {
             let mut ctx = thread.take();
             // Perform a context switch.
-            ctx.switch();
+            let user_cycles = ctx.switch();
+            thread.parent.lock().cpu.charge_user(user_cycles);
 
             // syscall / trap: anyway, a context switch happens here.
             if !trap_dispatcher_user(&thread, &mut ctx, &mut should_yield, &mut exited).await {
@@ -676,6 +687,11 @@ pub fn init_process(first_proc: &str, args: &str) {
     {
         kinfo!("{}", thread.vm.lock().get_maps().unwrap());
     }
-    TTY.set_foreground(thread.id);
+    thread
+        .parent
+        .lock()
+        .session
+        .attach(&TTY, thread.id)
+        .unwrap();
     spawn(thread).unwrap();
 }

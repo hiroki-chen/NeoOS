@@ -34,6 +34,7 @@ pub mod memory;
 
 pub mod mm;
 pub mod process;
+mod random;
 pub mod signal;
 pub mod sync;
 pub mod syscall;

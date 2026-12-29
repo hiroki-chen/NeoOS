@@ -1,49 +1,32 @@
+//! Both device nodes use the boot-seeded kernel CSPRNG.
 use core::{any::Any, sync::atomic::Ordering};
 
-use alloc::sync::Arc;
 use rcore_fs::vfs::{make_rdev, FileType, INode, Metadata, PollStatus, Result, Timespec};
 
-use crate::{arch::cpu::rdrand, fs::INODE_COUNT, sync::mutex::SpinLockNoInterrupt as Mutex};
+use crate::fs::INODE_COUNT;
 
-struct RandomInner {
-    seed: u32,
-}
-
-/// /dev/random
-/// This is intended to be cryptographically secure, but this is left as future work.
-#[derive(Clone)]
 pub struct Random {
     id: u64,
-    inner: Arc<Mutex<RandomInner>>,
+    minor: usize,
 }
 
 impl Random {
-    pub fn new() -> Self {
+    pub fn new(minor: usize) -> Self {
         Self {
             id: INODE_COUNT.fetch_add(1, Ordering::SeqCst),
-            inner: Arc::new(Mutex::new(RandomInner {
-                seed: rdrand() as u32,
-            })),
+            minor,
         }
     }
 }
 
 impl INode for Random {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        let mut inner = self.inner.lock();
-
-        // A simple linear congruential generator (LCG).
-        // state = ((state * 1103515245) + 12345) & 0x7fffffff
-        for byte in buf.iter_mut() {
-            inner.seed = inner.seed.wrapping_mul(1103515245).wrapping_add(12345);
-            *byte = ((inner.seed / 65536) % 255) as u8;
-        }
-
+    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> Result<usize> {
+        crate::random::fill(buf);
         Ok(buf.len())
     }
 
-    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
-        Ok(0)
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
+        Err(rcore_fs::vfs::FsError::NotSupported)
     }
 
     fn as_any_ref(&self) -> &dyn Any {
@@ -51,14 +34,18 @@ impl INode for Random {
     }
 
     fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus::default())
+        Ok(PollStatus {
+            read: true,
+            write: false,
+            error: false,
+        })
     }
 
     /// stat /dev/random
     fn metadata(&self) -> Result<Metadata> {
         Ok(Metadata {
             dev: 1,
-            inode: 1,
+            inode: self.id as usize,
             size: 0,
             blk_size: 0,
             blocks: 0,
@@ -66,12 +53,11 @@ impl INode for Random {
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
             type_: FileType::CharDevice,
-            mode: 0o666,
+            mode: 0o444,
             nlinks: 1,
             uid: 0,
             gid: 0,
-            // Assume secure.
-            rdev: make_rdev(1, 9),
+            rdev: make_rdev(1, self.minor),
         })
     }
 

@@ -36,7 +36,8 @@ int main(int argc, char* argv[], char* envp[]) {
   char str[512];
   printf("input something: ");
   fflush(stdout);
-  scanf("%s\n", str);
+  if (scanf("%511s", str) != 1)
+    return 1;
   printf("The input is %s\n", str);
 
   return 0;

@@ -1,0 +1,71 @@
+// Regression tests for BusyBox time and first faults in a partial last page.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/times.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "usage line %d (%s), errno %d\n", \
+    __LINE__, #x, errno); return 1; } } while (0)
+
+static long micros(struct timeval t) {
+    return t.tv_sec * 1000000L + t.tv_usec;
+}
+static long cpu_us(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) != 0) return -1;
+    return t.tv_sec * 1000000L + t.tv_nsec / 1000;
+}
+
+int main(void) {
+    volatile unsigned char *p = mmap(NULL, 4097, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    // The last page is untouched until this access past the byte count.
+    CHECK(p[8191] == 0);
+    p[8191] = 42;
+    CHECK(p[8191] == 42);
+    struct rusage ru, children;
+    struct tms before, after;
+    struct timespec thread;
+    CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread) == 0);
+    CHECK(getrusage(RUSAGE_SELF, &ru) == 0);
+    CHECK(getrusage(42, &ru) == -1 && errno == EINVAL);
+    CHECK(times(&before) >= 0);
+    long start = cpu_us();
+    CHECK(start >= 0 && usleep(200000) == 0);
+    CHECK(cpu_us() - start < 150000);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        volatile unsigned long acc = 1;
+        long first = cpu_us();
+        CHECK(first >= 0);
+        do {
+            for (int i = 0; i < 50000; i++) acc = 33 * acc + i;
+        } while (cpu_us() - first < 30000);
+        for (int i = 0; i < 250; ++i) syscall(SYS_getpid);
+        _exit(0);
+    }
+    memset(&ru, 0xab, sizeof(ru));
+    int status;
+    CHECK(wait4(pid, &status, 0, &ru) == pid && status == 0);
+    CHECK(micros(ru.ru_utime) > 0 && micros(ru.ru_stime) > 0);
+    long sum = micros(ru.ru_utime) + micros(ru.ru_stime);
+    CHECK(sum >= 29998 && sum < 3000000);
+    CHECK(getrusage(RUSAGE_CHILDREN, &children) == 0);
+    CHECK(micros(children.ru_utime) == micros(ru.ru_utime));
+    CHECK(micros(children.ru_stime) == micros(ru.ru_stime));
+    CHECK(times(&after) >= 0 && after.tms_cutime + after.tms_cstime >= 2);
+    CHECK(wait4(pid, &status, WNOHANG, &ru) == -1 && errno == ECHILD);
+    printf("usage test PASSED (user %ld us, sys %ld us)\n",
+           micros(children.ru_utime), micros(children.ru_stime));
+    return 0;
+}

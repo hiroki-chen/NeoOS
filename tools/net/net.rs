@@ -18,6 +18,7 @@ mod pipe;
 mod pipe_tests;
 #[path = "../../kernel/src/sys/mod.rs"]
 mod sys;
+mod unix_tests;
 mod sync {
     pub use crate::mutex;
 }

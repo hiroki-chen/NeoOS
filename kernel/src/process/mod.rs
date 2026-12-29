@@ -28,6 +28,7 @@ mod init;
 pub mod ld;
 pub mod scheduler;
 pub mod thread;
+pub mod usage;
 
 lazy_static! {
     pub static ref KERNEL_PROCESS_LIST: RwLock<BTreeMap<u64, Arc<Mutex<Process>>>> =
@@ -70,6 +71,10 @@ pub struct Process {
     pub process_id: u64,
     /// Process group id.
     pub process_group_id: u64,
+    pub session: Arc<crate::fs::devfs::tty::Session>,
+    pub detached: bool,
+    pub execed: bool,
+    pub cpu: usage::Accounting,
     /// The thread lists.
     pub threads: Vec<u64>,
     /// struct mm_struct *mm; shared with threads.
@@ -267,12 +272,17 @@ pub fn exit_process(process: &Arc<Mutex<Process>>, status: i32) {
     let mut p = process.lock();
     p.wait_status = status;
     p.opened_files.clear();
+    if p.process_id == p.session.id {
+        p.session.disconnect();
+    }
     {
         let mut table = THREAD_TABLE.write();
         for id in p.threads.drain(..) {
             table.remove(&id);
         }
     }
+    // Freeze the final sample before wait4 can observe the zombie.
+    p.cpu.pause();
     p.event_bus.lock().set(Event::PROCESS_QUIT);
     p.notify_exit();
     kdebug!("process {} exit with {}", p.process_id, p.wait_status);

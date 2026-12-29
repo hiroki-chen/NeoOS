@@ -298,6 +298,23 @@ pub fn poll_running(thread: &Thread, cx: &mut core::task::Context<'_>) -> core::
     }
 }
 
+/// Deliver a synchronous CPU fault on the faulting thread's next return.
+/// Ignoring or blocking it would just retry the same instruction forever.
+/// The current thread is running, so it needs no wakeup.
+pub fn force_fault(thread: &Thread, signal: Signal) {
+    let signo = signal as usize;
+    let mut process = thread.parent.lock();
+    let mut inner = thread.inner.lock();
+    if inner.sigmask.contains(signo) || ignored(signo, process.actions[signo]) {
+        inner.sigmask.0 &= !(1 << (signo - 1));
+        process.actions[signo] = SigAction::default();
+    }
+    const SI_KERNEL: i32 = 128;
+    process
+        .sig_queue
+        .push_front((SigInfo::new(signo as i32, SI_KERNEL), thread.id as i64));
+}
+
 /// Queue a process-directed (-1) or thread-directed signal. A blocked
 /// signal stays pending until the target unblocks it.
 pub fn send_signal(target: Arc<Mutex<Process>>, dest: i64, info: SigInfo) {

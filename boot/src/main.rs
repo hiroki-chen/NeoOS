@@ -12,7 +12,7 @@ use boot_header::{GraphInfo, Header};
 use log::info;
 use uefi::{
     prelude::*,
-    proto::console::gop::GraphicsOutput,
+    proto::{console::gop::GraphicsOutput, rng::Rng},
     table::{
         boot::{MemoryDescriptor, MemoryType},
         cfg::{ACPI2_GUID, SMBIOS_GUID},
@@ -57,6 +57,17 @@ fn _main(handle: uefi::Handle, mut st: SystemTable<Boot>) -> Status {
         acpi_address as u64, smbios_address as u64
     );
     info!("_main(): UEFI bootloader successfullly started. ");
+
+    // Keep the seed on the loader stack alongside the header. Only its
+    // address crosses the boot protocol, so header diagnostics stay safe.
+    let mut seed = [0u8; 32];
+    let rng_seed = if firmware_seed(bs, &mut seed).is_some() {
+        seed.as_mut_ptr() as u64
+    } else {
+        // A failed firmware call may have partially filled the buffer.
+        unsafe { core::ptr::write_volatile(&mut seed, [0; 32]) };
+        0
+    };
 
     // Init framebuffer, although not used.
     let graph_info = get_graph_info(bs);
@@ -153,6 +164,7 @@ fn _main(handle: uefi::Handle, mut st: SystemTable<Boot>) -> Status {
         first_proc_len: config.first_proc.len() as _,
         args: config.args.as_ptr(),
         args_len: config.args.len() as _,
+        rng_seed,
     };
     // Jump to the kernel.
     let stack_top = config.kernel_stack_address + config.kernel_stack_size * PAGE_SIZE;
@@ -166,6 +178,12 @@ fn _main(handle: uefi::Handle, mut st: SystemTable<Boot>) -> Status {
             stack_top,
         )
     }
+}
+
+fn firmware_seed(bs: &BootServices, seed: &mut [u8; 32]) -> Option<()> {
+    let handle = bs.get_handle_for_protocol::<Rng>().ok()?;
+    let mut rng = bs.open_protocol_exclusive::<Rng>(handle).ok()?;
+    rng.get_rng(None, seed).ok()
 }
 
 /// Probe the framebuffer and enable it.

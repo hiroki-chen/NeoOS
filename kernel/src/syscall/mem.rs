@@ -8,10 +8,7 @@ use crate::{
     error::{Errno, KResult},
     fs::file::FileObject,
     memory::{brk_hook, is_page_aligned, mmap_hook, page_frame_number, KernelFrameAllocator},
-    mm::{
-        callback::{ArenaCallback, UserArenaCallback},
-        Arena, ArenaFlags, ArenaType,
-    },
+    mm::{callback::UserArenaCallback, Arena, ArenaFlags, ArenaType},
     process::thread::{Thread, ThreadContext},
     sys::{Prot, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE},
 };
@@ -29,16 +26,18 @@ pub fn sys_mmap(
     mmap_hook();
 
     let mut addr = syscall_registers[0];
-    let length = syscall_registers[1];
+    // mmap covers the full last page. Fault lookup and VM validation must
+    // agree even when the first touch falls past the requested byte count.
+    let length = syscall_registers[1]
+        .checked_next_multiple_of(PAGE_SIZE as u64)
+        .ok_or(Errno::ENOMEM)?;
     let prot = syscall_registers[2];
     let flags = syscall_registers[3];
-
-    // The argument `addr` is just a hint to the kernel that the thread recommends, but eventually it is up to the
-    // kernel to decide which address is the best one.
-    if addr == 0 {
-        // Although NULL is valid when using `mmap` to create mapping at arbitrary address, we still use a canonical
-        // address to do the mapping since it is portable to do so.
-        addr = PAGE_SIZE as _;
+    if length == 0 || (flags & MAP_FIXED != 0 && !is_page_aligned(addr)) {
+        return Err(Errno::EINVAL);
+    }
+    if flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED != 0 {
+        return Err(Errno::ENOSYS);
     }
 
     if (flags & MAP_SHARED == 0)
@@ -53,30 +52,21 @@ pub fn sys_mmap(
     let prot = Prot::from_bits_truncate(prot);
     let mut proc = thread.parent.lock();
 
-    if flags & MAP_FIXED != 0 {
-        // Don't interpret addr as a hint: place the mapping at
-        // exactly that address.  addr must be suitably aligned: for
-        // most architectures a multiple of the page size is
-        // sufficient; however, some architectures may impose
-        // additional restrictions.  If the memory region specified
-        // by addr and length overlaps pages of any existing
-        // mapping(s), then the overlapped part of the existing
-        // mapping(s) will be discarded.  If the specified address
-        // cannot be used, mmap() will fail.
-        // thread.vm.lock().
-        thread.vm.lock().remove_addr(addr, length as _)?;
-    } else {
-        // We follow the hint, but if there is no free memory, we force
-        // use another address to map.
+    if flags & MAP_FIXED == 0 {
         addr = page_frame_number(thread.vm.lock().cur_heap_end() + PAGE_SIZE as u64 - 1);
     }
+    // Check the complete range before removing a fixed mapping or walking
+    // page tables. No user mapping may enter the noncanonical gap.
+    if !crate::memory::check_within_user(addr, length as usize) {
+        return Err(Errno::ENOMEM);
+    }
 
-    // Then, we push the region back again into the process memory area.
+    if flags & MAP_FIXED != 0 {
+        thread.vm.lock().remove_addr(addr, length as _)?;
+    }
+
     if flags & MAP_ANONYMOUS != 0 {
-        let callback: Box<dyn ArenaCallback> = match flags & MAP_SHARED != 0 {
-            true => todo!(),
-            false => Box::new(UserArenaCallback::new(KernelFrameAllocator)),
-        };
+        let callback = Box::new(UserArenaCallback::new(KernelFrameAllocator));
 
         thread.vm.lock().add(Arena {
             range: addr..addr + length,
@@ -131,6 +121,9 @@ pub fn sys_mprotect(
     let len = syscall_registers[1];
     let prot = syscall_registers[2];
 
+    if !crate::memory::check_within_user(addr, len as usize) {
+        return Err(Errno::ENOMEM);
+    }
     if !is_page_aligned(addr) {
         // The pointer must be aligned.
         return Err(Errno::EINVAL);

@@ -10,6 +10,7 @@ pub const AT_PHNUM: u8 = 5;
 pub const AT_PAGESZ: u8 = 6;
 pub const AT_BASE: u8 = 7;
 pub const AT_ENTRY: u8 = 9;
+pub const AT_RANDOM: u8 = 25;
 
 pub struct StackWriter {
     stack: u64,
@@ -48,6 +49,12 @@ impl InitInfo {
     /// Returns the stack top.
     pub unsafe fn push_at(&self, stack: u64) -> u64 {
         let mut writer = StackWriter { stack };
+        // libc uses AT_RANDOM for stack canaries. Refresh it on every exec.
+        let mut random = zeroize::Zeroizing::new([0u8; 16]);
+        crate::random::fill(&mut *random);
+        writer.write(&*random);
+        let random_addr = writer.stack as usize;
+
         // Push the program name.
         writer.write_str(&self.args[0]);
 
@@ -75,6 +82,7 @@ impl InitInfo {
 
         // Auxiliary vectors in ELF loader.
         writer.write(&auxv_terminator);
+        writer.write(&[AT_RANDOM as usize, random_addr]);
         self.auxv.iter().for_each(|(key, value)| {
             writer.write(&[*key as usize, *value]);
         });
