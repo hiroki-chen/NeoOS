@@ -16,7 +16,7 @@ use crate::{
     fs::{
         epoll::EpollInstance,
         file::{do_dup, File, FileObject, FileOpenOption, FileType, Seek},
-        InodeOpType, AT_FDCWD,
+        pipe, InodeOpType, AT_FDCWD,
     },
     process::thread::{Thread, ThreadContext},
     sys::{
@@ -76,6 +76,12 @@ fn deadline(timeout: u64) -> Option<Duration> {
 }
 
 fn readiness(file: &FileObject, events: u16) -> u16 {
+    if let FileObject::File(f) = file {
+        if let Some(pipe) = f.pipe() {
+            let (status, hung_up) = pipe.readiness();
+            return crate::sys::poll_mask(events, status, hung_up);
+        }
+    }
     let Ok(status) = file.poll() else {
         return PollEvents::ERR.bits();
     };
@@ -285,6 +291,43 @@ pub fn sys_close(
     proc.remove_file(fd).map(|_| 0)
 }
 
+pub fn sys_pipe(thread: &Thread, addr: u64, flags: u64) -> KResult<usize> {
+    let flags = flags as u32 as u64;
+    if flags & !(Oflags::NONBLOCK | Oflags::CLOEXEC).bits() != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let flags = Oflags::from_bits_truncate(flags);
+    let mut proc = thread.parent.lock();
+    let mut free = (0..=i32::MAX as u64).filter(|fd| !proc.fd_exists(*fd));
+    let read_fd = free.next().ok_or(Errno::EMFILE)?;
+    let write_fd = free.next().ok_or(Errno::EMFILE)?;
+
+    // Keep the table locked until both ends are installed. A bad output
+    // pointer must leave neither descriptor behind.
+    write_user_record(thread, addr, [read_fd as i32, write_fd as i32])?;
+    let id = crate::fs::INODE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let (reader, writer) = pipe::PipeEnd::pair(id as usize);
+    let path = alloc::format!("pipe:[{id}]");
+    for (fd, end, mut mode) in [
+        (read_fd, reader, FileOpenOption::READ),
+        (write_fd, writer, FileOpenOption::WRITE),
+    ] {
+        mode.set(
+            FileOpenOption::NON_BLOCKING,
+            flags.contains(Oflags::NONBLOCK),
+        );
+        let file = File::new(
+            end,
+            &path,
+            flags.contains(Oflags::CLOEXEC),
+            mode,
+            FileType::PIPE,
+        );
+        proc.opened_files.insert(fd, FileObject::File(file));
+    }
+    Ok(0)
+}
+
 pub async fn sys_ioctl(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
@@ -298,6 +341,13 @@ pub async fn sys_ioctl(
 
     let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
     if let FileObject::File(f) = &file {
+        if let Some(pipe) = f.pipe() {
+            const FIONREAD: u32 = 0x541b;
+            return match cmd as u32 {
+                FIONREAD => write_user_record(thread, arg1, pipe.available() as i32),
+                _ => Err(Errno::ENOTTY),
+            };
+        }
         if let Some(tty) = f
             .inode
             .as_any_ref()
@@ -325,7 +375,8 @@ pub async fn sys_poll(
     let mut fds = if count == 0 {
         Vec::new()
     } else {
-        thread.vm.lock().get_slice::<Pollfd>(addr, count)?.to_vec()
+        let input = thread.vm.lock().get_slice::<Pollfd>(addr, count)?;
+        input.to_vec()
     };
     loop {
         let mut ready = 0;
@@ -383,9 +434,28 @@ pub async fn sys_read(
     file.read(slice).await
 }
 
+// Blocking writes larger than PIPE_BUF may span several wakeups. Preserve
+// partial progress for the syscall's interrupt and restart handling.
+async fn write_user(file: &FileObject, buf: &[u8], written: &mut usize) -> KResult<usize> {
+    if !matches!(file, FileObject::File(f) if f.ty == FileType::PIPE && !f.nonblocking()) {
+        return file.write(buf).await;
+    }
+    loop {
+        match file.write(&buf[*written..]).await {
+            Ok(0) => return Ok(*written),
+            Ok(n) => *written += n,
+            Err(_) if *written > 0 => return Ok(*written),
+            Err(err) => return Err(err),
+        }
+        if *written == buf.len() {
+            return Ok(*written);
+        }
+    }
+}
+
 pub async fn sys_write(
     thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
+    written: &mut usize,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
     let file_fd = syscall_registers[0];
@@ -409,7 +479,7 @@ pub async fn sys_write(
     } else {
         thread.vm.lock().get_slice::<u8>(buf, len)?
     };
-    file.write(slice).await
+    write_user(&file, slice, written).await
 }
 
 /// The readv() system call reads iovcnt buffers from the file associated with the file descriptor fd into the buffers
@@ -436,10 +506,11 @@ pub async fn sys_readv(
     if iov_count == 0 {
         return Ok(0);
     }
-    let capacity = thread
+    let vectors = thread
         .vm
         .lock()
-        .get_slice::<IoVec>(iov_addr, iov_count as _)?
+        .get_slice::<IoVec>(iov_addr, iov_count as _)?;
+    let capacity = vectors
         .iter()
         .fold(0usize, |sum, iov| sum.saturating_add(iov.iov_len));
     if capacity == 0 {
@@ -471,7 +542,7 @@ pub async fn sys_readv(
 /// Musl invokes this syscall to do `__stdio_write`.
 pub async fn sys_writev(
     thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
+    written: &mut usize,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
     let fd = syscall_registers[0];
@@ -484,7 +555,7 @@ pub async fn sys_writev(
         .collect::<Vec<_>>();
 
     let file = thread.parent.lock().get_fd_ref(fd)?.clone();
-    file.write(&io_vectors).await
+    write_user(&file, &io_vectors, written).await
 }
 
 /// Changes the current working directory.
@@ -523,6 +594,9 @@ pub async fn sys_sendfile(
     let count = syscall_registers[3];
 
     let src = thread.parent.lock().get_fd_ref(in_fd)?.clone();
+    if matches!(&src, FileObject::File(f) if f.ty == FileType::PIPE) {
+        return Err(Errno::EINVAL);
+    }
     let dst = thread.parent.lock().get_fd_ref(out_fd)?.clone();
     let mut buf = vec![0u8; count.min(65536) as usize];
     let pos = if offset == 0 {
@@ -588,9 +662,9 @@ pub fn sys_getcwd(
     Ok(buf_ptr.as_ptr() as usize)
 }
 
-/// Copy a Linux stat record to userspace. These output buffers may be
+/// Copy a Linux ABI record to userspace. These output buffers may be
 /// unaligned or span two pages, including pages not yet faulted in.
-fn write_stat<T>(thread: &Thread, addr: u64, value: T) -> KResult<usize> {
+fn write_user_record<T>(thread: &Thread, addr: u64, value: T) -> KResult<usize> {
     let end = addr
         .checked_add(core::mem::size_of::<T>() as u64)
         .ok_or(Errno::EFAULT)?;
@@ -606,7 +680,7 @@ fn write_stat<T>(thread: &Thread, addr: u64, value: T) -> KResult<usize> {
             pos += n as u64;
         }
     }
-    // SAFETY: both Stat and StatFs are initialized integer-only ABI records.
+    // SAFETY: callers supply initialized integer-only ABI records.
     unsafe { (addr as *mut T).write_unaligned(value) };
     Ok(0)
 }
@@ -629,11 +703,23 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
     // The initial stdio descriptors refer directly to the tty, outside MountFS.
     let info = if dev == crate::fs::devfs::DEVICE_ID {
         crate::fs::devfs::DEV_FS.info()
+    } else if dev == pipe::DEVICE_ID {
+        rcore_fs::vfs::FsInfo {
+            bsize: PAGE_SIZE,
+            frsize: PAGE_SIZE,
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            namemax: 255,
+        }
     } else {
         inode.fs().info()
     };
     let (magic, readonly) = match dev {
         crate::fs::devfs::DEVICE_ID => (0x1373, false),
+        pipe::DEVICE_ID => (0x50495045, false),
         crate::fs::proc::PROC_ID => (0x9fa0, true),
         crate::fs::proc::SYS_ID => (0x62656572, true),
         #[cfg(feature = "mount_apfs")]
@@ -658,7 +744,7 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
         f_flags: 0x20 | u64::from(readonly), // ST_VALID | ST_RDONLY
         f_spare: [0; 4],
     };
-    write_stat(thread, regs[1], stat)
+    write_user_record(thread, regs[1], stat)
 }
 
 pub fn sys_lstat(
@@ -929,7 +1015,7 @@ pub fn sys_fstat(
         _ => return Err(Errno::EBADF),
     };
     let metadata = inode.metadata().map_err(fserror_to_kerror)?;
-    write_stat(thread, stat, Stat::from(metadata))
+    write_user_record(thread, stat, Stat::from(metadata))
 }
 
 /// This system call is used to add, modify, or remove entries in the interest list of the epoll(7) instance referred to by the file descriptor epfd. It requests that the operation op be performed for the target file descriptor, fd.
@@ -962,7 +1048,8 @@ pub fn sys_epoll_ctl(
                 data: 0,
             }
         } else {
-            unsafe { thread.vm.lock().get_ptr(event)?.read()? }
+            let input = thread.vm.lock().get_ptr(event)?;
+            unsafe { input.read()? }
         };
 
         epoll.epoll_ctl(fd, op, event)
@@ -1019,11 +1106,11 @@ pub async fn sys_epoll_pwait(
             }
         }
         if !result.is_empty() {
-            thread
+            let output = thread
                 .vm
                 .lock()
-                .get_mut_slice::<EpollEvent>(regs[1], result.len())?
-                .clone_from_slice(&result);
+                .get_mut_slice::<EpollEvent>(regs[1], result.len())?;
+            output.clone_from_slice(&result);
             return Ok(result.len());
         }
         if until.is_some_and(|end| tick_microsecond() >= end) {
@@ -1258,7 +1345,7 @@ fn do_stat(
         .lock()
         .read_inode_at(dfd, &filename, follow_symlink)?;
     let metadata = inode.metadata().map_err(fserror_to_kerror)?;
-    write_stat(thread, statbuf as u64, Stat::from(metadata))
+    write_user_record(thread, statbuf as u64, Stat::from(metadata))
 }
 
 fn do_mkdir(thread: &Arc<Thread>, dirfd: u64, pathname: *const u8, mode: u64) -> KResult<usize> {

@@ -516,6 +516,7 @@ pub enum FcntlCommand {
     FSetfl = 4,
     /// Duplicate
     FDupfdCloexec = 1030,
+    FGetpipeSz = 1032,
     #[num_enum(default)]
     Unknown,
 }

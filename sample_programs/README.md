@@ -20,6 +20,10 @@ Run `/bin/sysinfo` to check the memory and filesystem counters used by
 BusyBox `free -h` and `df -h`. The test opens a demand-paged path, reads
 proc files in seven-byte chunks and compares `statfs` with `fstatfs`.
 
+Run `/bin/pipe_test` to check anonymous pipes, descriptor flags, blocking
+writes, EOF and SIGPIPE. In the shell, `yes | head -n 3` should print three
+lines and return to the prompt.
+
 Run `/bin/tty_test` in the foreground. Type `x` at the first prompt and
 `xyz` at the second without pressing Enter. It checks terminal resizing,
 SIGWINCH, raw input, polling and VMIN/VTIME.

@@ -41,16 +41,23 @@ impl IoVec {
         iov_ptr: *const Self,
         iov_count: usize,
     ) -> KResult<Vec<Vec<u8>>> {
-        let vm = thread.vm.lock();
         if iov_count == 0 {
             return Ok(Vec::new());
         }
-        let io_vectors = vm.get_slice::<Self>(iov_ptr as u64, iov_count)?;
+        let io_vectors = thread
+            .vm
+            .lock()
+            .get_slice::<Self>(iov_ptr as u64, iov_count)?;
 
         let mut v = Vec::with_capacity(io_vectors.len());
         for iov in io_vectors.iter() {
             if iov.iov_len != 0 {
-                v.push(vm.get_slice::<u8>(iov.iov_base as _, iov.iov_len)?.to_vec());
+                let src = thread
+                    .vm
+                    .lock()
+                    .get_slice::<u8>(iov.iov_base as _, iov.iov_len)?;
+                // Dereferencing a lazy user page may take the VM lock again.
+                v.push(src.to_vec());
             }
         }
 
@@ -67,8 +74,10 @@ impl IoVec {
         if buf.is_empty() || iov_count == 0 {
             return Ok(0);
         }
-        let vm = thread.vm.lock();
-        let io_vectors = vm.get_slice::<Self>(iov_ptr as u64, iov_count)?;
+        let io_vectors = thread
+            .vm
+            .lock()
+            .get_slice::<Self>(iov_ptr as u64, iov_count)?;
         let mut cur = 0usize;
         for iov in io_vectors.iter() {
             if cur == buf.len() {
@@ -76,7 +85,10 @@ impl IoVec {
             }
             let n = (buf.len() - cur).min(iov.iov_len);
             if n != 0 {
-                let dst = vm.get_mut_slice::<u8>(iov.iov_base as u64, n)?;
+                let dst = thread
+                    .vm
+                    .lock()
+                    .get_mut_slice::<u8>(iov.iov_base as u64, n)?;
                 dst.copy_from_slice(&buf[cur..cur + n]);
                 cur += n;
             }

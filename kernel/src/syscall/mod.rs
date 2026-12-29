@@ -402,12 +402,14 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
     );
 
     let mut restart = false;
+    let mut written = 0;
     let result = {
         let mut call = pin!(do_handle_syscall(
             thread,
             ctx,
             syscall_number,
-            syscall_registers
+            syscall_registers,
+            &mut written,
         ));
         let mut waiting = false;
         let result = poll_fn(|cx| {
@@ -432,7 +434,13 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
             if let Some(action) = crate::signal::pending_action(thread) {
                 restart = matches!(
                     syscall_number,
-                    SYS_READ | SYS_READV | SYS_WAIT4 | SYS_ACCEPT | SYS_ACCEPT4
+                    SYS_READ
+                        | SYS_READV
+                        | SYS_WRITE
+                        | SYS_WRITEV
+                        | SYS_WAIT4
+                        | SYS_ACCEPT
+                        | SYS_ACCEPT4
                 ) && action
                     .sa_flags
                     .contains(crate::signal::SignalActionFlags::RESTART);
@@ -444,6 +452,14 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
         if waiting {
             thread.inner.lock().signal_waker = None;
         }
+        result
+    };
+    // A signal may cancel a large pipe write while it waits for more room.
+    // Report bytes already visible to the reader instead of replaying them.
+    let result = if written > 0 && result == Err(Errno::EINTR) {
+        restart = false;
+        Ok(written)
+    } else {
         result
     };
     if restart {
@@ -477,6 +493,7 @@ async fn do_handle_syscall(
     ctx: &mut ThreadContext,
     syscall_number: u64,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
+    written: &mut usize,
 ) -> KResult<usize> {
     syscall_hook();
 
@@ -484,7 +501,7 @@ async fn do_handle_syscall(
         SYS_PREAD64 => sys_pread(thread, ctx, syscall_registers).await,
         SYS_PWRITE64 => sys_pwrite(thread, ctx, syscall_registers),
         SYS_READ => sys_read(thread, ctx, syscall_registers).await,
-        SYS_WRITE => sys_write(thread, ctx, syscall_registers).await,
+        SYS_WRITE => sys_write(thread, written, syscall_registers).await,
         SYS_OPEN => sys_open(thread, ctx, syscall_registers),
         SYS_OPENAT => sys_openat(thread, ctx, syscall_registers),
         SYS_FTRUNCATE => sys_ftruncate(thread, syscall_registers),
@@ -496,7 +513,7 @@ async fn do_handle_syscall(
         SYS_CLOSE => sys_close(thread, ctx, syscall_registers),
         SYS_POLL => sys_poll(thread, ctx, syscall_registers).await,
         SYS_READV => sys_readv(thread, ctx, syscall_registers).await,
-        SYS_WRITEV => sys_writev(thread, ctx, syscall_registers).await,
+        SYS_WRITEV => sys_writev(thread, written, syscall_registers).await,
         SYS_LSEEK => sys_lseek(thread, ctx, syscall_registers),
         SYS_CHDIR => sys_chdir(thread, ctx, syscall_registers),
         SYS_SYNC => crate::fs::ROOT_INODE
@@ -543,6 +560,8 @@ async fn do_handle_syscall(
         SYS_READLINK => sys_readlink(thread, ctx, syscall_registers),
         SYS_READLINKAT => sys_readlinkat(thread, ctx, syscall_registers),
         SYS_SENDFILE => sys_sendfile(thread, ctx, syscall_registers).await,
+        SYS_PIPE => sys_pipe(thread, syscall_registers[0], 0),
+        SYS_PIPE2 => sys_pipe(thread, syscall_registers[0], syscall_registers[1]),
         SYS_DUP => sys_dup(thread, ctx, syscall_registers),
         SYS_DUP2 => sys_dup2(thread, ctx, syscall_registers),
         SYS_DUP3 => sys_dup3(thread, ctx, syscall_registers),

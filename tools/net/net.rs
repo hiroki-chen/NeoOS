@@ -13,6 +13,9 @@ macro_rules! kwarn {
 mod error;
 #[path = "../../kernel/src/sync/mutex.rs"]
 pub mod mutex;
+#[path = "../../kernel/src/fs/pipe.rs"]
+mod pipe;
+mod pipe_tests;
 #[path = "../../kernel/src/sys/mod.rs"]
 mod sys;
 mod sync {

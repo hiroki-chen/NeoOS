@@ -23,12 +23,13 @@ use crate::{
     },
     net::Socket,
     process::thread::{current, Thread},
+    signal::{send_signal, SigInfo, Signal},
     sys::FcntlCommand,
     syscall::Oflags,
     utils::update_inode_time,
 };
 
-use super::{epoll::EpollInstance, InodeOpType};
+use super::{epoll::EpollInstance, pipe, InodeOpType};
 
 bitflags! {
         #[derive(Default)]
@@ -153,8 +154,22 @@ impl File {
         }
     }
 
+    pub fn pipe(&self) -> Option<&pipe::PipeEnd> {
+        self.inode.as_any_ref().downcast_ref()
+    }
+
+    pub fn nonblocking(&self) -> bool {
+        self.file_option
+            .read()
+            .open_option
+            .contains(FileOpenOption::NON_BLOCKING)
+    }
+
     /// Performs a memory mapping.
     pub fn mmap(&self, area: &MMapArea) -> KResult<()> {
+        if self.ty == FileType::PIPE {
+            return Err(Errno::ENODEV);
+        }
         if self.inode.metadata().unwrap().type_ != rcore_fs::vfs::FileType::File {
             return Err(Errno::EACCES);
         }
@@ -201,6 +216,12 @@ impl File {
     }
 
     async fn read_inner(&self, position: Option<usize>, buf: &mut [u8]) -> KResult<usize> {
+        if let Some(pipe) = self.pipe() {
+            if position.is_some() {
+                return Err(Errno::ESPIPE);
+            }
+            return pipe.read(buf, self.nonblocking()).await;
+        }
         if let Some(tty) = self
             .inode
             .as_any_ref()
@@ -252,6 +273,9 @@ impl File {
     }
 
     fn write_inner(&self, position: Option<usize>, buf: &[u8]) -> KResult<usize> {
+        if self.ty == FileType::PIPE {
+            return Err(Errno::ESPIPE);
+        }
         let mut options = self.file_option.write();
         if !options.open_option.contains(FileOpenOption::WRITE) {
             return Err(Errno::EBADF);
@@ -284,6 +308,9 @@ impl File {
     }
 
     pub fn seek(&mut self, seek: Seek) -> KResult<usize> {
+        if self.ty == FileType::PIPE {
+            return Err(Errno::ESPIPE);
+        }
         let mut options = self.file_option.write();
         let (base, delta) = match seek {
             Seek::Start(offset) => (0, offset),
@@ -302,6 +329,9 @@ impl File {
     }
 
     pub fn resize(&self, size: usize) -> KResult<()> {
+        if self.ty == FileType::PIPE {
+            return Err(Errno::EINVAL);
+        }
         if !self
             .file_option
             .read()
@@ -320,10 +350,16 @@ impl File {
     }
 
     pub fn sync_all(&self) -> KResult<()> {
+        if self.ty == FileType::PIPE {
+            return Err(Errno::EINVAL);
+        }
         self.inode.sync_all().map_err(fserror_to_kerror)
     }
 
     pub fn sync_data(&self) -> KResult<()> {
+        if self.ty == FileType::PIPE {
+            return Err(Errno::EINVAL);
+        }
         self.inode.sync_data().map_err(fserror_to_kerror)
     }
 
@@ -365,6 +401,13 @@ impl File {
         let cmd = FcntlCommand::from(raw_cmd);
 
         match cmd {
+            FcntlCommand::FGetpipeSz => {
+                if self.ty == FileType::PIPE {
+                    Ok(pipe::CAPACITY)
+                } else {
+                    Err(Errno::EBADF)
+                }
+            }
             FcntlCommand::FSetfd => {
                 self.fd_cloexec = arg & 0x1 != 0;
                 Ok(0)
@@ -442,6 +485,7 @@ impl FileObject {
             FileObject::File(file) => file.fcntl(fd, thread, cmd, arg),
             FileObject::Socket(socket) => match FcntlCommand::from(cmd) {
                 FcntlCommand::FGetfd => Ok(socket.cloexec() as usize),
+                FcntlCommand::FGetpipeSz => Err(Errno::EBADF),
                 FcntlCommand::FSetfd => {
                     socket.set_cloexec(arg & 1 != 0);
                     Ok(0)
@@ -457,6 +501,18 @@ impl FileObject {
     pub async fn write(&self, buf: &[u8]) -> KResult<usize> {
         match self {
             FileObject::File(file) => {
+                if let Some(pipe) = file.pipe() {
+                    let result = pipe.write(buf, file.nonblocking()).await;
+                    if result == Err(Errno::EPIPE) {
+                        let thread = current()?;
+                        send_signal(
+                            thread.parent.clone(),
+                            thread.id as i64,
+                            SigInfo::new(Signal::SIGPIPE as i32, 0),
+                        );
+                    }
+                    return result;
+                }
                 if let Some(tty) = file
                     .inode
                     .as_any_ref()

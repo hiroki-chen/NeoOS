@@ -21,6 +21,7 @@ mod boot_archive;
 pub mod devfs;
 pub mod epoll;
 pub mod file;
+pub mod pipe;
 pub mod proc;
 
 #[cfg(feature = "apfs")]
