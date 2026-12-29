@@ -41,12 +41,9 @@ pub static CPU_NUM: spin::Once<usize> = spin::Once::new();
 #[cfg(feature = "multiprocessor")]
 pub static BSP_ID: spin::Once<u32> = spin::Once::new();
 
-/// Although this static mutable array is safe as long as each core does not access other's data structure.
+/// Each CPU publishes its state once. Other CPUs can enqueue IPIs via the queue lock.
 #[cfg(feature = "multiprocessor")]
-pub static mut CPUS: [spin::Once<AbstractCpu>; MAX_CPU_NUM] = {
-    const CPU: spin::Once<AbstractCpu> = spin::Once::new();
-    [CPU; MAX_CPU_NUM]
-};
+pub static CPUS: [Once<AbstractCpu>; MAX_CPU_NUM] = [const { Once::new() }; MAX_CPU_NUM];
 
 /// The Floating-Point (FP) unit is a specialized hardware component that performs floating-point arithmetic operations,
 /// such as addition, subtraction, multiplication, and division, on real numbers. The FP unit is designed to handle
@@ -96,10 +93,10 @@ impl FpState {
         assert!(core::mem::size_of::<Self>() == 0x200);
 
         Self {
-            // RESET_VALUE = 0x1f80
+            // Use the x87 and SSE reset values. MXCSR_MASK is only
+            // reported by FXSAVE and cannot set the x87 exception masks.
+            fcw: 0x037f,
             mxcsr: 0x1f80,
-            // Initial value for fctrl register.
-            mxcsr_mask: 0x037f,
             ..Default::default()
         }
     }
@@ -207,13 +204,11 @@ impl AbstractCpu {
         }
     }
 
-    pub fn current() -> KResult<&'static mut Self> {
-        unsafe {
-            CPUS.get_mut(cpu_id())
-                .ok_or(Errno::EEXIST)?
-                .get_mut()
-                .ok_or(Errno::EINVAL)
-        }
+    pub fn current() -> KResult<&'static Self> {
+        CPUS.get(cpu_id())
+            .ok_or(Errno::EEXIST)?
+            .get()
+            .ok_or(Errno::EINVAL)
     }
 
     pub fn push_event(&self, cb: Box<dyn Fn() + Send + 'static>) {
@@ -254,17 +249,14 @@ pub fn init_current_cpu(
     tss: &'static TaskStateSegment,
     stack_addr: u64,
 ) -> KResult<()> {
-    unsafe {
-        let current = CPUS.get_mut(cpu_id()).ok_or(Errno::EEXIST)?;
-        current.call_once(|| AbstractCpu::new(gdt_addr, tss, stack_addr));
-    }
-
+    let current = CPUS.get(cpu_id()).ok_or(Errno::EEXIST)?;
+    current.call_once(|| AbstractCpu::new(gdt_addr, tss, stack_addr));
     Ok(())
 }
 
 pub fn cpuid() -> CpuId {
     CpuId::with_cpuid_fn(|a, c| {
-        let result = unsafe { core::arch::x86_64::__cpuid_count(a, c) };
+        let result = core::arch::x86_64::__cpuid_count(a, c);
         CpuIdResult {
             eax: result.eax,
             ebx: result.ebx,

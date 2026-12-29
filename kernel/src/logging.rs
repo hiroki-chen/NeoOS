@@ -114,7 +114,7 @@ macro_rules! println {
         print!("\n")
     };
     ($($arg:tt)*) => {{
-        print!("{}", format_args_nl!($($arg)*));
+        print!("{}\n", format_args!($($arg)*));
     }};
 }
 

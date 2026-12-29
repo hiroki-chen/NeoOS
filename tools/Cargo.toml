@@ -1,2 +1,3 @@
 [workspace]
-members = ["tcp_ip"]
+resolver = "2"
+members = ["tcp_ip", "apfs", "net"]

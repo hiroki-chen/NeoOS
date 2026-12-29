@@ -4,7 +4,11 @@
 //!
 //! For our simple kernel, we choose to design the most popular scheduling algorithm (Round-Robin) and Priority-based one.
 
-use core::{future::Future, pin::Pin, task::Context};
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
 
 use alloc::{
     boxed::Box,
@@ -21,7 +25,7 @@ use crate::{
         cpu::{cpu_id, CPU_NUM},
         interrupt::ipi::{send_ipi, IpiType},
     },
-    sync::mutex::SpinLock as Mutex,
+    sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
 use super::thread::ThreadState;
@@ -29,6 +33,7 @@ use super::thread::ThreadState;
 type RRTask = (Task, TaskInfo);
 
 lazy_static! {
+    static ref WAITERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
     pub static ref FIFO_SCHEDULER: Scheduler = Scheduler::new(Box::new(Fifo::new()));
 
     // TODO: Choose time quantum?
@@ -38,11 +43,33 @@ lazy_static! {
     pub static ref TASK_MIGRATION: RwLock<Option<(u64, u64)>> = RwLock::new(None);
 }
 
+/// Wake outside the interrupt handler, after devices have been serviced.
+pub fn notify_waiters() {
+    let waiters = core::mem::take(&mut *WAITERS.lock());
+    for waiter in waiters {
+        waiter.wake();
+    }
+}
+
+/// Sleep until the next device interrupt or scheduler timer tick.
+pub async fn wait_for_interrupt() {
+    let mut registered = false;
+    core::future::poll_fn(|cx| {
+        if registered {
+            return Poll::Ready(());
+        }
+        registered = true;
+        WAITERS.lock().push(cx.waker().clone());
+        Poll::Pending
+    })
+    .await
+}
+
 /// Calculates the summed priority of the task queue. We simply add them up.
 fn get_cumulative_priority(queue: &VecDeque<Arc<Task>>) -> u64 {
     queue
         .iter()
-        .filter(|&task| task.running())
+        .filter(|&task| task.waiting())
         .map(|task| task.priority)
         .sum()
 }
@@ -68,17 +95,17 @@ pub struct Task {
 impl Task {
     pub fn sleeping(&self) -> bool {
         let state = *self.state.lock();
-        matches!(ThreadState::SLEEPING, state)
+        matches!(state, ThreadState::SLEEPING)
     }
 
     pub fn running(&self) -> bool {
         let state = *self.state.lock();
-        matches!(ThreadState::RUNNING, state)
+        matches!(state, ThreadState::RUNNING)
     }
 
     pub fn waiting(&self) -> bool {
         let state = *self.state.lock();
-        matches!(ThreadState::WAITING, state)
+        matches!(state, ThreadState::WAITING)
     }
 
     pub fn set_sleeping(&self) {
@@ -181,19 +208,15 @@ impl SchedAlgorithm for Fifo {
         match self.task_list.read().get(&cpu) {
             Some(task_list) => {
                 let mut lock = task_list.lock();
-                task_list
-                    .lock()
-                    .iter()
-                    .position(|task| task.waiting())
-                    .map(|idx| (lock.remove(idx).unwrap(), None))
+                let idx = lock.iter().position(|task| task.waiting())?;
+                Some((lock.remove(idx)?, None))
             }
             None => None,
         }
     }
 
     fn schedule(&self) -> Option<Arc<Task>> {
-        let cpu = cpu_id() as u64;
-        self.task_list.read().get(&cpu).unwrap().lock().pop_front()
+        self.first_ready().map(|(task, _)| task)
     }
 
     fn ty(&self) -> ScheduleType {
@@ -347,7 +370,7 @@ impl Scheduler {
     pub fn start_schedule(&self) {
         // Pick only one thread/process/task (anyway, in the view of the kernel, they are the same) at once.
         if let Some((task, task_info)) = self.algorithm.first_ready() {
-            task.set_sleeping();
+            task.set_running();
 
             // Make an explicit poll.
             let waker = waker_ref(&task);
@@ -355,6 +378,12 @@ impl Scheduler {
 
             // Still not ok. Add to the task list again.
             if task.future.lock().as_mut().poll(&mut ctx).is_pending() {
+                // A wake during poll (including yield_now) must survive Pending.
+                let mut state = task.state.lock();
+                if matches!(*state, ThreadState::RUNNING) {
+                    *state = ThreadState::SLEEPING;
+                }
+                drop(state);
                 self.add_task(task.clone(), task_info);
             }
         }

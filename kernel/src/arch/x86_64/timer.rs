@@ -3,7 +3,10 @@ use core::{sync::atomic::Ordering, time::Duration};
 use atomic_enum::atomic_enum;
 use lazy_static::lazy_static;
 
-use crate::error::{Errno, KResult};
+use crate::{
+    error::{Errno, KResult},
+    float::FloatExt,
+};
 
 use super::{
     apic::LOCAL_APIC,
@@ -67,7 +70,8 @@ pub fn rdtsc_timer() -> Duration {
     let freq = *CPU_FREQUENCY.get().unwrap();
     let rdtsc = unsafe { core::arch::x86_64::_rdtsc() };
 
-    Duration::from_nanos(((rdtsc * 1000) as f64 / freq).round() as u64)
+    // The calibrated frequency is in GHz (cycles per nanosecond).
+    Duration::from_nanos((rdtsc as f64 / freq).round() as u64)
 }
 
 pub fn init_apic_timer() -> KResult<()> {

@@ -2,50 +2,44 @@
 //! on a PC) and Scancode Set 2 support (when reading a PS/2 keyboard output directly).
 
 use alloc::sync::Arc;
-use pc_keyboard::{layouts::Us104Key, DecodedKey, HandleControl, KeyCode, Keyboard, ScancodeSet1};
+use pc_keyboard::{
+    layouts::Us104Key, DecodedKey, HandleControl, KeyCode, KeyState, Keyboard, ScancodeSet1,
+};
 use x86_64::instructions::port::Port;
 
-use crate::sync::mutex::SpinLockNoInterrupt as Mutex;
+use crate::{fs::devfs::tty::TTY, sync::mutex::SpinLockNoInterrupt as Mutex};
 
-use super::{
-    serial::SerialDriver, Driver, Type, DRIVERS, IRQ_MANAGER, KEYBOARD_UUID, SERIAL_DRIVERS,
-};
+use super::{Driver, Type, DRIVERS, IRQ_MANAGER, KEYBOARD_UUID};
 
 /// Represents an abstract "Keyboard".
 pub struct SystemKeyboard {
     keyboard: Mutex<Keyboard<Us104Key, ScancodeSet1>>,
+    controls: Mutex<u8>,
 }
 
 impl SystemKeyboard {
     pub fn new() -> Self {
         Self {
-            keyboard: Mutex::new(Keyboard::new(HandleControl::Ignore)),
+            controls: Mutex::new(0),
+            keyboard: Mutex::new(Keyboard::new(HandleControl::MapLettersToUnicode)),
         }
     }
 
     pub fn handle_keys(&self, key: DecodedKey) {
-        match key {
-            DecodedKey::Unicode(code) => {
-                let mut code_buf = [0u8; 0x4];
-                let utf8 = code.encode_utf8(&mut code_buf);
-                // Handle it.
-                // TODO: This is be printed to TTY.
-                self.write(utf8.as_bytes());
-            }
-            DecodedKey::RawKey(code) => {
-                let s = match code {
-                    // We do not have cursors, perhaps.
-                    KeyCode::ArrowUp => "\u{1b}[A",
-                    KeyCode::ArrowDown => "\u{1b}[B",
-                    KeyCode::ArrowRight => "\u{1b}[C",
-                    KeyCode::ArrowLeft => "\u{1b}[D",
-                    _ => "",
-                };
-
-                // TODO: This is be printed to TTY.
-                self.write(s.as_bytes());
-            }
-        }
+        let mut buf = [0; 4];
+        let input: &[u8] = match key {
+            DecodedKey::RawKey(KeyCode::Home) => b"\x1b[H",
+            DecodedKey::RawKey(KeyCode::End) => b"\x1b[F",
+            DecodedKey::RawKey(KeyCode::Delete) => b"\x1b[3~",
+            DecodedKey::RawKey(KeyCode::Backspace) => b"\x7f",
+            DecodedKey::Unicode(c) => c.encode_utf8(&mut buf).as_bytes(),
+            DecodedKey::RawKey(KeyCode::ArrowUp) => b"\x1b[A",
+            DecodedKey::RawKey(KeyCode::ArrowDown) => b"\x1b[B",
+            DecodedKey::RawKey(KeyCode::ArrowRight) => b"\x1b[C",
+            DecodedKey::RawKey(KeyCode::ArrowLeft) => b"\x1b[D",
+            _ => return,
+        };
+        TTY.receive(input);
     }
 }
 
@@ -63,8 +57,26 @@ impl Driver for SystemKeyboard {
             let input = unsafe { data_port.read() };
 
             if let Ok(Some(e)) = keyboard.add_byte(input) {
+                let code = e.code;
+                if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
+                    let bit = if code == KeyCode::ControlLeft { 1 } else { 2 };
+                    let mut ctrl = self.controls.lock();
+                    if e.state == KeyState::Down {
+                        *ctrl |= bit;
+                    } else {
+                        *ctrl &= !bit;
+                    }
+                }
                 if let Some(key) = keyboard.process_keyevent(e) {
-                    self.handle_keys(key);
+                    self.handle_keys(match code {
+                        // The layout otherwise maps Delete to the terminal erase byte.
+                        KeyCode::Delete | KeyCode::Backspace => DecodedKey::RawKey(code),
+                        KeyCode::BackSlash if *self.controls.lock() != 0 => {
+                            DecodedKey::Unicode('\x1c')
+                        }
+                        KeyCode::Enter | KeyCode::NumpadEnter => DecodedKey::Unicode('\r'),
+                        _ => key,
+                    });
                 }
             }
         }
@@ -81,25 +93,8 @@ impl Driver for SystemKeyboard {
     }
 }
 
-impl SerialDriver for SystemKeyboard {
-    fn read(&self) -> u8 {
-        // Do nothing!
-        panic!("Cannot attempt to read from keyboard! Should be handled by interrupt!");
-    }
-
-    fn write(&self, _bytes: &[u8]) {
-        // Do nothing!
-        panic!("Write to keyboard is meaningless!");
-    }
-
-    fn enable_irq(&self) {
-        panic!("Should not call me!");
-    }
-}
-
 pub fn init_keyboard() {
     let keyboard = Arc::new(SystemKeyboard::new());
     DRIVERS.write().push(keyboard.clone());
-    SERIAL_DRIVERS.write().push(keyboard.clone());
     IRQ_MANAGER.write().register_irq(0x1, keyboard, false);
 }

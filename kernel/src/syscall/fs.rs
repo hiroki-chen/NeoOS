@@ -1,36 +1,26 @@
 //! Filesystem related system calls.
-//!
-//! Note however, that any operations that cause filesystem write is dangerous if you are working with apfs.
 
-use core::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
+use crate::{
+    arch::interrupt::timer::tick_microsecond, process::scheduler::wait_for_interrupt,
+    sys::FcntlCommand,
 };
-
-use alloc::{
-    boxed::Box,
-    string::{String, ToString},
-    sync::Arc,
-    vec,
-    vec::Vec,
-};
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use bitflags::bitflags;
+use core::time::Duration;
 use rcore_fs::vfs::FsError;
 
 use crate::{
-    arch::{interrupt::SYSCALL_REGS_NUM, io::IoVec, QWORD_LEN},
+    arch::{interrupt::SYSCALL_REGS_NUM, io::IoVec, PAGE_SIZE, QWORD_LEN},
     dummy_impl,
     error::{fserror_to_kerror, Errno, KResult},
     fs::{
-        epoll::{EpollInstance, EPOLL_QUEUE},
+        epoll::EpollInstance,
         file::{do_dup, File, FileObject, FileOpenOption, FileType, Seek},
         InodeOpType, AT_FDCWD,
     },
     process::thread::{Thread, ThreadContext},
     sys::{
-        Dirent, DirentType, EpollEvent, EpollFlags, EpollOp, PollEvents, Pollfd, Stat,
+        Dirent, DirentType, EpollEvent, EpollFlags, EpollOp, PollEvents, Pollfd, Stat, StatFs,
         AT_SYMLINK_NOFOLLOW, SEEK_CUR, SEEK_END, SEEK_SET,
     },
     utils::{ptr::Ptr, realpath, split_path, update_inode_time},
@@ -49,6 +39,7 @@ bitflags! {
         const TRUNCATE = 1 << 9;
         /// append on each write
         const APPEND = 1 << 10;
+        const NONBLOCK = 1 << 11;
         /// close on exec
         const CLOEXEC = 1 << 19;
     }
@@ -62,8 +53,12 @@ impl Oflags {
             file_option |= FileOpenOption::APPEND;
         }
 
-        // Check R/W
-        if self.contains(Oflags::O_RDONLY) || self.contains(Oflags::O_RDWR) {
+        file_option.set(
+            FileOpenOption::NON_BLOCKING,
+            self.contains(Oflags::NONBLOCK),
+        );
+        // O_RDONLY is zero, so contains(O_RDONLY) is true for every access mode.
+        if !self.contains(Oflags::O_WRONLY) {
             file_option |= FileOpenOption::READ;
         }
 
@@ -75,56 +70,17 @@ impl Oflags {
     }
 }
 
-struct SysPoll<'a> {
-    /// All file descriptors being monitored.
-    fds: &'a mut [Pollfd],
-    /// The caller's thread.
-    thread: &'a Arc<Thread>,
+fn deadline(timeout: u64) -> Option<Duration> {
+    let ms = timeout as i32;
+    (ms >= 0).then(|| tick_microsecond() + Duration::from_millis(ms as u64))
 }
 
-impl<'a> Future for SysPoll<'a> {
-    type Output = KResult<usize>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut proc = self.thread.parent.lock();
-
-        // Check each fd.
-        let mut ready = 0;
-        for fd in self.fds.iter_mut() {
-            if let Ok(file) = proc.get_fd(fd.fd as _) {
-                let mut file_poll = Box::pin(file.async_poll());
-                if let Poll::Ready(poll) = file_poll.as_mut().poll(cx) {
-                    let poll_status = match poll {
-                        Ok(status) => status,
-                        Err(errno) => return Poll::Ready(Err(errno)),
-                    };
-
-                    if poll_status.error {
-                        fd.revents |= PollEvents::HUP.bits();
-                        ready += 1;
-                    }
-
-                    if poll_status.read && fd.events & PollEvents::OUT.bits() != 0 {
-                        fd.revents |= PollEvents::OUT.bits();
-                        ready += 1;
-                    }
-
-                    if poll_status.write && fd.events & PollEvents::IN.bits() != 0 {
-                        fd.revents |= PollEvents::IN.bits();
-                        ready += 1;
-                    }
-                }
-            } else {
-                fd.revents |= PollEvents::ERR.bits();
-                ready += 1;
-            }
-        }
-
-        match ready {
-            0 => Poll::Pending,
-            _ => Poll::Ready(Ok(ready)),
-        }
-    }
+fn readiness(file: &FileObject, events: u16) -> u16 {
+    let Ok(status) = file.poll() else {
+        return PollEvents::ERR.bits();
+    };
+    let hung_up = matches!(file, FileObject::Socket(s) if s.hangup());
+    crate::sys::poll_mask(events, status, hung_up)
 }
 
 /// Upon successful completion, lseek() returns the resulting offset location as measured in bytes from the beginning of the
@@ -187,6 +143,33 @@ pub fn sys_dup3(
     do_dup(thread, oldfd, newfd, Some(flags))
 }
 
+/// A filename can live on a demand-paged executable mapping. Validate each
+/// page separately and release the VM lock before touching the bytes, since
+/// the page-fault handler needs the same lock to bring the page in.
+fn read_path(thread: &Thread, mut addr: u64) -> KResult<String> {
+    const PATH_MAX: usize = 4096;
+    let mut bytes = Vec::new();
+    while bytes.len() < PATH_MAX {
+        let n = (PAGE_SIZE - addr as usize % PAGE_SIZE).min(PATH_MAX - bytes.len());
+        let end = addr.checked_add(n as u64).ok_or(Errno::EFAULT)?;
+        if addr == 0 || end > 1 << 47 {
+            return Err(Errno::EFAULT);
+        }
+        let page = thread
+            .vm
+            .lock()
+            .get_slice::<u8>(addr, n)
+            .map_err(|_| Errno::EFAULT)?;
+        if let Some(len) = page.iter().position(|&b| b == 0) {
+            bytes.extend_from_slice(&page[..len]);
+            return String::from_utf8(bytes).map_err(|_| Errno::EFAULT);
+        }
+        bytes.extend_from_slice(page);
+        addr = end;
+    }
+    Err(Errno::ENAMETOOLONG)
+}
+
 pub fn sys_open(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
@@ -212,11 +195,13 @@ pub fn sys_openat(
     let mode = syscall_registers[3];
 
     // Open the directory.
+    let path = read_path(thread, path)?;
     let mut proc = thread.parent.lock();
-    let vm = thread.vm.lock();
-    let p_path = vm.get_ptr(path)?;
-    let path = p_path.read_c_string()?;
     let oflags = Oflags::from_bits_truncate(flags);
+    if oflags.contains(Oflags::O_WRONLY | Oflags::O_RDWR) {
+        return Err(Errno::EINVAL);
+    }
+    let options = oflags.to_open_options();
 
     let inode = if oflags.contains(Oflags::O_CREATE) {
         let (directory, filename) = split_path(&path)?;
@@ -233,7 +218,11 @@ pub fn sys_openat(
             Err(FsError::EntryNotFound) => {
                 // Create a new file.
                 let new_inode = dir_inode
-                    .create(filename, rcore_fs::vfs::FileType::File, 0o777)
+                    .create(
+                        filename,
+                        rcore_fs::vfs::FileType::File,
+                        (mode & 0o777) as u32,
+                    )
                     .map_err(fserror_to_kerror)?;
                 update_inode_time(&new_inode, InodeOpType::all());
                 update_inode_time(&dir_inode, InodeOpType::ACCESS | InodeOpType::MODIFY);
@@ -248,16 +237,41 @@ pub fn sys_openat(
         proc.read_inode_at(dir_fd, &path, true)?
     };
 
-    let file = FileObject::File(File::new(
+    let file = File::new(
         inode,
         &path,
-        false,
-        oflags.to_open_options(),
+        oflags.contains(Oflags::CLOEXEC),
+        options,
         FileType::CONVENTIONAL,
-    ));
+    );
+    if oflags.contains(Oflags::TRUNCATE) && options.contains(FileOpenOption::WRITE) {
+        match file.metadata().map_err(fserror_to_kerror)?.type_ {
+            rcore_fs::vfs::FileType::File => file.resize(0)?,
+            rcore_fs::vfs::FileType::Dir => return Err(Errno::EISDIR),
+            _ => {}
+        }
+    }
 
-    let fd = proc.add_file(file)?;
+    let fd = proc.add_file(FileObject::File(file))?;
     Ok(fd as _)
+}
+
+pub fn sys_ftruncate(thread: &Arc<Thread>, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    let size = usize::try_from(regs[1] as i64).map_err(|_| Errno::EINVAL)?;
+    let proc = thread.parent.lock();
+    match proc.get_fd_ref(regs[0])? {
+        FileObject::File(file) => file.resize(size).map(|()| 0),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+pub fn sys_sync_file(thread: &Arc<Thread>, fd: u64, data_only: bool) -> KResult<usize> {
+    let proc = thread.parent.lock();
+    match proc.get_fd_ref(fd)? {
+        FileObject::File(file) if data_only => file.sync_data().map(|()| 0),
+        FileObject::File(file) => file.sync_all().map(|()| 0),
+        _ => Err(Errno::EINVAL),
+    }
 }
 
 pub fn sys_close(
@@ -271,7 +285,7 @@ pub fn sys_close(
     proc.remove_file(fd).map(|_| 0)
 }
 
-pub fn sys_ioctl(
+pub async fn sys_ioctl(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
@@ -282,8 +296,17 @@ pub fn sys_ioctl(
     let arg2 = syscall_registers[3];
     let arg3 = syscall_registers[4];
 
-    let mut proc = thread.parent.lock();
-    let file = proc.get_fd(file_fd)?;
+    let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
+    if let FileObject::File(f) = &file {
+        if let Some(tty) = f
+            .inode
+            .as_any_ref()
+            .downcast_ref::<crate::fs::devfs::tty::TtyInode>()
+        {
+            tty.check_job(false, Some(cmd as u32)).await?;
+            tty.validate_ioctl(cmd as u32, arg1)?;
+        }
+    }
     file.ioctl(cmd, [arg1, arg2, arg3])
 }
 
@@ -293,14 +316,42 @@ pub async fn sys_poll(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    let fds = syscall_registers[0];
-    let nfds = syscall_registers[1];
-    // milliseconds
-    let timeout = syscall_registers[2];
-
-    let fds = unsafe { core::slice::from_raw_parts_mut(fds as *mut Pollfd, nfds as usize) };
-    let timeout = Duration::from_millis(timeout as _);
-    SysPoll { fds, thread }.await
+    let addr = syscall_registers[0];
+    let count = syscall_registers[1] as usize;
+    let until = deadline(syscall_registers[2]);
+    if count > 65536 {
+        return Err(Errno::EINVAL);
+    }
+    let mut fds = if count == 0 {
+        Vec::new()
+    } else {
+        thread.vm.lock().get_slice::<Pollfd>(addr, count)?.to_vec()
+    };
+    loop {
+        let mut ready = 0;
+        for fd in &mut fds {
+            fd.revents = if fd.fd < 0 {
+                0
+            } else {
+                let proc = thread.parent.lock();
+                match proc.get_fd_ref(fd.fd as u64) {
+                    Ok(file) => readiness(file, fd.events),
+                    Err(_) => PollEvents::INVAL.bits(),
+                }
+            };
+            ready += usize::from(fd.revents != 0);
+        }
+        if ready > 0 || until.is_some_and(|end| tick_microsecond() >= end) {
+            if count > 0 {
+                let output = thread.vm.lock().get_mut_slice::<Pollfd>(addr, count)?;
+                for (out, fd) in output.iter_mut().zip(fds) {
+                    out.revents = fd.revents;
+                }
+            }
+            return Ok(ready);
+        }
+        wait_for_interrupt().await;
+    }
 }
 
 pub async fn sys_read(
@@ -312,17 +363,27 @@ pub async fn sys_read(
     let buf = syscall_registers[1];
     let len = syscall_registers[2] as usize;
 
-    let mut proc = thread.parent.lock();
-    // Currently assume this is valid.
-    // let slice = proc.vm.lock().check_write_array(&buf, len)?;
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
-    let file = proc.get_fd(file_fd)?;
-    let len = file.read(slice).await?;
-
-    Ok(len)
+    let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
+    if let FileObject::Socket(s) = &file {
+        return crate::net::retry(&**s, 0, false, || {
+            let buf = if len == 0 {
+                &mut []
+            } else {
+                thread.vm.lock().get_mut_slice::<u8>(buf, len)?
+            };
+            s.read(buf).map(|(n, _)| n)
+        })
+        .await;
+    }
+    let slice = if len == 0 {
+        &mut []
+    } else {
+        thread.vm.lock().get_mut_slice::<u8>(buf, len)?
+    };
+    file.read(slice).await
 }
 
-pub fn sys_write(
+pub async fn sys_write(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
@@ -331,12 +392,24 @@ pub fn sys_write(
     let buf = syscall_registers[1];
     let len = syscall_registers[2] as usize;
 
-    let mut proc = thread.parent.lock();
-    let slice = proc.vm.lock().get_slice::<u8>(buf, len)?;
-    let file = proc.get_fd(file_fd)?;
-    let len = file.write(slice)?;
-
-    Ok(len)
+    let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
+    if let FileObject::Socket(s) = &file {
+        return crate::net::retry(&**s, 0, true, || {
+            let buf = if len == 0 {
+                &[]
+            } else {
+                thread.vm.lock().get_slice::<u8>(buf, len)?
+            };
+            s.write(buf, None)
+        })
+        .await;
+    }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        thread.vm.lock().get_slice::<u8>(buf, len)?
+    };
+    file.write(slice).await
 }
 
 /// The readv() system call reads iovcnt buffers from the file associated with the file descriptor fd into the buffers
@@ -359,10 +432,23 @@ pub async fn sys_readv(
     let iov_addr = syscall_registers[1];
     let iov_count = syscall_registers[2];
 
-    let mut proc = thread.parent.lock();
-    let file = proc.get_fd(fd)?;
+    let file = thread.parent.lock().get_fd_ref(fd)?.clone();
+    if iov_count == 0 {
+        return Ok(0);
+    }
+    let capacity = thread
+        .vm
+        .lock()
+        .get_slice::<IoVec>(iov_addr, iov_count as _)?
+        .iter()
+        .fold(0usize, |sum, iov| sum.saturating_add(iov.iov_len));
+    if capacity == 0 {
+        return Ok(0);
+    }
+    // A short read must only advance the file by bytes the caller can receive.
     let mut buf = [0u8; 4096];
-    let len = file.read(&mut buf).await?;
+    let limit = capacity.min(buf.len());
+    let len = file.read(&mut buf[..limit]).await?;
 
     IoVec::write_all_iovecs(
         thread,
@@ -383,7 +469,7 @@ pub async fn sys_readv(
 /// ```
 ///
 /// Musl invokes this syscall to do `__stdio_write`.
-pub fn sys_writev(
+pub async fn sys_writev(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
@@ -397,11 +483,8 @@ pub fn sys_writev(
         .flatten()
         .collect::<Vec<_>>();
 
-    let mut proc = thread.parent.lock();
-    let file = proc.get_fd(fd)?;
-    let len = file.write(&io_vectors).unwrap();
-
-    Ok(len)
+    let file = thread.parent.lock().get_fd_ref(fd)?.clone();
+    file.write(&io_vectors).await
 }
 
 /// Changes the current working directory.
@@ -410,11 +493,8 @@ pub fn sys_chdir(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
+    let pathname = read_path(thread, syscall_registers[0])?;
     let mut proc = thread.parent.lock();
-    let vm = thread.vm.lock();
-
-    let pathname = syscall_registers[0];
-    let pathname = vm.get_ptr(pathname)?.read_c_string()?;
     // busybox shell will do this for us, but w.l.o.g. we should do this.
     let realpath = realpath(&pathname);
 
@@ -442,34 +522,33 @@ pub async fn sys_sendfile(
     let offset = syscall_registers[2];
     let count = syscall_registers[3];
 
-    let mut proc = thread.parent.lock();
-    let vm = thread.vm.lock();
-    // Since MIRI detects multiple mutable borrows from proc's opened files, we need to first copy
-    // the content from the source file using a scope and then copy to the destination using another
-    // scope to avoid race condition.
-    let buf = {
-        let src = proc.get_fd(in_fd)?;
-        // If `offset` is not NULL, then we read from `offset`; otherwise, we read from the offset
-        // stored in the source file object, and if it is non-NULL, we need to update this value.
-        let offset = vm.get_mut_ptr::<u64>(offset)?;
-        // Prepare a buffer.
-        let mut buf = vec![0u8; count as usize];
-
-        let len = if offset.is_null() {
-            src.read(&mut buf).await?
-        } else {
-            // `read_at` will not adjust the file offset.
-            unsafe { src.read_at(offset.read()? as _, &mut buf) }.await?
-        };
-
-        buf[..len].to_vec()
+    let src = thread.parent.lock().get_fd_ref(in_fd)?.clone();
+    let dst = thread.parent.lock().get_fd_ref(out_fd)?.clone();
+    let mut buf = vec![0u8; count.min(65536) as usize];
+    let pos = if offset == 0 {
+        None
+    } else {
+        Some(unsafe { thread.vm.lock().get_mut_ptr::<u64>(offset)?.read()? })
     };
-
-    // Then copy the buffer to the destination file.
-    let dst = proc.get_fd(out_fd)?;
-    let len = dst.write(buf.as_slice())?;
-
-    Ok(len)
+    let n = match pos {
+        None => src.read(&mut buf).await?,
+        Some(p) => src.read_at(p as usize, &mut buf).await?,
+    };
+    let sent = dst.write(&buf[..n]).await?;
+    if let Some(p) = pos {
+        unsafe {
+            thread
+                .vm
+                .lock()
+                .get_mut_ptr::<u64>(offset)?
+                .write(p + sent as u64)?;
+        }
+    } else if sent < n {
+        if let FileObject::File(mut f) = src {
+            f.seek(Seek::Cur(sent as i64 - n as i64))?;
+        }
+    }
+    Ok(sent)
 }
 
 pub fn sys_getcwd(
@@ -509,6 +588,79 @@ pub fn sys_getcwd(
     Ok(buf_ptr.as_ptr() as usize)
 }
 
+/// Copy a Linux stat record to userspace. These output buffers may be
+/// unaligned or span two pages, including pages not yet faulted in.
+fn write_stat<T>(thread: &Thread, addr: u64, value: T) -> KResult<usize> {
+    let end = addr
+        .checked_add(core::mem::size_of::<T>() as u64)
+        .ok_or(Errno::EFAULT)?;
+    if addr == 0 || end > 1 << 47 {
+        return Err(Errno::EFAULT);
+    }
+    {
+        let vm = thread.vm.lock();
+        let mut pos = addr;
+        while pos < end {
+            let n = (PAGE_SIZE - pos as usize % PAGE_SIZE).min((end - pos) as usize);
+            vm.get_mut_slice::<u8>(pos, n).map_err(|_| Errno::EFAULT)?;
+            pos += n as u64;
+        }
+    }
+    // SAFETY: both Stat and StatFs are initialized integer-only ABI records.
+    unsafe { (addr as *mut T).write_unaligned(value) };
+    Ok(0)
+}
+
+pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    use rcore_fs::vfs::FileSystem;
+    let inode = if by_fd {
+        match thread.parent.lock().get_fd_ref(regs[0])? {
+            FileObject::File(file) => file.inode(),
+            _ => return Err(Errno::EBADF),
+        }
+    } else {
+        let path = read_path(thread, regs[0])?;
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        thread.parent.lock().read_inode(&path)?
+    };
+    let dev = inode.metadata().map_err(fserror_to_kerror)?.dev;
+    // The initial stdio descriptors refer directly to the tty, outside MountFS.
+    let info = if dev == crate::fs::devfs::DEVICE_ID {
+        crate::fs::devfs::DEV_FS.info()
+    } else {
+        inode.fs().info()
+    };
+    let (magic, readonly) = match dev {
+        crate::fs::devfs::DEVICE_ID => (0x1373, false),
+        crate::fs::proc::PROC_ID => (0x9fa0, true),
+        crate::fs::proc::SYS_ID => (0x62656572, true),
+        #[cfg(feature = "mount_apfs")]
+        _ => (
+            u32::from_le_bytes(*crate::fs::apfs::meta::APFS_MAGIC),
+            !cfg!(feature = "apfs_write"),
+        ),
+        #[cfg(feature = "mount_sfs")]
+        _ => (crate::fs::sfs::MAGIC, false),
+    };
+    let stat = StatFs {
+        f_type: magic as u64,
+        f_bsize: info.bsize as u64,
+        f_blocks: info.blocks as u64,
+        f_bfree: info.bfree as u64,
+        f_bavail: info.bavail as u64,
+        f_files: info.files as u64,
+        f_ffree: info.ffree as u64,
+        f_fsid: [dev as u32, magic],
+        f_namelen: info.namemax as u64,
+        f_frsize: info.frsize as u64,
+        f_flags: 0x20 | u64::from(readonly), // ST_VALID | ST_RDONLY
+        f_spare: [0; 4],
+    };
+    write_stat(thread, regs[1], stat)
+}
+
 pub fn sys_lstat(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
@@ -517,7 +669,7 @@ pub fn sys_lstat(
     let pathname = syscall_registers[0];
     let statbuf = syscall_registers[1];
 
-    let filename = thread.vm.lock().get_ptr(pathname)?.read_c_string()?;
+    let filename = read_path(thread, pathname)?;
 
     do_stat(
         thread,
@@ -540,10 +692,135 @@ pub fn sys_newfstatat(
     let statbuf = syscall_registers[2];
     let flag = syscall_registers[3];
 
-    let filename_ptr = thread.vm.lock().get_ptr(filename)?;
-    let filename = filename_ptr.to_string();
+    let filename = read_path(thread, filename)?;
 
     do_stat(thread, dfd, filename, statbuf as *mut Stat, flag)
+}
+
+pub fn sys_accessat(thread: &Thread, dirfd: u64, path: u64, mode: u64) -> KResult<usize> {
+    if mode & !7 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let path = read_path(thread, path)?;
+    if path.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let inode = thread.parent.lock().read_inode_at(dirfd, &path, true)?;
+    let meta = inode.metadata().map_err(fserror_to_kerror)?;
+    // NeoOS currently has uid 0 only. X_OK on a regular file still needs
+    // at least one executable bit.
+    if mode & 1 != 0 && meta.type_ == rcore_fs::vfs::FileType::File && meta.mode & 0o111 == 0 {
+        return Err(Errno::EACCES);
+    }
+    Ok(0)
+}
+
+pub fn sys_setattr(thread: &Thread, syscall: u64, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    use super::{SYS_CHMOD, SYS_FCHMOD, SYS_FCHOWN, SYS_LCHOWN};
+    let inode = if matches!(syscall, SYS_FCHMOD | SYS_FCHOWN) {
+        match thread.parent.lock().get_fd_ref(regs[0])? {
+            FileObject::File(f) => f.inode(),
+            _ => return Err(Errno::EBADF),
+        }
+    } else {
+        let path = read_path(thread, regs[0])?;
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        thread
+            .parent
+            .lock()
+            .read_inode_at(AT_FDCWD as _, &path, syscall != SYS_LCHOWN)?
+    };
+    let mut meta = inode.metadata().map_err(fserror_to_kerror)?;
+    if matches!(syscall, SYS_CHMOD | SYS_FCHMOD) {
+        meta.mode = (meta.mode & !0o7777) | (regs[1] as u16 & 0o7777);
+    } else {
+        if regs[1] as u32 != u32::MAX {
+            meta.uid = regs[1] as u32 as usize;
+        }
+        if regs[2] as u32 != u32::MAX {
+            meta.gid = regs[2] as u32 as usize;
+        }
+    }
+    inode.set_metadata(&meta).map_err(fserror_to_kerror)?;
+    Ok(0)
+}
+
+pub fn sys_unlinkat(thread: &Thread, dirfd: u64, path: u64, flags: u64) -> KResult<usize> {
+    const AT_REMOVEDIR: u64 = 0x200;
+    if !matches!(flags, 0 | AT_REMOVEDIR) {
+        return Err(Errno::EINVAL);
+    }
+    let path = read_path(thread, path)?;
+    if path.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let (dir, name) = split_path(&path)?;
+    if name.is_empty() {
+        return Err(Errno::EBUSY);
+    }
+    let parent = thread.parent.lock().read_inode_at(dirfd, dir, true)?;
+    let node = parent.find(name).map_err(fserror_to_kerror)?;
+    let is_dir = node.metadata().map_err(fserror_to_kerror)?.type_ == rcore_fs::vfs::FileType::Dir;
+    if is_dir && flags == 0 {
+        return Err(Errno::EISDIR);
+    }
+    if !is_dir && (flags == AT_REMOVEDIR || path.ends_with('/')) {
+        return Err(Errno::ENOTDIR);
+    }
+    parent.unlink(name).map_err(fserror_to_kerror)?;
+    Ok(0)
+}
+
+pub fn sys_renameat(
+    thread: &Thread,
+    from_fd: u64,
+    from: u64,
+    to_fd: u64,
+    to: u64,
+    flags: u64,
+) -> KResult<usize> {
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let source = read_path(thread, from)?;
+    let target = read_path(thread, to)?;
+    if source.is_empty() || target.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let (dir, old) = split_path(&source)?;
+    let (dest, new) = split_path(&target)?;
+    if old.is_empty() || new.is_empty() {
+        return Err(Errno::EBUSY);
+    }
+    let proc = thread.parent.lock();
+    let parent = proc.read_inode_at(from_fd, dir, true)?;
+    let other = proc.read_inode_at(to_fd, dest, true)?;
+    drop(proc);
+    if source.ends_with('/') || target.ends_with('/') {
+        let node = parent.find(old).map_err(fserror_to_kerror)?;
+        if node.metadata().map_err(fserror_to_kerror)?.type_ != rcore_fs::vfs::FileType::Dir {
+            return Err(Errno::ENOTDIR);
+        }
+    }
+    parent.move_(old, &other, new).map_err(fserror_to_kerror)?;
+    Ok(0)
+}
+
+pub fn sys_link(thread: &Thread, from: u64, to: u64) -> KResult<usize> {
+    let source = read_path(thread, from)?;
+    let destination = read_path(thread, to)?;
+    if source.is_empty() || destination.is_empty() || destination.ends_with('/') {
+        return Err(Errno::ENOENT);
+    }
+    let (dir, name) = split_path(&destination)?;
+    let proc = thread.parent.lock();
+    let inode = proc.read_inode_at(AT_FDCWD as _, &source, false)?;
+    let parent = proc.read_inode(dir)?;
+    drop(proc);
+    parent.link(name, &inode).map_err(fserror_to_kerror)?;
+    Ok(0)
 }
 
 pub fn sys_readlink(
@@ -579,8 +856,7 @@ pub fn sys_stat(
     let filename = syscall_registers[0];
     let statbuf = syscall_registers[1];
 
-    let filename_ptr = thread.vm.lock().get_ptr(filename)?;
-    let filename = filename_ptr.to_string();
+    let filename = read_path(thread, filename)?;
 
     do_stat(thread, AT_FDCWD as _, filename, statbuf as *mut Stat, 0)
 }
@@ -597,21 +873,16 @@ pub async fn sys_pread(
     let count = syscall_registers[2];
     let offset = syscall_registers[3];
 
-    let mut proc = thread.parent.lock();
-    let file = proc.get_fd(fd)?;
+    let file = thread.parent.lock().get_fd_ref(fd)?.clone();
 
     if let FileObject::File(file) = file {
-        let p_buf = thread.vm.lock().get_ptr(buf)?;
-        let filesz = file.metadata().unwrap().size;
-        let offset = filesz.min(offset as usize);
-        let mut buf = vec![0u8; count as usize];
-        let len = file.read_at(offset, &mut buf).await?;
-
-        unsafe {
-            p_buf.write_slice(&buf);
-        }
-
-        Ok(len)
+        let offset = usize::try_from(offset as i64).map_err(|_| Errno::EINVAL)?;
+        let dst = if count == 0 {
+            &mut []
+        } else {
+            thread.vm.lock().get_mut_slice::<u8>(buf, count as usize)?
+        };
+        file.read_at(offset, dst).await
     } else {
         Err(Errno::EBADF)
     }
@@ -629,14 +900,17 @@ pub fn sys_pwrite(
     let count = syscall_registers[2];
     let offset = syscall_registers[3];
 
-    let buf = unsafe { core::slice::from_raw_parts(buf as *const u8, count as _) };
     let mut proc = thread.parent.lock();
     let file = proc.get_fd(fd)?;
 
     if let FileObject::File(file) = file {
-        let len = file.write_at(offset as _, buf).unwrap();
-
-        Ok(len)
+        let offset = usize::try_from(offset as i64).map_err(|_| Errno::EINVAL)?;
+        let src = if count == 0 {
+            &[]
+        } else {
+            thread.vm.lock().get_slice::<u8>(buf, count as usize)?
+        };
+        file.write_at(offset, src)
     } else {
         Err(Errno::EBADF)
     }
@@ -650,18 +924,12 @@ pub fn sys_fstat(
     let fd = syscall_registers[0];
     let stat = syscall_registers[1];
 
-    let mut proc = thread.parent.lock();
-    let file = proc.get_fd(fd)?;
-
-    if let FileObject::File(file) = file {
-        let p_stat = thread.vm.lock().get_ptr(stat)?;
-        unsafe {
-            p_stat.write(Stat::from(file.metadata().unwrap()))?;
-        }
-        Ok(0)
-    } else {
-        Err(Errno::EBADF)
-    }
+    let inode = match thread.parent.lock().get_fd_ref(fd)? {
+        FileObject::File(file) => file.inode(),
+        _ => return Err(Errno::EBADF),
+    };
+    let metadata = inode.metadata().map_err(fserror_to_kerror)?;
+    write_stat(thread, stat, Stat::from(metadata))
 }
 
 /// This system call is used to add, modify, or remove entries in the interest list of the epoll(7) instance referred to by the file descriptor epfd. It requests that the operation op be performed for the target file descriptor, fd.
@@ -677,15 +945,25 @@ pub fn sys_epoll_ctl(
     let event = syscall_registers[3];
 
     let mut proc = thread.parent.lock();
+    if fd == epfd {
+        return Err(Errno::EINVAL);
+    }
     if !proc.fd_exists(fd) {
-        return Err(Errno::EPERM);
+        return Err(Errno::EBADF);
     }
 
     let epoll = proc.get_fd(epfd)?;
 
     if let FileObject::Epoll(epoll) = epoll {
-        let event = unsafe { thread.vm.lock().get_ptr(event)?.read() }?;
         let op = EpollOp::try_from(op).map_err(|_| Errno::EINVAL)?;
+        let event = if op == EpollOp::EpollCtlDel {
+            EpollEvent {
+                events: EpollFlags::empty(),
+                data: 0,
+            }
+        } else {
+            unsafe { thread.vm.lock().get_ptr(event)?.read()? }
+        };
 
         epoll.epoll_ctl(fd, op, event)
     } else {
@@ -699,134 +977,59 @@ pub fn sys_epoll_ctl(
 /// list that have some events available.  Up to maxevents are returned by epoll_wait(). The maxevents argument must be
 /// greater than zero.
 ///
-/// FIXME: Still buggy.
-pub fn sys_epoll_pwait(
+pub async fn sys_epoll_pwait(
     thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
+    _ctx: &mut ThreadContext,
+    regs: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    let epfd = syscall_registers[0];
-    let events = syscall_registers[1];
-    let maxevents = syscall_registers[2];
-    let timeout = syscall_registers[3];
-    let sigmask = syscall_registers[4];
-
-    let proc = thread.parent.lock();
-    let epoll = proc.get_fd_ref(epfd)?;
-
-    // Stores fds that should be unregistered.
-    let mut should_remove = Vec::new();
-
-    if let FileObject::Epoll(epoll) = epoll {
-        epoll.clear_ready();
-
-        let fds = epoll.events.lock().keys().copied().collect::<Vec<_>>();
-        for (&fd, v) in epoll.events.lock().iter() {
-            let epoll_flag = v.events;
-
-            // Check if the monitoring fd exists.
-            if let Ok(file) = proc.get_fd_ref(fd) {
-                let status = file.poll()?;
-
-                // Status is there.
-                if status.error || status.write || status.read {
-                    epoll.add_ready(fd);
-
-                    // In Edge Triggered mode (EPOLLET), events are raised only after a significant change.
-                    // It requires the process to keep track of what the last response for each monitored fd is.
-                    //
-                    // Level-triggered: as long as the event is here, we need to add the fd into the ready list.
-                    // Edge-triggered: only when the event "changes", we need to add the fd into the ready list.
-                    // That is to say, when a event occurs, the registered event will be removed from the epoll.
-                    // FIXME: Lost?
-                    if epoll_flag.contains(EpollFlags::EPOLLET) {
-                        // SHould not remove... Need to notify again when the status *changed*.
-                        // should_remove.push(fd);
-                    }
-                }
-            }
-        }
-
-        let mut ready_num = 0;
-        for fd in fds.into_iter() {
-            let proc = thread.parent.lock();
-
-            match proc.get_fd_ref(fd)? {
-                // Now we only handle socket epoll.
-                FileObject::Socket(socket) => {
-                    // FIXME: Duplicate ?
-                    EPOLL_QUEUE.register_epoll_event(thread.clone(), epfd, fd)
-                }
-                // Should not happen ?!
-                _ => continue,
-            }
-        }
-        drop(proc);
+    let max = regs[2] as i32;
+    if max <= 0 {
+        return Err(Errno::EINVAL);
+    }
+    let until = deadline(regs[3]);
+    loop {
+        let mut result = Vec::new();
         {
-            // Check the ready queue and try to notify the caller that some fds are ready for I/O.
-            let mut proc = thread.parent.lock();
-            let epoll = proc.get_fd(epfd)?;
-
-            if let FileObject::Epoll(epoll) = epoll {
-                // Cloned => prevent multiple mutable borrows.
-                let ready_queue = epoll.ready.lock().clone();
-                let all_events = epoll.events.lock().clone();
-                for fd_ready_for_epoll in ready_queue.iter().copied() {
-                    // Get the file and remove from the ready queue.
-                    // kinfo!("fd_ready_for_epoll: {fd_ready_for_epoll:#x}");
-                    let file = proc.get_fd_ref(fd_ready_for_epoll)?;
-                    // Can be overwritten by a new status.
-                    let status = file.poll()?;
-                    let epoll_event_from_instance = all_events.get(&fd_ready_for_epoll).unwrap();
-                    let epoll_event_flags = epoll_event_from_instance.events;
-
-                    if status.read && epoll_event_flags.contains(EpollFlags::EPOLLIN) {
-                        // Copy the data to the user space.
-                        let event_ptr =
-                            unsafe { &mut *((events as *mut EpollEvent).add(ready_num)) };
-                        event_ptr.events = EpollFlags::EPOLLIN;
-                        event_ptr.data = epoll_event_from_instance.data;
-                        ready_num += 1;
+            let proc = thread.parent.lock();
+            let FileObject::Epoll(epoll) = proc.get_fd_ref(regs[0])? else {
+                return Err(Errno::EINVAL);
+            };
+            let mut events = epoll.events.lock();
+            for (&fd, event) in events.iter_mut() {
+                let Ok(file) = proc.get_fd_ref(fd) else {
+                    continue;
+                };
+                let requested = event.events;
+                if requested == EpollFlags::EPOLLONESHOT {
+                    continue;
+                }
+                let bits = readiness(file, requested.bits() as u16);
+                if bits != 0 {
+                    result.push(EpollEvent {
+                        events: EpollFlags::from_bits_truncate(bits as u32),
+                        data: event.data,
+                    });
+                    if requested.contains(EpollFlags::EPOLLONESHOT) {
+                        event.events = EpollFlags::EPOLLONESHOT;
                     }
-
-                    if status.write && epoll_event_flags.contains(EpollFlags::EPOLLOUT) {
-                        // Copy the data to the user space.
-                        let event_ptr =
-                            unsafe { &mut *((events as *mut EpollEvent).add(ready_num)) };
-                        event_ptr.events = EpollFlags::EPOLLOUT;
-                        event_ptr.data = epoll_event_from_instance.data;
-                        ready_num += 1;
-                    }
-
-                    if status.error && epoll_event_flags.contains(EpollFlags::EPOLLERR) {
-                        // Copy the data to the user space.
-                        let event_ptr =
-                            unsafe { &mut *((events as *mut EpollEvent).add(ready_num)) };
-                        event_ptr.events = EpollFlags::EPOLLERR;
-                        event_ptr.data = epoll_event_from_instance.data;
-                        ready_num += 1;
+                    if result.len() == max as usize {
+                        break;
                     }
                 }
-            } else {
-                panic!("epoll corrupted");
             }
         }
-
-        {
-            // HACK: Very inelegant due to Rust's borrow checker.
-            let proc = thread.parent.lock();
-            if let Ok(FileObject::Epoll(epoll)) = proc.get_fd_ref(epfd) {
-                epoll.clear_ready();
-
-                should_remove.into_iter().for_each(|fd| {
-                    epoll.events.lock().remove(&fd);
-                });
-            }
+        if !result.is_empty() {
+            thread
+                .vm
+                .lock()
+                .get_mut_slice::<EpollEvent>(regs[1], result.len())?
+                .clone_from_slice(&result);
+            return Ok(result.len());
         }
-
-        Ok(ready_num)
-    } else {
-        Err(Errno::EPERM)
+        if until.is_some_and(|end| tick_microsecond() >= end) {
+            return Ok(0);
+        }
+        wait_for_interrupt().await;
     }
 }
 
@@ -838,64 +1041,68 @@ pub fn sys_getdents64(
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
     let fd = syscall_registers[0];
-    let mut dirp = syscall_registers[1];
-    let count = syscall_registers[2];
-
-    let mut proc = thread.parent.lock();
-    if let Ok(FileObject::File(file)) = proc.get_fd(fd) {
-        let mut written_size = 0;
-        let hdr_len = core::mem::size_of::<Dirent>();
-
-        // Iterate over the directory entries.
-        loop {
-            let (inode, dirent) = match file.entry_with_offset() {
-                Ok(dirent) => dirent,
-                Err(Errno::ENOENT) => break,
-                Err(errno) => return Err(errno),
-            };
-
-            let metadata = file
-                .inode
-                .get_entry_with_metadata(inode)
-                .map_err(fserror_to_kerror)?
-                .0;
-
-            // Determine the size of this directory entry.
-            // d_ino + d_off + d_reclen + ty + char[name] (with '\0').
-            let mut size = hdr_len + dirent.len() + 1;
-            // Need to align to 8 bytes.
-            if size % QWORD_LEN != 0 {
-                size += QWORD_LEN - size % QWORD_LEN;
-            }
-
-            if size > count as usize {
-                // Buffer is too small.
+    let addr = syscall_registers[1];
+    let count = syscall_registers[2] as usize;
+    if count == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if addr == 0 || addr.checked_add(count as u64).is_none() {
+        return Err(Errno::EFAULT);
+    }
+    let proc = thread.parent.lock();
+    let FileObject::File(file) = proc.get_fd_ref(fd)? else {
+        return Err(Errno::ENOTDIR);
+    };
+    // A lookup in /proc can itself consult the current process.
+    let file = Clone::clone(file);
+    drop(proc);
+    let mut options = file.file_option.write();
+    if !options.open_option.contains(FileOpenOption::READ) {
+        return Err(Errno::EBADF);
+    }
+    let entries = file.entries.as_ref().ok_or(Errno::ENOTDIR)?;
+    let buf = thread
+        .vm
+        .lock()
+        .get_mut_slice::<u8>(addr, count)
+        .map_err(|_| Errno::EFAULT)?;
+    let header = core::mem::size_of::<Dirent>();
+    let mut written = 0;
+    // Leave the first entry that doesn't fit for the next getdents64 call.
+    while let Some((inode, name)) = entries.get(options.offset as usize) {
+        let size = (header + name.len() + 1).next_multiple_of(QWORD_LEN);
+        if size > count - written {
+            if written == 0 {
                 return Err(Errno::EINVAL);
             }
-
-            unsafe {
-                (dirp as *mut Dirent).write(Dirent {
-                    d_ino: inode as _,
-                    d_off: 0,
-                    d_reclen: size as _,
-                    d_type: DirentType::from_type(&metadata.type_).bits(),
-                });
-
-                // Copy directory name.
-                (dirp as *mut u8)
-                    .add(hdr_len)
-                    .copy_from(dirent.as_ptr(), dirent.len());
-                (dirp as *mut u8).add(hdr_len + dirent.len()).write(0);
-            }
-
-            dirp += size as u64;
-            written_size += size;
+            break;
         }
-
-        Ok(written_size)
-    } else {
-        Err(Errno::EBADF)
+        let child = match file.inode.find(name) {
+            Ok(child) => child,
+            Err(FsError::EntryNotFound) => {
+                // This name was unlinked after the directory was opened.
+                options.offset += 1;
+                continue;
+            }
+            Err(error) => return Err(fserror_to_kerror(error)),
+        };
+        let ty = child.metadata().map_err(fserror_to_kerror)?.type_;
+        let record = Dirent {
+            d_ino: *inode as u64,
+            d_off: options.offset + 1,
+            d_reclen: size as u16,
+            d_type: DirentType::from_type(&ty).bits(),
+        };
+        let dst = &mut buf[written..written + size];
+        unsafe {
+            dst.as_mut_ptr().cast::<Dirent>().write_unaligned(record);
+        }
+        dst[header..header + name.len()].copy_from_slice(name.as_bytes());
+        dst[header + name.len()..].fill(0);
+        written += size;
+        options.offset += 1;
     }
+    Ok(written)
 }
 
 /// epoll_create() returns a file descripto referring to the new epoll instance. This file descriptor is used for all the
@@ -989,9 +1196,21 @@ pub fn sys_fnctl(
     let arg = syscall_registers[2];
 
     let mut proc = thread.parent.lock();
-    let file = proc.get_fd(fd)?;
-
-    file.fcntl(thread, fd, cmd, arg)
+    if matches!(
+        FcntlCommand::from(cmd),
+        FcntlCommand::FDupfd | FcntlCommand::FDupfdCloexec
+    ) {
+        let mut copy = proc.get_fd_ref(fd)?.dup(u64::from(cmd != 0))?;
+        let new_fd = (arg..=i32::MAX as u64)
+            .find(|n| !proc.fd_exists(*n))
+            .ok_or(Errno::EINVAL)?;
+        if let FileObject::Socket(s) = &mut copy {
+            s.set_fd(new_fd);
+        }
+        proc.opened_files.insert(new_fd, copy);
+        return Ok(new_fd as usize);
+    }
+    proc.get_fd(fd)?.fcntl(thread, fd, cmd, arg)
 }
 
 fn do_symlink(
@@ -1000,10 +1219,8 @@ fn do_symlink(
     newdirfd: u64,
     linkpath: *const u8,
 ) -> KResult<usize> {
-    let vm = thread.vm.lock();
-
-    let target = vm.get_ptr(target as _)?.read_c_string()?;
-    let linkpath = vm.get_ptr(linkpath as _)?.read_c_string()?;
+    let target = read_path(thread, target as u64)?;
+    let linkpath = read_path(thread, linkpath as u64)?;
 
     let proc = thread.parent.lock();
     let (dirpath, filename) = split_path(&linkpath)?;
@@ -1035,28 +1252,24 @@ fn do_stat(
     statbuf: *mut Stat,
     flag: u64,
 ) -> KResult<usize> {
-    let follow_symlink = flag & AT_SYMLINK_NOFOLLOW != 0;
-    let proc = thread.parent.lock();
-    let inode = proc.read_inode_at(dfd, &filename, follow_symlink)?;
+    let follow_symlink = flag & AT_SYMLINK_NOFOLLOW == 0;
+    let inode = thread
+        .parent
+        .lock()
+        .read_inode_at(dfd, &filename, follow_symlink)?;
     let metadata = inode.metadata().map_err(fserror_to_kerror)?;
-
-    unsafe {
-        let stat = Stat::from(metadata.clone());
-        statbuf.write(Stat::from(metadata));
-    }
-
-    Ok(0)
+    write_stat(thread, statbuf as u64, Stat::from(metadata))
 }
 
 fn do_mkdir(thread: &Arc<Thread>, dirfd: u64, pathname: *const u8, mode: u64) -> KResult<usize> {
     // Already checked.
-    let pathname = Ptr::new(pathname as _).read_c_string()?;
+    let pathname = read_path(thread, pathname as u64)?;
 
     let (dirname, filename) = split_path(&pathname)?;
     let proc = thread.parent.lock();
 
     let dir_inode = proc.read_inode_at(dirfd, dirname, true)?;
-    if dir_inode.find(dirname).is_ok() {
+    if dir_inode.find(filename).is_ok() {
         return Err(Errno::EEXIST);
     }
 
@@ -1083,8 +1296,21 @@ fn do_readlink(
     buf: *mut u8,
     bufsiz: u64,
 ) -> KResult<usize> {
-    let pathname = Ptr::new(pathname as _).read_c_string()?;
+    let pathname = read_path(thread, pathname as u64)?;
     let proc = thread.parent.lock();
+    if pathname == "/proc/self/exe" {
+        let path = proc.exec_path.as_bytes();
+        let n = path.len().min(bufsiz as usize);
+        if n == 0 {
+            return Err(Errno::EINVAL);
+        }
+        thread
+            .vm
+            .lock()
+            .get_mut_slice::<u8>(buf as u64, n)?
+            .copy_from_slice(&path[..n]);
+        return Ok(n);
+    }
     let inode = proc.read_inode_at(dirfd, pathname.as_str(), false)?;
     if inode.metadata().map_err(|_| Errno::EINVAL)?.type_ == rcore_fs::vfs::FileType::SymLink {
         let buf = unsafe { core::slice::from_raw_parts_mut(buf, bufsiz as _) };
@@ -1095,12 +1321,14 @@ fn do_readlink(
     }
 }
 
-// Ignored. Permission check will be added in the future.
-dummy_impl!(sys_chown, Ok(0));
-dummy_impl!(sys_fchown, Ok(0));
-dummy_impl!(sys_lchown, Ok(0));
-dummy_impl!(sys_chmod, Ok(0));
-dummy_impl!(sys_fchmod, Ok(0));
-dummy_impl!(sys_dup, Ok(0));
+pub fn sys_dup(
+    thread: &Arc<Thread>,
+    _ctx: &mut ThreadContext,
+    regs: [u64; SYSCALL_REGS_NUM],
+) -> KResult<usize> {
+    let mut proc = thread.parent.lock();
+    let copy = proc.get_fd_ref(regs[0])?.dup(0)?;
+    proc.add_file(copy).map(|n| n as usize)
+}
 dummy_impl!(sys_eventfd, Err(Errno::EACCES));
 dummy_impl!(sys_eventfd2, Err(Errno::EACCES));

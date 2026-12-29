@@ -1,0 +1,235 @@
+use super::{absolute, cargo, setting, FileSystem, Options, Result, MAC};
+use std::env;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const C_PROGRAMS: &[(&str, &str)] = &[
+    ("simple_c/main.c", "sample_c"),
+    ("simple_tcp/server.c", "server"),
+    ("simple_tcp/client.c", "client"),
+    ("tests/fs.c", "fs"),
+    ("tests/apfs_rw.c", "apfs_rw"),
+    ("tests/tcp.c", "tcp"),
+    ("tests/sigint.c", "sigint"),
+    ("tests/sysinfo.c", "sysinfo"),
+    ("tests/tty.c", "tty_test"),
+    ("tests/malloc.c", "malloc"),
+];
+
+pub fn musl_cc() -> String {
+    setting(
+        "MUSL_CC",
+        if MAC {
+            "x86_64-linux-musl-gcc"
+        } else {
+            "musl-gcc"
+        },
+    )
+}
+
+impl Options {
+    pub fn boot_dir(&self) -> PathBuf {
+        self.work.join("esp/efi/boot")
+    }
+
+    pub fn profile(&self) -> &'static str {
+        if self.release {
+            "release"
+        } else {
+            "debug"
+        }
+    }
+
+    // Cargo reads each target's .cargo/config.toml relative to its working
+    // directory. --manifest-path alone would use the host configuration.
+    fn compile(&self, dir: &str, task: &str, target: &Path) -> Command {
+        let mut cmd = cargo();
+        cmd.current_dir(dir)
+            .arg(task)
+            .arg("--target-dir")
+            .arg(target);
+        if self.release {
+            cmd.arg("--release");
+        }
+        cmd
+    }
+
+    pub fn efi(&self, task: &str) -> Result {
+        self.run(&mut self.compile("boot", task, &self.target))?;
+        if task == "build" {
+            let dest = self.boot_dir();
+            self.mkdir(&dest)?;
+            self.copy(
+                self.target
+                    .join("x86_64-unknown-uefi")
+                    .join(self.profile())
+                    .join("boot.efi"),
+                dest.join("bootx64.efi"),
+            )?;
+            self.copy("boot.cfg", dest.join("boot.cfg"))?;
+        }
+        Ok(())
+    }
+
+    pub fn kernel_binary(&self) -> PathBuf {
+        self.target
+            .join("x86_64-unknown-none")
+            .join(self.profile())
+            .join("kernel")
+    }
+
+    fn kernel_cmd(&self, task: &str) -> Command {
+        let mut cmd = self.compile("kernel", task, &self.target);
+        cmd.env("RUST_BACKTRACE", setting("BACKTRACE", "5"))
+            .env("OS_LOG_LEVEL", &self.log);
+        let mut features = Vec::new();
+        if self.fs == FileSystem::Sfs {
+            cmd.arg("--no-default-features");
+            features.extend(["multiprocessor", "sfs", "mount_sfs", "raw_socket"]);
+        }
+        if !MAC {
+            if !self.tcg {
+                features.push("x2apic");
+            }
+            features.push("linux_gateway");
+        }
+        if !features.is_empty() {
+            cmd.arg("--features").arg(features.join(","));
+        }
+        cmd
+    }
+
+    pub fn kernel(&self, task: &str) -> Result {
+        self.efi(task)?;
+        self.run(&mut self.kernel_cmd(task))?;
+        if task == "build" {
+            self.copy(self.kernel_binary(), self.boot_dir().join("kernel.img"))?;
+        }
+        Ok(())
+    }
+
+    fn sample_target(&self) -> PathBuf {
+        if env::var_os("CARGO_TARGET_DIR").is_some() {
+            self.target.join("neoos-samples")
+        } else {
+            absolute("sample_programs/rust/target")
+        }
+    }
+
+    pub fn samples(&self) -> Result {
+        let bin = self.work.join("bin");
+        let lib = self.work.join("lib");
+        self.mkdir(&bin)?;
+        self.mkdir(&lib)?;
+        for (source, name) in C_PROGRAMS {
+            self.run(
+                Command::new(musl_cc())
+                    .current_dir("sample_programs")
+                    .args(["-static", "-m64", source, "-o"])
+                    .arg(bin.join(name)),
+            )?;
+        }
+        if !MAC {
+            self.copy(
+                setting("MUSL_LIBC", "/usr/lib/x86_64-linux-musl/libc.so"),
+                lib.join("ld-musl-x86_64.so.1"),
+            )?;
+        }
+        let target = self.sample_target();
+        self.run(
+            self.compile("sample_programs/rust", "build", &target)
+                .args(["--bin", "hello_rust"]),
+        )?;
+        self.copy(
+            target
+                .join("x86_64-unknown-none")
+                .join(self.profile())
+                .join("hello_rust"),
+            bin.join("hello_rust"),
+        )?;
+        self.copy(
+            "sample_programs/nginx/nginx.conf",
+            self.work.join("nginx.conf"),
+        )?;
+
+        let dest = self.work.join("busybox");
+        if let Some(path) = env::var_os("BUSYBOX") {
+            self.copy(path, dest)?;
+        } else if !dest.is_file() {
+            let tmp = self.work.join("busybox.part");
+            self.run(
+                Command::new("curl")
+                    .args(["-fLsS", "--output"])
+                    .arg(&tmp)
+                    .arg("https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox"),
+            )?;
+            self.run(Command::new("chmod").arg("755").arg(&tmp))?;
+            if !self.dry {
+                fs::rename(tmp, dest)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Never remove WORK_DIR recursively. It may be an existing directory
+    // supplied by a developer or contain a mounted filesystem.
+    pub fn clean(&self, all: bool) -> Result {
+        self.run(
+            cargo()
+                .current_dir("sample_programs/rust")
+                .arg("clean")
+                .arg("--target-dir")
+                .arg(self.sample_target()),
+        )?;
+        let mut outputs: Vec<_> = C_PROGRAMS
+            .iter()
+            .map(|(_, name)| self.work.join("bin").join(name))
+            .collect();
+        for name in [
+            "bin/hello_rust",
+            "lib/ld-musl-x86_64.so.1",
+            "busybox",
+            "busybox.part",
+            "nginx.conf",
+        ] {
+            outputs.push(self.work.join(name));
+        }
+        if all {
+            self.run(cargo().arg("clean").arg("--target-dir").arg(&self.target))?;
+            for name in ["kernel.img", "bootx64.efi", "boot.cfg"] {
+                outputs.push(self.boot_dir().join(name));
+            }
+        }
+        for path in outputs {
+            if !self.dry {
+                match fs::remove_file(path) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sfs_and_tcg_select_compatible_features() {
+        let opts = Options::parse(
+            "build",
+            ["--tcg", "--fs", "sfs"].map(String::from).into_iter(),
+        )
+        .unwrap();
+        let cmd = opts.kernel_cmd("build");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(args.contains(&"--no-default-features"));
+        assert!(args.last().unwrap().contains("mount_sfs"));
+        assert!(!args.last().unwrap().contains("x2apic"));
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("kernel")));
+    }
+}

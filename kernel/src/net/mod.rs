@@ -1,29 +1,24 @@
 //! The network stacks including socket.
 
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    vec,
-    vec::Vec,
-};
+use crate::process::scheduler::wait_for_interrupt;
+use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 use lazy_static::lazy_static;
 use num_enum::TryFromPrimitive;
 use rcore_fs::vfs::PollStatus;
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
-    socket::tcp::SocketBuffer,
     wire::{IpAddress, Ipv4Address},
 };
-use spin::RwLock;
 
 use core::{
     any::Any,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{SocketAddr, SocketAddrV4},
     time::Duration,
 };
 
 use crate::{
-    arch::cpu::rdrand,
+    arch::interrupt::timer::tick_microsecond,
+    drivers::NETWORK_DRIVERS,
     error::{Errno, KResult},
     sync::mutex::SpinLock as Mutex,
     sys::SocketOptions,
@@ -46,23 +41,41 @@ lazy_static! {
     pub static ref SOCKET_SET: Mutex<SocketSet<'static>> = Mutex::new(SocketSet::new(Vec::new()));
     /// A port record map.
     pub static ref PORT_IN_USE: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
-    /// A table used to track which socket handle is listening because listening socket is no longer valid for other usage.
-    pub static ref LISTEN_TABLE: RwLock<ListenTable> = RwLock::new(ListenTable::new());
 }
 
 pub const RECVBUF_LEN: usize = 4096;
 pub const SENDBUF_LEN: usize = 4096;
 pub const IPV4_HDR_LEN: usize = 20;
-/// Allocates a port between 49152 and 65535 as requied by smoltcp.
-pub fn get_free_port() -> u16 {
+/// Called from the scheduler, outside interrupt handlers and socket locks.
+pub fn service_io() {
+    for driver in NETWORK_DRIVERS.read().iter() {
+        driver.poll();
+    }
+    tcp::reap();
+}
+
+pub async fn retry<T>(
+    socket: &dyn Socket,
+    flags: u64,
+    write: bool,
+    mut op: impl FnMut() -> KResult<T>,
+) -> KResult<T> {
+    let timeout = if write {
+        socket.write_timeout()
+    } else {
+        socket.timeout()
+    };
+    let deadline = timeout.map(|t| tick_microsecond().saturating_add(t));
     loop {
-        let port = (rdrand() % (u16::MAX - 49152 + 1) as u64) as u16 + 49152;
-
-        let mut lock = PORT_IN_USE.lock();
-        if !lock.contains(&port) {
-            lock.insert(port);
-
-            return port;
+        match op() {
+            Err(Errno::EAGAIN)
+                if flags & 0x40 == 0
+                    && !socket.nonblocking()
+                    && deadline.is_none_or(|end| tick_microsecond() < end) =>
+            {
+                wait_for_interrupt().await
+            }
+            result => return result,
         }
     }
 }
@@ -106,129 +119,32 @@ pub enum Shutdown {
     Both,
 }
 
-/// The handle to the socket itself which serves as a reference count to any alive connections.
-#[derive(Debug, Clone)]
-pub struct SocketWrapper(SocketHandle);
-
-/// A listening table wrapper.
-pub struct ListenTable(BTreeMap<u16, ListenTableEntry>);
-pub struct ListenTableEntry(VecDeque<SocketHandle>);
-
-impl ListenTable {
-    pub fn new() -> Self {
-        Self(BTreeMap::new())
-    }
-
-    /// If a new connection arrives, the main thread polls the driver which adds this connection into the listen table.
-    pub fn add_incoming_connection(&mut self, src: SocketAddr, dst: SocketAddr) -> KResult<()> {
-        if let Some(entry) = self.0.get_mut(&dst.port()) {
-            if entry.0.len() >= 64 {
-                return Err(Errno::ENOMEM);
-            }
-
-            let mut socket = smoltcp::socket::tcp::Socket::new(
-                SocketBuffer::new(vec![0u8; RECVBUF_LEN]),
-                SocketBuffer::new(vec![0u8; SENDBUF_LEN]),
-            );
-            if socket.listen(dst.port()).is_ok() {
-                let socket_handle = SOCKET_SET.lock().add(socket);
-                entry.0.push_back(socket_handle);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Checks whether a port can be used to listen.
-    #[inline]
-    pub fn is_free(&self, port: u16) -> bool {
-        !self.0.contains_key(&port)
-    }
-
-    /// Listens to a port.
-    pub fn listen(&mut self, port: u16) -> KResult<()> {
-        if !self.is_free(port) {
-            Err(Errno::EEXIST)
-        } else {
-            // Occupy this entry, but does not add socket handles.
-            self.0.insert(port, ListenTableEntry::new());
-            Ok(())
-        }
-    }
-
-    #[inline]
-    /// Removes a port from listening.
-    pub fn remove(&mut self, port: u16) -> KResult<()> {
-        if self.0.contains_key(&port) {
-            self.0.remove(&port);
-        }
-
-        Ok(())
-    }
-
-    /// Accepts incoming tcp connections from the other side.
-    pub fn accept(&mut self, port: u16, peek: bool) -> KResult<(SocketHandle, SocketAddr)> {
-        if let Some(entry) = self.0.get_mut(&port) {
-            if let Some(&first) = entry.0.front() {
-                let socket_set = SOCKET_SET.lock();
-                let socket = socket_set.get::<smoltcp::socket::tcp::Socket>(first.clone());
-
-                let state = socket.state();
-                if matches!(
-                    state,
-                    smoltcp::socket::tcp::State::Listen
-                        | smoltcp::socket::tcp::State::SynReceived
-                        | smoltcp::socket::tcp::State::Established,
-                ) {
-                    if !peek {
-                        entry.0.pop_front();
-                    }
-
-                    let remote_endpoint = socket.remote_endpoint().ok_or(Errno::EINVAL)?;
-                    let remote_endpoint = remote_endpoint.addr.as_bytes();
-                    let socket_addr = SocketAddr::V4(SocketAddrV4::new(
-                        Ipv4Addr::new(
-                            remote_endpoint[0],
-                            remote_endpoint[1],
-                            remote_endpoint[2],
-                            remote_endpoint[3],
-                        ),
-                        port,
-                    ));
-
-                    return Ok((first, socket_addr));
-                }
-
-                Err(Errno::EAGAIN)
-            } else {
-                // No incoming.
-                return Err(Errno::EAGAIN);
-            }
-        } else {
-            // No such port.
-            Err(Errno::EACCES)
-        }
-    }
-}
-
-impl ListenTableEntry {
-    pub fn new() -> Self {
-        Self(VecDeque::new())
-    }
-}
-
-impl Drop for ListenTableEntry {
+/// A UDP or raw handle shared by duplicated descriptors.
+#[derive(Debug)]
+struct SocketWrapper(SocketHandle);
+impl Drop for SocketWrapper {
     fn drop(&mut self) {
-        let mut socket_set = SOCKET_SET.lock();
-        while let Some(socket_handle) = self.0.pop_front() {
-            socket_set.remove(socket_handle);
-        }
+        SOCKET_SET.lock().remove(self.0);
     }
 }
 
 /// Defines a set of socket-like behaviors for tcp, udp, quic, etc. protocols.
 pub trait Socket: Send + Sync {
     fn clone_as_box(&self) -> Box<dyn Socket>;
+
+    fn cloexec(&self) -> bool {
+        false
+    }
+    fn set_cloexec(&mut self, _enabled: bool) {}
+    fn nonblocking(&self) -> bool {
+        false
+    }
+    fn write_timeout(&self) -> Option<Duration> {
+        self.timeout()
+    }
+    fn hangup(&self) -> bool {
+        false
+    }
 
     /// Polls this socket.
     fn poll(&self) -> KResult<PollStatus> {
@@ -248,7 +164,7 @@ pub trait Socket: Send + Sync {
     fn set_fd(&mut self, fd: u64);
 
     /// Listens to a given address.
-    fn listen(&mut self) -> KResult<()>;
+    fn listen(&mut self, backlog: usize) -> KResult<()>;
 
     /// Connects to a given address.
     fn connect(&mut self, addr: SocketAddr) -> KResult<()>;

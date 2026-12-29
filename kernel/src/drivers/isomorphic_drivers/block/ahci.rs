@@ -27,6 +27,8 @@ pub struct AHCI<P: Provider> {
     cmd_table: &'static mut AHCICommandTable,
     data: &'static mut [u8],
     port: &'static mut AHCIPort,
+    pub sectors: usize,
+    failed: bool,
 }
 
 /// AHCI Generic Host Control (3.1)
@@ -148,17 +150,36 @@ struct AHCIPort {
 }
 
 impl AHCIPort {
-    fn spin_on_slot(&mut self, slot: usize) {
-        loop {
-            let ci = self.command_issue.read();
-            if !ci.get_bit(slot) {
-                break;
+    // Initialization runs before the system timer is available. Bound the
+    // number of MMIO reads so an unresponsive port cannot stall boot.
+    fn wait_command_bit(&self, bit: usize, expected: bool) -> Option<()> {
+        for _ in 0..1_000_000 {
+            if self.command.read().get_bit(bit) == expected {
+                return Some(());
             }
             spin_loop();
         }
+        warn!("AHCI port did not switch command bit {bit} to {expected}");
+        None
+    }
+
+    fn spin_on_slot(&mut self, slot: usize) -> bool {
+        for _ in 0..5_000_000 {
+            if self.interrupt_status.read() & 0x7800_0000 != 0 {
+                return false;
+            }
+            if !self.command_issue.read().get_bit(slot) {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                return self.task_file_data.read() & 0x21 == 0;
+            }
+            spin_loop();
+        }
+        false
     }
     fn issue_command(&mut self, slot: usize) {
         assert!(slot < 32);
+        self.interrupt_status.write(u32::MAX);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         self.command_issue.write(1 << (slot as u32));
     }
 }
@@ -332,14 +353,14 @@ impl<P: Provider> AHCI<P> {
                 c.set_bit(0, false);
             });
             // LIST_ON
-            while port.command.read() | (1 << 15) == 1 {}
+            port.wait_command_bit(15, false)?;
             // ref: Linux ahci_stop_fis_rx
             port.command.update(|c| {
                 // FRE
                 c.set_bit(4, false);
             });
             // FIS_ON
-            while port.command.read() | (1 << 14) == 1 {}
+            port.wait_command_bit(14, false)?;
 
             let (rfis_va, rfis_pa) = P::alloc_dma(P::PAGE_SIZE);
             let (cmd_list_va, cmd_list_pa) = P::alloc_dma(P::PAGE_SIZE);
@@ -355,7 +376,6 @@ impl<P: Provider> AHCI<P> {
                 )
             };
             let cmd_table = unsafe { &mut *(cmd_table_va as *mut AHCICommandTable) };
-            let identify_data = unsafe { &*(data_va as *mut ATAIdentifyPacket) };
 
             cmd_table.prdt[0].data_base_address = data_pa as u64;
             cmd_table.prdt[0].byte_count_i = (BLOCK_SIZE - 1) as u32;
@@ -363,8 +383,7 @@ impl<P: Provider> AHCI<P> {
             cmd_list[0].command_table_base_address = cmd_table_pa as u64;
             cmd_list[0].prdt_length = 1;
             cmd_list[0].prd_byte_count = 0;
-            // cfl=4
-            cmd_list[0].flags = 4;
+            cmd_list[0].flags = 5; // 20-byte register FIS
 
             port.command_list_base_address.write(cmd_list_pa as u64);
             port.fis_base_address.write(rfis_pa as u64);
@@ -404,7 +423,7 @@ impl<P: Provider> AHCI<P> {
             port.command.read();
 
             // wait for ST
-            while port.command.read() | (1 << 0) == 0 {}
+            port.wait_command_bit(0, true)?;
 
             let stat = port.sata_status.read();
             if stat == 0 {
@@ -422,7 +441,15 @@ impl<P: Provider> AHCI<P> {
             fis.sector_count = 1;
 
             port.issue_command(0);
-            port.spin_on_slot(0);
+            if !port.spin_on_slot(0) {
+                return None;
+            }
+            let identify_data = unsafe { &*(data_va as *const ATAIdentifyPacket) };
+            let sectors = if identify_data.lba48_sectors > 0 {
+                identify_data.lba48_sectors as usize
+            } else {
+                identify_data.lba_sectors as usize
+            };
 
             debug!(
                 "Found ATA Device serial {} firmware {} model {} sectors 24bit={} 48bit={}",
@@ -433,7 +460,7 @@ impl<P: Provider> AHCI<P> {
                 identify_data.lba48_sectors
             );
 
-            let data = unsafe { slice::from_raw_parts_mut(data_va as *mut u8, BLOCK_SIZE) };
+            let data = unsafe { slice::from_raw_parts_mut(data_va as *mut u8, P::PAGE_SIZE) };
 
             Some(AHCI {
                 header,
@@ -444,6 +471,8 @@ impl<P: Provider> AHCI<P> {
                 cmd_list,
                 cmd_table,
                 data,
+                sectors,
+                failed: false,
                 port,
             })
         } else {
@@ -451,52 +480,62 @@ impl<P: Provider> AHCI<P> {
         }
     }
 
-    pub fn read_block(&mut self, block_id: usize, buf: &mut [u8]) -> usize {
-        // cfl=4
-        self.cmd_list[0].flags = 4;
-
+    // Single outstanding command. Never reuse the DMA buffer after an
+    // error or timeout until the controller has been reset.
+    fn command(&mut self, op: u8, lba: usize, bytes: usize) -> bool {
+        let sectors = bytes / BLOCK_SIZE;
+        if self.failed
+            || bytes > self.data.len()
+            || bytes % BLOCK_SIZE != 0
+            || lba
+                .checked_add(sectors)
+                .is_none_or(|end| end > self.sectors)
+        {
+            return false;
+        }
+        let header = &mut self.cmd_list[0];
+        header.flags = 5;
+        if op == CMD_WRITE_DMA_EXT {
+            header.flags |= CommandHeaderFlags::WRITE.bits();
+        }
+        header.prdt_length = u16::from(bytes != 0);
+        self.cmd_table.prdt[0].byte_count_i = bytes.saturating_sub(1) as u32;
+        header.prd_byte_count = 0;
         let fis = &mut self.cmd_table.cfis;
-        // Register FIS from HBA to device
         fis.fis_type = FIS_REG_H2D;
         fis.cflags = 1 << 7;
-        // 7.25 READ DMA EXT - 25h, DMA
-        fis.command = CMD_READ_DMA_EXT;
-        fis.sector_count = 1;
-        fis.dev_head = 0x40; // LBA
-        fis.control = 0x80; // LBA48
-        fis.set_lba(block_id as u64);
-
+        fis.command = op;
+        fis.sector_count = sectors as u16;
+        fis.dev_head = 0x40;
+        fis.control = 0;
+        fis.set_lba(lba as u64);
         self.port.issue_command(0);
-        self.port.spin_on_slot(0);
+        self.failed = !self.port.spin_on_slot(0);
+        !self.failed
+    }
 
-        let len = buf.len().min(BLOCK_SIZE);
-        buf[..len].clone_from_slice(&self.data[0..len]);
-        len
+    pub fn read_block(&mut self, block_id: usize, buf: &mut [u8]) -> usize {
+        if buf.is_empty() || !self.command(CMD_READ_DMA_EXT, block_id, buf.len()) {
+            return 0;
+        }
+        buf.copy_from_slice(&self.data[..buf.len()]);
+        buf.len()
     }
 
     pub fn write_block(&mut self, block_id: usize, buf: &[u8]) -> usize {
-        // cfl=4
-        self.cmd_list[0].flags = 4 | CommandHeaderFlags::WRITE.bits(); // device write
+        if self.failed || buf.is_empty() || buf.len() > self.data.len() {
+            return 0;
+        }
+        self.data[..buf.len()].copy_from_slice(buf);
+        if self.command(CMD_WRITE_DMA_EXT, block_id, buf.len()) {
+            buf.len()
+        } else {
+            0
+        }
+    }
 
-        let len = buf.len().min(BLOCK_SIZE);
-        self.data[0..len].clone_from_slice(&buf[..len]);
-
-        let fis = &mut self.cmd_table.cfis;
-        // Register FIS from HBA to device
-        fis.fis_type = FIS_REG_H2D;
-        fis.cflags = 1 << 7;
-        // ATA8-ACS
-        // 7.63 WRITE DMA EXT - 35h, DMA
-        fis.command = CMD_WRITE_DMA_EXT;
-        fis.sector_count = 1;
-        fis.dev_head = 0x40; // LBA
-        fis.control = 0x80; // LBA48
-        fis.set_lba(block_id as u64);
-
-        self.port.issue_command(0);
-        self.port.spin_on_slot(0);
-
-        len
+    pub fn flush(&mut self) -> bool {
+        self.command(0xea, 0, 0) // FLUSH CACHE EXT, no data FIS
     }
 }
 

@@ -57,8 +57,40 @@ pub const USER_STACK_START: usize = 0x0000_8000_0000_0000 - USER_STACK_SIZE;
 pub const HEAP_UNIT: usize = 0x4000;
 pub const BITMAP_SIZE: usize = 256_000_000usize;
 pub const ELF_DEFAULT_ENTRY: u64 = 0x400000;
-/// The locked frame allocator for user-space processes.
-pub static LOCKED_FRAME_ALLOCATOR: Mutex<Chunk256MiB> = Mutex::new(Chunk256MiB::DEFAULT);
+
+/// Count pages under the same lock as the bitmap. This covers page tables,
+/// demand-paged user memory, DMA and pages permanently lent to the heap.
+struct FramePool {
+    frames: Chunk256MiB,
+    total: usize,
+    free: usize,
+}
+
+static FRAME_POOL: Mutex<FramePool> = Mutex::new(FramePool {
+    frames: Chunk256MiB::DEFAULT,
+    total: 0,
+    free: 0,
+});
+
+/// Called at boot for each disjoint conventional-memory range in the UEFI map.
+pub(crate) fn add_frame_range(range: Range<usize>) -> KResult<()> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    let pages = range.len();
+    let mut pool = FRAME_POOL.lock();
+    pool.frames.insert(range)?;
+    pool.total += pages;
+    pool.free += pages;
+    Ok(())
+}
+
+/// Snapshot in bytes. Drop the allocator lock before formatting or copying
+/// to user memory, both of which may need to allocate more pages.
+pub(crate) fn physical_memory_bytes() -> (usize, usize) {
+    let pool = FRAME_POOL.lock();
+    (pool.total * PAGE_SIZE, pool.free * PAGE_SIZE)
+}
 
 /// Expose the interface into user space.
 #[inline(never)]
@@ -175,7 +207,7 @@ impl BitMapAlloc for BitAlloc16bit {
     fn alloc(&mut self) -> KResult<usize> {
         let i = self.0.trailing_zeros() as usize;
         if i < Self::CAPBILITY {
-            self.0.set_bit(i, false);
+            BitField::set_bit(&mut self.0, i, false);
             Ok(i)
         } else {
             Err(Errno::ENOMEM)
@@ -195,7 +227,7 @@ impl BitMapAlloc for BitAlloc16bit {
             true => Err(Errno::EINVAL),
             false => {
                 // Free this bit.
-                self.0.set_bit(key, true);
+                BitField::set_bit(&mut self.0, key, true);
 
                 Ok(())
             }
@@ -252,7 +284,7 @@ where
                 T::CAPBILITY
             };
             f(&mut self.sub[i], begin..end);
-            self.bitset.set_bit(i, !self.sub[i].is_empty());
+            BitField::set_bit(&mut self.bitset, i, !self.sub[i].is_empty());
         }
 
         Ok(())
@@ -274,7 +306,7 @@ where
             false => {
                 let i = self.bitset.trailing_zeros() as usize;
                 let res = self.sub[i].alloc().unwrap() + i * T::CAPBILITY;
-                self.bitset.set_bit(i, !self.sub[i].is_empty());
+                BitField::set_bit(&mut self.bitset, i, !self.sub[i].is_empty());
                 Ok(res)
             }
             true => Err(Errno::ENOMEM),
@@ -291,7 +323,7 @@ where
     fn dealloc(&mut self, key: usize) -> KResult<()> {
         let i = key / T::CAPBILITY;
         self.sub[i].dealloc(key % T::CAPBILITY)?;
-        self.bitset.set_bit(i, true);
+        BitField::set_bit(&mut self.bitset, i, true);
 
         Ok(())
     }
@@ -303,17 +335,17 @@ where
     fn next(&self, key: usize) -> KResult<usize> {
         let idx = key / T::CAPBILITY;
 
-        match (idx..16).find(|i| self.bitset.get_bit(*i)) {
-            Some(i) => {
-                let key = if i == idx {
-                    key - T::CAPBILITY * idx
-                } else {
-                    0
-                };
-                self.sub[i].next(key).map(|x| x + T::CAPBILITY * i)
+        // A nonempty child may only have free frames *before* key.
+        // Continue with its siblings in that case.
+        for i in idx..16 {
+            if self.bitset.get_bit(i) {
+                let start = key.saturating_sub(i * T::CAPBILITY);
+                if let Ok(next) = self.sub[i].next(start) {
+                    return Ok(next + i * T::CAPBILITY);
+                }
             }
-            None => Err(Errno::ENOMEM),
         }
+        Err(Errno::ENOMEM)
     }
 
     fn remove(&mut self, range: Range<usize>) -> KResult<()> {
@@ -358,23 +390,28 @@ pub trait FrameAlloc: Debug + Clone + Send + Sync + 'static {
 
 impl FrameAlloc for KernelFrameAllocator {
     fn alloc(&self) -> KResult<PhysAddr> {
-        LOCKED_FRAME_ALLOCATOR
-            .lock()
-            .alloc()
-            .map(|v| PhysAddr::new(v as u64 * PAGE_SIZE as u64))
+        let mut pool = FRAME_POOL.lock();
+        let frame = pool.frames.alloc()?;
+        pool.free -= 1;
+        Ok(PhysAddr::new((frame * PAGE_SIZE) as u64))
     }
 
     fn alloc_contiguous(&self, size: usize, align_log2: usize) -> KResult<PhysAddr> {
-        LOCKED_FRAME_ALLOCATOR
-            .lock()
-            .alloc_contiguous(size, align_log2)
-            .map(|v| PhysAddr::new(v as u64 * PAGE_SIZE as u64))
+        let mut pool = FRAME_POOL.lock();
+        let frame = pool.frames.alloc_contiguous(size, align_log2)?;
+        pool.free -= size;
+        Ok(PhysAddr::new((frame * PAGE_SIZE) as u64))
     }
 
     fn dealloc(&self, addr: u64) -> KResult<()> {
-        LOCKED_FRAME_ALLOCATOR
-            .lock()
-            .dealloc((addr / PAGE_SIZE as u64) as usize)
+        let mut pool = FRAME_POOL.lock();
+        let frame = addr as usize / PAGE_SIZE;
+        if frame >= Chunk256MiB::CAPBILITY || pool.free == pool.total {
+            return Err(Errno::EINVAL);
+        }
+        pool.frames.dealloc(frame)?;
+        pool.free += 1;
+        Ok(())
     }
 }
 
@@ -398,41 +435,37 @@ pub fn init_heap() -> usize {
     const HEAP_BLOCK: usize = KERNEL_HEAP_SIZE / MACHINE_ALIGN;
     static mut HEAP: [usize; HEAP_BLOCK] = [0; HEAP_BLOCK];
 
+    // The BSP transfers the backing storage to the allocator before starting APs.
+    let start = &raw mut HEAP as usize;
     unsafe {
-        // Initialize the heap.
         super::ALLOCATOR
             .lock()
-            .init(HEAP.as_ptr() as usize, HEAP_BLOCK * MACHINE_ALIGN);
-        HEAP.as_ptr() as usize
+            .init(start, HEAP_BLOCK * MACHINE_ALIGN);
     }
+    start
 }
 
-/// When OOM occurs, we try to grow the heap to prevent the kernel from panicking.
-pub fn grow_heap_on_oom(mem: &mut Heap<32>, layout: &core::alloc::Layout) {
-    kinfo!(
-        "grow_heap_on_oom(): Heap is OOM at {:?}. Trying to grow the heap.",
-        layout
-    );
-
-    let mut addrs = [(0, 0); 32];
-    let mut addr_len = 0;
-    for _i in 0..0x4000 {
-        let page = KernelFrameAllocator.alloc().unwrap();
-        let virtual_addr = page + PHYSICAL_MEMORY_START;
-        addrs[addr_len] = (virtual_addr.as_u64(), PAGE_SIZE);
-        addr_len += 1;
-    }
-
-    // TODO: Need an OOM killer for this function so that the kernel won't panic.
-
-    for (addr, len) in addrs[..addr_len].iter() {
-        kinfo!(
-            "grow_heap_on_oom(): created {:#x} with length {:#x}",
-            addr,
-            len
-        );
+/// Grow by one aligned buddy block. This runs under the heap lock, so
+/// avoid logging, allocating temporary buffers or panicking on exhaustion.
+pub fn grow_heap_on_oom(mem: &mut Heap<32>, layout: &Layout) {
+    let Some(size) = layout
+        .size()
+        .max(layout.align())
+        .max(PAGE_SIZE)
+        .checked_next_power_of_two()
+    else {
+        return;
+    };
+    let pages = size / PAGE_SIZE;
+    let frame = if pages == 1 {
+        KernelFrameAllocator.alloc()
+    } else {
+        KernelFrameAllocator.alloc_contiguous(pages, pages.trailing_zeros() as usize)
+    };
+    if let Ok(frame) = frame {
+        // The frame allocator permanently hands these mapped pages to the heap.
         unsafe {
-            mem.init(*addr as usize, *len);
+            mem.init(phys_to_virt(frame.as_u64()) as usize, size);
         }
     }
 }
@@ -643,47 +676,13 @@ pub fn get_physical_address(virt: u64) -> u64 {
         .as_u64()
 }
 
-/// Dangerous operation: Read something typed `T` from a given raw pointer at `offset`. This function does not
-/// create any copy of the raw pointer and just reads the untouched memory region, which is different from the
-/// pointer read operation [`core::ptr::read`].
-///
-/// One may find this function helpful in case when there is need to access some C/C++/Rust struct but in raw
-/// formats like u8 array.
-///
-/// Just note that the pointer `ptr` does not require to be aligned.
+/// Copy a value from a packed structure at a byte offset.
 ///
 /// # Safety
-///
-/// This function requires that:
-/// * The pointer itself points to a valid address
-/// * The offset must not exceed the length of the object `ptr` represents
-/// * The type `T` is statically sized; in other words, you must ensure there is *no* fat pointer.
-///   For example, [`u64`] is statically sized, and so is function pointer, but things like `dyn Trait`
-///   are not since they must be stored within a [`alloc::boxed::Box`] due to heap allocations.
-///
-/// # Examples
-///
-/// ```rust
-/// let ptr = 0xdeadbeef;
-/// let data: Vec<u8> = unsafe {
-///     kernel::memory::read_at(ptr as *const _, 0x0)
-/// };
-///
-/// println!("{:?}", data);
-/// ```
-#[cfg(target_pointer_width = "64")]
-pub unsafe fn read_at<T>(ptr: *const c_void, offset: usize) -> &'static T
-where
-    T: 'static + Sized,
-{
-    if ptr as usize % core::mem::size_of::<u64>() != 0 {
-        kwarn!(
-            "read_at(): trying to read pointer address at {:#x} because it is not aligned; this may cause unwanted results.",
-            ptr as u64
-        );
-    }
-
-    &*(ptr.add(offset) as *const T)
+/// The entire value must lie in readable memory and be valid for `T`.
+/// Use volatile operations for device registers.
+pub unsafe fn read_at<T: Copy>(ptr: *const c_void, offset: usize) -> T {
+    ptr.byte_add(offset).cast::<T>().read_unaligned()
 }
 
 /// A C/C++ like `memset` function with the constraint that this operation is memory-ordered according to `ordering`.
@@ -698,7 +697,7 @@ where
 /// Although unordered memory read/write does not affect the result of single-threaded programs. There would be, however,
 /// synchronization problems with multiple cores.
 ///
-/// Any other orderings are ignored and converted to `unordered`.
+/// Unsupported store orderings fall back to relaxed stores.
 ///
 /// # Safety
 ///
@@ -720,21 +719,13 @@ pub unsafe fn atomic_memset<T>(ptr: *const c_void, val: u8, ordering: Ordering)
 where
     T: 'static + Sized,
 {
-    let len = core::mem::size_of::<T>();
-    (0..len).for_each(|idx| match ordering {
-        Ordering::Relaxed => {
-            core::intrinsics::atomic_store_relaxed((ptr as *mut u8).add(idx), val);
-        }
-        Ordering::Release => {
-            core::intrinsics::atomic_store_release((ptr as *mut u8).add(idx), val);
-        }
-        Ordering::SeqCst => {
-            core::intrinsics::atomic_store_seqcst((ptr as *mut u8).add(idx), val);
-        }
-        _ => {
-            core::intrinsics::atomic_store_unordered((ptr as *mut u8).add(idx), val);
-        }
-    });
+    let ordering = match ordering {
+        Ordering::Release | Ordering::SeqCst => ordering,
+        _ => Ordering::Relaxed,
+    };
+    for idx in 0..core::mem::size_of::<T>() {
+        core::sync::atomic::AtomicU8::from_ptr((ptr as *mut u8).add(idx)).store(val, ordering);
+    }
 }
 
 /// Fast conversion from numerics to VirtAddr.

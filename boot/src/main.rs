@@ -69,8 +69,8 @@ fn _main(handle: uefi::Handle, mut st: SystemTable<Boot>) -> Status {
     let kernel = utils::Kernel::new(bs, &config);
     info!("_main(): Entry: {:#x}", kernel.elf.header.pt2.entry_point());
     info!(
-        "_main(): Kernel loaded at {:#x}",
-        kernel.start_address as u64
+        "_main(): Kernel loaded at {:#x} ({} bytes)",
+        kernel.start_address as u64, kernel.size
     );
     // In the context of UEFI (Unified Extensible Firmware Interface),
     // the memory_map_size parameter specifies the size of the memory
@@ -88,18 +88,20 @@ fn _main(handle: uefi::Handle, mut st: SystemTable<Boot>) -> Status {
         unsafe { core::slice::from_raw_parts_mut(ptr, max_mmap_size) }
     };
     mmap_storage.fill(0);
-    let mmap_ptr = mmap_storage.as_mut_ptr();
+    // Firmware descriptors may contain trailing padding. Reserve a separate,
+    // tightly packed buffer for the kernel before exiting boot services.
+    let entry_size = core::mem::size_of::<MemoryDescriptor>();
+    let mut kernel_map = alloc::vec![MemoryDescriptor::default(); mmap_storage.len() / entry_size];
 
     // Boot services are available only while the firmware owns the platform.
     // As we have obtained all the need information, they are no longer valid.
     // So we need to free them.
-    let entry_size = core::mem::size_of::<MemoryDescriptor>();
     let mmap_size = bs.memory_map_size().map_size;
     info!("_main(): Invalidate boot services");
     info!(
         "_main():  cmdline addr: {:#x}, mmap_storage: {:#x}, mm_size: {:#x}, entry_size: {:#x}",
         config.cmdline.as_ptr() as u64,
-        mmap_ptr as u64,
+        mmap_storage.as_ptr() as u64,
         mmap_size,
         entry_size,
     );
@@ -107,7 +109,6 @@ fn _main(handle: uefi::Handle, mut st: SystemTable<Boot>) -> Status {
     let (_system_table, memory_map) = st
         .exit_boot_services(handle, mmap_storage)
         .expect("_main(): Failed to exit boot services");
-    let mmap_len = memory_map.len();
 
     // Construct mapping.
     let mut allocator = page_table::OsFrameAllocator::new(memory_map);
@@ -121,6 +122,13 @@ fn _main(handle: uefi::Handle, mut st: SystemTable<Boot>) -> Status {
     page_table::map_stack(&kernel, &mut allocator, &mut pt);
     page_table::map_context_switch(&kernel, &mut allocator, &mut pt);
     page_table::map_physical(&kernel, &mut allocator, &mut pt);
+    page_table::map_gdt(&kernel, &mut allocator, &mut pt);
+
+    let mut mmap_len = 0;
+    for entry in allocator.remaining_map() {
+        kernel_map[mmap_len] = entry;
+        mmap_len += 1;
+    }
 
     // Before kernel is the boot header.
     let kernel_entry = kernel.elf.header.pt2.entry_point();
@@ -138,7 +146,7 @@ fn _main(handle: uefi::Handle, mut st: SystemTable<Boot>) -> Status {
         acpi2_rsdp_addr: acpi_address as u64,
         smbios_addr: smbios_address as u64,
         mem_start: config.physical_mem,
-        mmap: mmap_ptr as u64,
+        mmap: kernel_map.as_ptr() as u64,
         mmap_len: mmap_len as u64,
         kernel_entry,
         first_proc: config.first_proc.as_ptr(),
@@ -146,10 +154,6 @@ fn _main(handle: uefi::Handle, mut st: SystemTable<Boot>) -> Status {
         args: config.args.as_ptr(),
         args_len: config.args.len() as _,
     };
-    page_table::map_gdt(&kernel, &mut allocator, &mut pt);
-
-    // Re-use `mmap_storage`.
-    allocator.refactor_mmap_storage(mmap_ptr, entry_size);
     // Jump to the kernel.
     let stack_top = config.kernel_stack_address + config.kernel_stack_size * PAGE_SIZE;
 

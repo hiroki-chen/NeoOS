@@ -255,7 +255,7 @@ pub fn map_kernel(
 读者可以在 Linux 系统中使用 `readelf` 命令来解析任意一个 ELF 文件。例如：
 
 ```sh
-$  readelf -h ./target/x86_64/debug/kernel
+$  readelf -h ./target/x86_64-unknown-none/debug/kernel
 ELF Header:
   Magic:   7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00 
   Class:                             ELF64

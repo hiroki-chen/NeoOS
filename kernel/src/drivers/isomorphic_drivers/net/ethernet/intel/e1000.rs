@@ -4,19 +4,13 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 use core::sync::atomic::{fence, Ordering};
 
-use bit_field::*;
 use bitflags::*;
+use core::ptr::{read_volatile, write_volatile};
 use volatile::Volatile;
 
 use crate::drivers::isomorphic_drivers::{
     net::ethernet::structs::EthernetAddress, provider::Provider,
 };
-use crate::{function, kdebug};
-
-// At the beginning, all transmit descriptors have there status non-zero,
-// so we need to track whether we are using the descriptor for the first time.
-// When the descriptors wrap around, we set first_trans to false,
-// and lookup status instead for checking whether it is empty.
 
 pub struct E1000<P: Provider> {
     header: usize,
@@ -28,11 +22,11 @@ pub struct E1000<P: Provider> {
     send_buffers: Vec<usize>,
     recv_queue: &'static mut [E1000RecvDesc],
     recv_buffers: Vec<usize>,
-    first_trans: bool,
+    discard_rx: bool,
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 struct E1000SendDesc {
     addr: u64,
     len: u16,
@@ -40,18 +34,18 @@ struct E1000SendDesc {
     cmd: u8,
     status: u8,
     css: u8,
-    special: u8,
+    special: u16,
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 struct E1000RecvDesc {
     addr: u64,
     len: u16,
     chksum: u16,
-    status: u16,
+    status: u8,
     error: u8,
-    special: u8,
+    special: u16,
 }
 
 bitflags! {
@@ -79,6 +73,11 @@ impl<P: Provider> E1000<P> {
 
         let (send_queue_va, send_queue_pa) = P::alloc_dma(P::PAGE_SIZE);
         let (recv_queue_va, recv_queue_pa) = P::alloc_dma(P::PAGE_SIZE);
+        // DMA memory can contain descriptors left over from an earlier use.
+        unsafe {
+            core::ptr::write_bytes(send_queue_va as *mut u8, 0, P::PAGE_SIZE);
+            core::ptr::write_bytes(recv_queue_va as *mut u8, 0, P::PAGE_SIZE);
+        }
         let send_queue = unsafe {
             slice::from_raw_parts_mut(
                 send_queue_va as *mut E1000SendDesc,
@@ -114,7 +113,11 @@ impl<P: Provider> E1000<P> {
 
         for i in 0..send_queue.len() {
             let (buffer_page_va, buffer_page_pa) = P::alloc_dma(P::PAGE_SIZE);
-            send_queue[i].addr = buffer_page_pa as u64;
+            send_queue[i] = E1000SendDesc {
+                addr: buffer_page_pa as u64,
+                status: 1,
+                ..Default::default()
+            };
             send_buffers.push(buffer_page_va);
         }
 
@@ -152,20 +155,21 @@ impl<P: Provider> E1000<P> {
         // If needed, program the head and tail registers. Note: the head and tail pointers are initialized (by hardware) to zero after a power-on or a software-initiated device reset.
         e1000[E1000_RDH].write(0); // RDH
 
-        // The tail pointer should be set to point one descriptor beyond the end.
-        e1000[E1000_RDT].write((recv_queue.len() - 1) as u32); // RDT
-
         // Receive buffers of appropriate size should be allocated and pointers to these buffers should be stored in the descriptor ring.
         for i in 0..recv_queue.len() {
             let (buffer_page_va, buffer_page_pa) = P::alloc_dma(P::PAGE_SIZE);
-            recv_queue[i].addr = buffer_page_pa as u64;
+            recv_queue[i] = E1000RecvDesc {
+                addr: buffer_page_pa as u64,
+                ..Default::default()
+            };
             recv_buffers.push(buffer_page_va);
         }
 
-        // EN | SBP | BAM | BSIZE=3 | BSEX | SECRC
+        fence(Ordering::Release);
+        e1000[E1000_RDT].write((recv_queue.len() - 1) as u32);
+        // EN | BAM | BSIZE=3 | BSEX | SECRC
         // BSIZE=3 | BSEX means buffer size = 4096
-        e1000[E1000_RCTL]
-            .write((1 << 1) | (1 << 2) | (1 << 15) | (3 << 16) | (1 << 25) | (1 << 26)); // RCTL
+        e1000[E1000_RCTL].write((1 << 1) | (1 << 15) | (3 << 16) | (1 << 25) | (1 << 26)); // RCTL
         e1000[E1000_RDTR].write(0); // interrupt after every received packet (no timer)
         e1000[E1000_RADV].write(0); // interrupt after every packet (no timer)
                                     // enable interrupt
@@ -188,7 +192,7 @@ impl<P: Provider> E1000<P> {
             send_buffers,
             recv_queue,
             recv_buffers,
-            first_trans: true,
+            discard_rx: false,
         }
     }
 
@@ -204,69 +208,67 @@ impl<P: Provider> E1000<P> {
     }
 
     pub fn receive(&mut self) -> Option<Vec<u8>> {
-        let mut recv_packets = Vec::new();
-        let mut rindex =
-            ((self.registers[E1000_RDT].read() + 1) % (self.recv_queue.len() as u32)) as usize;
-
-        while self.recv_queue[rindex].status & 0x1 != 0 {
-            let len = self.recv_queue[rindex].len as usize;
-            let mbuf = unsafe {
-                core::slice::from_raw_parts_mut(self.recv_buffers[rindex] as *mut u8, len)
-            };
-
-            // HACK: For some reason, status is corrupted and cannot indicate a valid network packet;
-            // so we use this method to check validity for the time being.
-            if mbuf.into_iter().all(|d| *d == 0) {
+        let count = self.recv_queue.len();
+        let mut idx = (self.registers[E1000_RDT].read() as usize + 1) % count;
+        for _ in 0..count {
+            let desc = &mut self.recv_queue[idx];
+            let status = unsafe { read_volatile(&desc.status) };
+            if status & 1 == 0 {
                 break;
             }
-
-            recv_packets.push(mbuf.to_vec());
-
-            self.recv_queue[rindex].status = 0;
-            self.registers[E1000_RDT].write(rindex as u32);
-
-            self.registers[E1000_STATUS].read();
-            rindex = (rindex + 1) % self.recv_queue.len();
-        }
-        match recv_packets.len() {
-            0 => None,
-            _ => {
-                kdebug!("res is {:02x?}", recv_packets);
-                Some(recv_packets.into_iter().flatten().collect())
+            fence(Ordering::Acquire);
+            let len = unsafe { read_volatile(&desc.len) } as usize;
+            let errors = unsafe { read_volatile(&desc.error) };
+            // A standard frame fits in one page. Drop an entire oversized
+            // chain, even if the final descriptor arrives in a later poll.
+            let eop = status & 2 != 0;
+            let frame =
+                if eop && !self.discard_rx && errors == 0 && (14..=P::PAGE_SIZE).contains(&len) {
+                    let bytes =
+                        unsafe { slice::from_raw_parts(self.recv_buffers[idx] as *const u8, len) };
+                    bytes.iter().any(|&b| b != 0).then(|| bytes.to_vec())
+                } else {
+                    None
+                };
+            self.discard_rx = !eop;
+            unsafe {
+                write_volatile(&mut desc.status, 0);
             }
+            fence(Ordering::Release);
+            self.registers[E1000_RDT].write(idx as u32);
+            if frame.is_some() {
+                return frame;
+            }
+            idx = (idx + 1) % count;
         }
+        None
     }
 
     pub fn can_send(&self) -> bool {
-        let tdt = self.registers[E1000_TDT].read();
-        let index = (tdt as usize) % self.send_queue.len();
-        let send_desc = &self.send_queue[index];
-        self.first_trans || send_desc.status.get_bit(0)
+        let idx = self.registers[E1000_TDT].read() as usize % self.send_queue.len();
+        let next = (idx + 1) % self.send_queue.len();
+        next != self.registers[E1000_TDH].read() as usize
+            && unsafe { read_volatile(&self.send_queue[idx].status) & 1 != 0 }
     }
 
-    pub fn send(&mut self, buffer: &[u8]) {
-        let mut tdt = self.registers[E1000_TDT].read();
-        let index = (tdt as usize) % self.send_queue.len();
-        let send_desc = &mut self.send_queue[index];
-        assert!(self.first_trans || send_desc.status.get_bit(0));
-
-        let target =
-            unsafe { slice::from_raw_parts_mut(self.send_buffers[index] as *mut u8, buffer.len()) };
-        target.copy_from_slice(&buffer);
-
-        send_desc.len = buffer.len() as u16 + 4;
-        send_desc.cmd = (1 << 3) | (1 << 1) | (1 << 0); // RS | IFCS | EOP
-        send_desc.status = 0;
-        fence(Ordering::SeqCst);
-
-        tdt = (tdt + 1) % self.send_queue.len() as u32;
-        self.registers[E1000_TDT].write(tdt);
-        fence(Ordering::SeqCst);
-
-        // round
-        if tdt == 0 {
-            self.first_trans = false;
+    pub fn send(&mut self, buffer: &[u8]) -> bool {
+        if buffer.len() > P::PAGE_SIZE || !self.can_send() {
+            return false;
         }
+        fence(Ordering::Acquire);
+        let idx = self.registers[E1000_TDT].read() as usize % self.send_queue.len();
+        let target =
+            unsafe { slice::from_raw_parts_mut(self.send_buffers[idx] as *mut u8, buffer.len()) };
+        target.copy_from_slice(buffer);
+        let desc = &mut self.send_queue[idx];
+        desc.len = buffer.len() as u16;
+        desc.cmd = (1 << 3) | (1 << 1) | 1; // RS | IFCS | EOP
+        unsafe {
+            write_volatile(&mut desc.status, 0);
+        }
+        fence(Ordering::Release);
+        self.registers[E1000_TDT].write(((idx + 1) % self.send_queue.len()) as u32);
+        true
     }
 }
 

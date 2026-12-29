@@ -54,7 +54,7 @@ impl INode for Maps {
 
     fn metadata(&self) -> Result<Metadata> {
         Ok(Metadata {
-            dev: 0,
+            dev: super::PROC_ID,
             inode: self.inode as _,
             size: 0,
             blk_size: 1024,

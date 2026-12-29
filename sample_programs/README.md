@@ -1,10 +1,36 @@
 # Sample User-Level Programs
 
-🚧 In construction... This module is designed to offer functionalities for the user applications if our kernel works well.
+Run `cargo xtask samples` at the repository root. The command compiles the C programs with musl, builds the Rust example and stages BusyBox under `test`. Set `BUSYBOX` to a local static x86_64 binary for an offline build. Use `cargo xtask clean-app` to clear those outputs.
 
 * `sample_c`: A simple program written in C and can be compiled using musl libc statically.
-* `sample_tcp`: A pair of TCP server and client written in C.
+* `simple_tcp` contains a server and client for Linux guest address `192.168.179.233` and TCP port 8080.
 * `rust`: A collection of Rust programs and its tiny std runtime backed by the NeoOS kernel.
-  * `rustlib`: the standard library `std` for NeoOS. We are moving the build toolchain to `xargo`.
-* `nginx`: The Web server nginx.
-* `test`: A collection of test suites for syscall and some kernel interface testing.
+  * `rustlib`: the standard library `std` for NeoOS.
+* `nginx`: The optional nginx server, built separately with its own Makefile.
+* `tests` contains syscall tests. For new examples, use an unused disk name with `cargo krun --release --disk samples-v2.img`. Existing images retain their original binaries.
+
+Run `/bin/apfs_rw` in NeoOS to exercise cross-page writes, positioned I/O,
+truncation, sync and reopening. It replaces `/.neoos-apfs-test`. Exit QEMU
+with Ctrl+] then x. Boot the same disk again and run `/bin/apfs_rw --verify`
+to check the saved length, hole and tail bytes. On a default Linux xtask
+image, look for `APFS checkpoint` and `redo log recycled` in the first
+boot's `kernel.log` before starting QEMU again.
+
+Run `/bin/sysinfo` to check the memory and filesystem counters used by
+BusyBox `free -h` and `df -h`. The test opens a demand-paged path, reads
+proc files in seven-byte chunks and compares `statfs` with `fstatfs`.
+
+Run `/bin/tty_test` in the foreground. Type `x` at the first prompt and
+`xyz` at the second without pressing Enter. It checks terminal resizing,
+SIGWINCH, raw input, polling and VMIN/VTIME.
+
+For the TCP regression test, boot a fresh Linux image with
+`cargo krun --release --forward 18080:8080 --work-dir /tmp/neoos-tcp`.
+Run `/bin/tcp` in the guest. After it prints `TCP listening on 8080`, run
+`printf ping | nc -w 3 127.0.0.1 18080` on the host. Expect `pong` on the
+host and `TCP test PASSED` in the guest.
+
+Run `/bin/sigint` in the foreground and press Ctrl+C when prompted.
+Expect `SIGINT test PASSED` after the handler interrupts a blocking read.
+To check the default action, run `/busybox sleep 90`, press Ctrl+C, then
+run `echo $?` in the shell. The exit status should be `130`.

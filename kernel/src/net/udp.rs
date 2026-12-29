@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use smoltcp::{
     socket::udp::{PacketBuffer, PacketMetadata, RecvError, SendError, Socket},
     wire::IpEndpoint,
@@ -24,7 +24,7 @@ pub const UDP_META_LEN: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct UdpStream {
-    socket: SocketWrapper,
+    socket: Arc<SocketWrapper>,
     addr: Option<SocketAddr>,
     fd: Option<u64>,
 }
@@ -42,7 +42,7 @@ impl UdpStream {
             ),
         );
 
-        let socket = SocketWrapper(SOCKET_SET.lock().add(udp_socket_inner));
+        let socket = Arc::new(SocketWrapper(SOCKET_SET.lock().add(udp_socket_inner)));
         Self {
             socket,
             addr: None,
@@ -50,9 +50,6 @@ impl UdpStream {
         }
     }
 }
-
-unsafe impl Send for UdpStream {}
-unsafe impl Sync for UdpStream {}
 
 impl SocketTrait for UdpStream {
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
@@ -111,7 +108,7 @@ impl SocketTrait for UdpStream {
         }
     }
 
-    fn listen(&mut self) -> KResult<()> {
+    fn listen(&mut self, _backlog: usize) -> KResult<()> {
         Err(Errno::ESOCKTNOSUPPORT)
     }
 
@@ -120,11 +117,11 @@ impl SocketTrait for UdpStream {
     }
 
     fn setsockopt(&mut self, key: SocketOptions, value: Vec<u8>) -> KResult<()> {
-        todo!()
+        Err(Errno::EOPNOTSUPP)
     }
 
     fn getsockopt(&self, key: SocketOptions) -> KResult<Vec<u8>> {
-        todo!()
+        Err(Errno::EOPNOTSUPP)
     }
 
     fn timeout(&self) -> Option<Duration> {

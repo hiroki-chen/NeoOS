@@ -7,7 +7,7 @@
 //! types that are guaranteed to be threadsafe are easily shared between threads using the
 //! atomically-reference-counted container, Arc.
 
-use core::{fmt::Debug, time::Duration};
+use core::{fmt::Debug, task::Waker, time::Duration};
 
 use alloc::{
     boxed::Box,
@@ -44,7 +44,7 @@ use crate::{
         MemoryManager,
     },
     process::ld::{AT_BASE, AT_ENTRY},
-    signal::{handle_signal, SigAction, SigSet, SigStack},
+    signal::{handle_signal, SavedSignal, SigAction, SigSet, SigStack},
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
@@ -60,16 +60,16 @@ const DEBUG_PROC_ID: u64 = 0xdead;
 ///
 /// Since we haven't implemented filesystem, we cannot load the program from the filesystem. So, the solution for
 /// the time being is, to simply load the instruction from the memory and make that memory user-accessible.
-#[naked]
+#[unsafe(naked)]
 #[allow(unused)]
 unsafe extern "C" fn __debug_thread_invalid() {
-    unsafe { core::arch::asm!("hlt", options(noreturn)) }
+    core::arch::naked_asm!("hlt")
 }
 
-#[naked]
+#[unsafe(naked)]
 #[allow(unused)]
 unsafe extern "C" fn __debug_thread() {
-    unsafe { core::arch::asm!("int3; lea rax, [rip]; jmp rax", options(noreturn)) }
+    core::arch::naked_asm!("int3; lea rax, [rip]; jmp rax")
 }
 
 /// An enum representing the state of a thread.
@@ -112,9 +112,10 @@ pub struct Thread {
 
 /// Finds a free tid and assigns it to the current thread by `register`.
 pub fn find_available_tid() -> KResult<u64> {
-    let thread_table = THREAD_TABLE.read();
-    (1u64..)
-        .find(|id| thread_table.get(id).is_none())
+    let processes = super::KERNEL_PROCESS_LIST.read();
+    let threads = THREAD_TABLE.read();
+    (1u64..=i32::MAX as u64)
+        .find(|id| !threads.contains_key(id) && !processes.contains_key(id))
         .ok_or(Errno::EBUSY)
 }
 
@@ -221,30 +222,43 @@ impl Thread {
             exec_path: lock.exec_path.clone(),
             cwd: lock.cwd.clone(),
             opened_files: lock.opened_files.clone(),
-            exit_code: 0,
+            wait_status: 0,
+            stopped: false,
+            job_status: None,
             name: lock.name.clone(),
             event_bus: EventBus::new(),
             futexes: BTreeMap::new(),
             parent: (lock.process_id, Arc::downgrade(&self.parent)),
             children: Vec::new(),
-            pending_sigset: SigSet::default(),
             sig_queue: VecDeque::new(),
             actions: lock.actions,
         }));
 
         register(&forked_process, id);
 
+        let (sigmask, sigaltstack, saved_signals, clear_child_tid) = {
+            let inner = self.inner.lock();
+            (
+                inner.sigmask,
+                inner.sigaltstack.clone(),
+                inner.saved_signals.clone(),
+                inner.clear_child_tid,
+            )
+        };
         let thread = Thread {
             id,
             parent: forked_process,
             inner: Arc::new(Mutex::new(ThreadInner {
-                sigmask: self.inner.lock().sigmask,
+                sigmask,
+                saved_signals,
+                signal_waker: None,
+                suspend_mask: None,
                 thread_context: Some(ThreadContext {
                     user_context: Box::new(ctx),
                     fp_state: Box::new(FpState::new()),
                 }),
-                sigaltstack: self.inner.lock().sigaltstack.clone(),
-                clear_child_tid: self.inner.lock().clear_child_tid,
+                sigaltstack,
+                clear_child_tid,
             })),
             vm,
             need_schedule: false,
@@ -405,17 +419,21 @@ impl Thread {
                 cwd: "/".into(),
                 name: name.into(),
                 opened_files: stdio,
-                exit_code: 0u8,
+                wait_status: 0,
+                stopped: false,
+                job_status: None,
                 event_bus: EventBus::new(),
                 futexes: BTreeMap::new(),
                 parent: (0xffff_ffff, Weak::new()),
                 children: Vec::new(),
-                pending_sigset: SigSet::default(),
                 sig_queue: VecDeque::new(),
                 actions: [SigAction::default(); 0x41],
             })),
             inner: Arc::new(Mutex::new(ThreadInner {
                 sigmask: SigSet::new(),
+                saved_signals: Vec::new(),
+                signal_waker: None,
+                suspend_mask: None,
                 thread_context: Some(ThreadContext {
                     user_context: Box::new(context),
                     fp_state: Box::new(FpState::new()),
@@ -429,6 +447,11 @@ impl Thread {
 
         // Add itself into the global thread table.
         let thread_ref = thread.register()?;
+        {
+            let mut process = thread_ref.parent.lock();
+            process.threads.push(thread_ref.id);
+            process.process_group_id = thread_ref.id;
+        }
         register(&thread_ref.parent, thread_ref.id);
 
         Ok(thread_ref)
@@ -437,7 +460,12 @@ impl Thread {
 
 #[derive(Default)]
 pub struct ThreadInner {
-    /// Signals that this thread ignores.
+    /// Blocked syscall, if any.
+    pub signal_waker: Option<Waker>,
+    /// Mask to restore on return from a handler interrupting sigsuspend.
+    pub suspend_mask: Option<SigSet>,
+    pub saved_signals: Vec<SavedSignal>,
+    /// Signals blocked by this thread.
     pub sigmask: SigSet,
     /// The thread context.
     pub thread_context: Option<ThreadContext>,
@@ -460,6 +488,7 @@ pub struct ThreadInner {
 /// # use kernel::process::thread::ThreadContext;
 /// let mut ctx = ThreadContext::new();
 /// ```
+#[derive(Clone)]
 pub struct ThreadContext {
     user_context: Box<Context>,
     fp_state: Box<FpState>,
@@ -578,7 +607,14 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
 
             // Handle signal or other errors.
             if !exited {
-                exited = handle_signal(&thread, &mut ctx.user_context);
+                while !exited {
+                    exited = handle_signal(&thread, &mut ctx);
+                    if !thread.parent.lock().stopped {
+                        break;
+                    }
+                    core::future::poll_fn(|cx| crate::signal::poll_running(&thread, cx)).await;
+                    thread.inner.lock().signal_waker = None;
+                }
             }
 
             thread.restore(ctx);
@@ -586,6 +622,7 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
                 break;
             }
             if should_yield {
+                should_yield = false;
                 // Suspend execution until is ready.
                 ktrace!("spawn(): thread {:#x} yields the CPU.", thread.id);
                 Yield::default().await
@@ -604,11 +641,32 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
 
 /// Initializes the busybox shell (ash).
 pub fn init_ash(first_proc: &str, args: &str) {
-    kinfo!("this is : {first_proc}");
-    let debug_inode = ROOT_INODE.lookup(first_proc).unwrap();
-    let mut args = args.split(" ").map(|s| s.into()).collect::<Vec<String>>();
+    kinfo!("loading first process {first_proc}");
+    let debug_inode = ROOT_INODE
+        .lookup(first_proc)
+        .unwrap_or_else(|err| panic!("cannot open first process {first_proc}: {err:?}"));
+    // Install the applets from this image's BusyBox. Hard links share the
+    // executable and never replace a user-provided program in /bin.
+    let mut args = if first_proc == "/busybox" && args.trim() == "ash" {
+        vec![
+            "ash".into(),
+            "-c".into(),
+            concat!(
+                "if [ ! -e /bin/.busybox-installed ]; then ",
+                "/busybox --install /bin && : > /bin/.busybox-installed; fi; ",
+                "exec /busybox ash -i"
+            )
+            .into(),
+        ]
+    } else {
+        args.split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
     args.insert(0, first_proc.into());
     let envp = vec![
+        "TERM=xterm-256color".into(),
+        "HOME=/".into(),
         "PATH=/bin:/sbin:/usr/bin:/usr/sbin".into(),
         "LD_LIBRARY_PATH=/lib:/usr/lib".into(),
     ];
@@ -616,5 +674,6 @@ pub fn init_ash(first_proc: &str, args: &str) {
     {
         kinfo!("{}", thread.vm.lock().get_maps().unwrap());
     }
+    TTY.set_foreground(thread.id);
     spawn(thread).unwrap();
 }

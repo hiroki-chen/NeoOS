@@ -7,15 +7,18 @@
 //! A signal is an asynchronous notification sent to a process or to a specific thread within the same process to
 //! notify it of an event.
 
-use core::{fmt::Debug, mem::MaybeUninit};
+use core::{fmt::Debug, mem::offset_of};
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use bitflags::bitflags;
 use num_enum::FromPrimitive;
 
 use crate::{
-    arch::{interrupt::Context, signal::SigContext},
-    process::{event::Event, thread::Thread, Process},
+    arch::signal::SigContext,
+    process::{
+        thread::{Thread, ThreadContext, THREAD_TABLE},
+        Process,
+    },
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
@@ -35,15 +38,6 @@ pub const SIG_IGN: isize = 1;
 /// error return from signal
 pub const SIG_ERR: isize = -1;
 
-/// A constant for the prevention of breaking the alignment of `SiFields`.
-const X64_PAD: usize = 0x100 - 2 * core::mem::size_of::<i32>() - core::mem::size_of::<usize>();
-const SIGFRAME_SIZE: usize = core::mem::size_of::<SigFrame>();
-/// Equivalent to
-/// ```asm
-/// mov eax, 0xf  ; b8 0x 00 00 00
-/// syscall       ; 0f 05
-/// ```
-const SYSRETURN: &[u8] = b"\xB8\x0F\x00\x00\x00\x0F\x05";
 /// Specifies a set of signals. Used when a thread is able to accept some signals but
 /// avoids the boilerplate definitions.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Default)]
@@ -55,32 +49,19 @@ impl SigSet {
         Self::default()
     }
 
-    pub fn add(&mut self, other: usize) {
-        self.0 |= other;
+    // Linux signal 1 occupies the least significant bit.
+    fn add_signal(&mut self, signo: usize) {
+        self.0 |= 1 << (signo - 1);
     }
 
-    pub fn add_sigset(&mut self, other: SigSet) {
-        self.0 |= other.0;
+    pub(crate) fn contains(&self, signo: usize) -> bool {
+        self.0 & (1 << (signo - 1)) != 0
     }
 
-    pub fn add_signal(&mut self, other: Signal) {
-        self.0 |= 1 << other as usize;
-    }
-
-    pub fn remove(&mut self, other: usize) {
-        self.0 ^= self.0 & other;
-    }
-
-    pub fn remove_signal(&mut self, other: Signal) {
-        self.0 ^= self.0 & 1 << other as usize;
-    }
-
-    pub fn remove_set(&mut self, other: SigSet) {
-        self.0 ^= self.0 & other.0 as usize;
-    }
-
-    pub fn contains(&self, other: Signal) -> bool {
-        (self.0 >> other as u64 & 1) != 0
+    pub fn blockable(self) -> Self {
+        let unmaskable =
+            (1 << (Signal::SIGKILL as usize - 1)) | (1 << (Signal::SIGSTOP as usize - 1));
+        Self(self.0 & !unmaskable)
     }
 }
 
@@ -120,10 +101,10 @@ pub enum Signal {
     SIGPWR = 30,
     SIGSYS = 31,
     SIGRTMIN = 32,
-    SIGRTMAX = 63,
+    SIGRTMAX = 64,
 
     #[num_enum(default)]
-    SIGUNKNOWN,
+    SIGUNKNOWN = 0,
 }
 
 bitflags! {
@@ -153,40 +134,55 @@ bitflags! {
 #[repr(C)]
 pub struct SigStack {
     sp: usize,
-    size: usize,
     flags: u32,
+    _pad: u32,
+    size: usize,
 }
 
-/// Be careful when extending this union. On 32bit siginfo_t is 32bit aligned, which means that a 64bit field or any other
-/// field that would increase the alignment of siginfo_t will break the ABI.
-#[repr(C)]
-pub union SiFields {
-    inner: MaybeUninit<[u8; X64_PAD]>,
-}
-
-impl Clone for SiFields {
-    fn clone(&self) -> Self {
-        Self {
-            inner: unsafe { self.inner },
-        }
-    }
+#[derive(Clone)]
+#[repr(C, align(8))]
+pub struct SiFields {
+    pub pid: i32,
+    pub uid: u32,
+    pub status: i32,
+    reserved: [u8; 100],
 }
 
 impl Default for SiFields {
     fn default() -> Self {
-        let inner = MaybeUninit::new([0u8; X64_PAD]);
-        Self { inner }
+        Self {
+            pid: 0,
+            uid: 0,
+            status: 0,
+            reserved: [0; 100],
+        }
     }
 }
 
+// The x86-64 siginfo_t header consists of three ints followed by padding.
 #[derive(Clone)]
 #[repr(C)]
 pub struct SigInfo {
-    pub signo: usize,
-    pub code: usize,
-    pub errno: usize,
+    pub signo: i32,
+    pub errno: i32,
+    pub code: i32,
+    _pad: i32,
     pub sifields: SiFields,
 }
+
+impl SigInfo {
+    pub fn new(signo: i32, code: i32) -> Self {
+        Self {
+            signo,
+            code,
+            errno: 0,
+            _pad: 0,
+            sifields: SiFields::default(),
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<SigInfo>() == 128);
 
 impl Debug for SigInfo {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -220,271 +216,246 @@ pub struct SigUcontext {
     pub uc_mask: SigSet,
 }
 
-/// Whenever a signal is delivered, the kernel needs to context switch to the installed signal handler. To do so, the
-/// kernel saves the current execution context in a frame on the stack.
-///
-/// The layout the of stack frame would be:
-///
-/// ```text
-/// --------------+
-/// FPSTATE       |
-/// MASK          |
-/// --------------+
-/// SigContext    |
-/// --------------+
-/// SigStack      |
-/// --------------+
-/// uc_link       |
-/// uc_flags      |
-/// --------------+
-/// rip = sigreturn
-/// ```
-/// where, `sigstack` + `sigcontext` + `uc_*` = SigUContext.
-///
-/// # Some Interesting Facts
-///
-/// There exists a kind of 'Sigreturn-oriented programming' in pwn exploitation, which was proposed in S&P'14 paper. This
-/// attack exploits the vulnerability of the `sigreturn` syscall to allow the adversary to execute the malicious code after
-/// overwriting the RIP. The problem of signal handling is, that user process can install signal handler can call `sysreturn`
-/// to trap into the kernel, but the data pushed onto the stack is *unchecked*. Therefore, it is possible for the user to
-/// construct fake user context on the stack and cheat the kernel to perform `sysreturn`.
-///
-/// So, the attack proceeds as follows.
-///
-/// stack overflow -> construct a fake context on the stack -> execute sysreturn by gadget -> sysreturn let the rip point
-/// to the fake rip (can be syscall to execve '/bin/shell') -> shell obtained
+/// x86-64 rt_sigframe. The user's restorer invokes rt_sigreturn after ret.
 #[repr(C)]
 pub struct SigFrame {
     pub pretcode: u64,
-    pub info: SigInfo,
     pub ucontext: SigUcontext,
-    pub retcode: [u8; 7],
+    pub info: SigInfo,
+}
+
+/// Keep the original registers and FPU state in kernel memory. A handler
+/// cannot supply privileged flags or a noncanonical sysret target.
+#[derive(Clone)]
+pub struct SavedSignal {
+    pub sp: u64,
+    pub context: ThreadContext,
+    pub mask: SigSet,
+    pub stack: SigStack,
 }
 
 impl Default for SigStack {
     fn default() -> Self {
         Self {
             sp: 0,
+            _pad: 0,
             size: 0,
             flags: StackFlag::DISABLE.bits,
         }
     }
 }
 
-fn get_sigstack_sp(
-    sigstack: &SigStack,
-    thread: &Arc<Thread>,
-    flags: SignalActionFlags,
-) -> Option<u64> {
-    if flags.contains(SignalActionFlags::ONSTACK) {
-        let stack_flags = StackFlag::from_bits_truncate(sigstack.flags);
+pub fn ignored(signo: usize, action: SigAction) -> bool {
+    action.sa_handler == SIG_IGN
+        || (action.sa_handler == SIG_DFL
+            && matches!(
+                Signal::from(signo as u64),
+                Signal::SIGCHLD | Signal::SIGCONT | Signal::SIGURG | Signal::SIGWINCH
+            ))
+}
 
-        if stack_flags.contains(StackFlag::DISABLE) {
-            None
-        } else {
-            let mut inner = thread.inner.lock();
-            inner.sigaltstack.flags |= StackFlag::ONSTACK.bits();
+fn pending(process: &Process, thread: &Thread) -> Option<usize> {
+    if process.sig_queue.is_empty() {
+        return None;
+    }
+    let mask = thread.inner.lock().sigmask;
+    process.sig_queue.iter().position(|(info, dest)| {
+        (*dest == -1 || *dest as u64 == thread.id) && !mask.contains(info.signo as usize)
+    })
+}
 
-            if stack_flags.contains(StackFlag::AUTODISARM) {
-                inner.sigaltstack.flags |= StackFlag::DISABLE.bits();
+pub fn pending_action(thread: &Thread) -> Option<SigAction> {
+    let process = thread.parent.lock();
+    let index = pending(&process, thread)?;
+    Some(process.actions[process.sig_queue[index].0.signo as usize])
+}
+
+fn is_stop(signo: i32) -> bool {
+    matches!(
+        Signal::from(signo as u64),
+        Signal::SIGSTOP | Signal::SIGTSTP | Signal::SIGTTIN | Signal::SIGTTOU
+    )
+}
+
+/// Park without dropping a suspended system call. In particular, a stopped
+/// read must not consume keystrokes intended for the shell.
+pub fn poll_running(thread: &Thread, cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
+    let mut process = thread.parent.lock();
+    if !process.stopped {
+        if let Some(index) = pending(&process, thread) {
+            let signo = process.sig_queue[index].0.signo;
+            if is_stop(signo) && process.actions[signo as usize].sa_handler == SIG_DFL {
+                process.sig_queue.remove(index);
+                process.stop(signo);
             }
-
-            Some((sigstack.sp + sigstack.size) as _)
         }
+    }
+    if process.stopped {
+        thread.inner.lock().signal_waker = Some(cx.waker().clone());
+        core::task::Poll::Pending
     } else {
-        // Fallback to default sp.
-        None
+        core::task::Poll::Ready(())
     }
 }
 
-/// Signal generation: kernel updates the data structures of the receiving process to record that the signal was sent.
-///
-/// # Note
-///
-/// Kernels make a distinction between *generating* a signal and *delivering* the signal.
-pub fn send_signal(current_process: Arc<Mutex<Process>>, dest: i64, info: SigInfo) {
-    let signal = Signal::from(info.signo as u64);
-
-    let mut process = current_process.lock();
-    // If the process already has a pending signal of that type, the new signal is ignored.
-    // Our kernel is not real-time, meaning that doing so is OK.
-    // If the process is ignoring the signal, nothing is done.
-    if process.pending_sigset.contains(signal)
-        || process
-            .sig_queue
-            .iter()
-            .any(|item| item.0.signo == info.signo)
-    {
+/// Queue a process-directed (-1) or thread-directed signal. A blocked
+/// signal stays pending until the target unblocks it.
+pub fn send_signal(target: Arc<Mutex<Process>>, dest: i64, info: SigInfo) {
+    let mut process = target.lock();
+    let signo = info.signo as usize;
+    if !(1..=64).contains(&signo) || process.exited() {
         return;
     }
-
-    // Proceed, but a few signal types are not added to signal queue? These signals are enforced immediately by the kernel
-    // the next time the process runs.
-    match signal {
-        Signal::SIGABRT | Signal::SIGKILL | Signal::SIGSTOP | Signal::SIGALRM => {
+    let mut resumed = false;
+    if signo == Signal::SIGCONT as usize {
+        process.sig_queue.retain(|(s, _)| !is_stop(s.signo));
+        resumed = process.stopped;
+        process.resume();
+    } else if is_stop(info.signo) {
+        process
+            .sig_queue
+            .retain(|(s, _)| s.signo != Signal::SIGCONT as i32);
+    } else if signo == Signal::SIGKILL as usize {
+        process.stopped = false;
+    }
+    let queue = !ignored(signo, process.actions[signo])
+        && !process
+            .sig_queue
+            .iter()
+            .any(|(old, tid)| old.signo == info.signo && *tid == dest);
+    if queue {
+        if signo == Signal::SIGKILL as usize {
             process.sig_queue.push_front((info, dest));
-            // TODO: Maybe other alerts to, e.g., the scheduler.
-        }
-        _ => {
+        } else {
             process.sig_queue.push_back((info, dest));
         }
+    } else if !resumed {
+        return;
     }
-    process.event_bus.lock().set(Event::RECEIVE_SIGNAL);
-    process.pending_sigset.add_signal(signal);
-}
-
-/// The system defines a set of signals that may be delivered to a process. Signal delivery resembles the occurrence of a
-/// hardware interrupt: the signal is normally blocked from further occurrence, the current process context is saved, and a
-/// new one is built.  A process may specify a handler to which a signal is delivered, or specify that a signal is to be
-/// ignored.
-///
-/// A process may also specify that a default action is to be taken by the system when a signal occurs.  A signal may also
-/// be blocked, in which case its delivery is postponed until it is unblocked.  The action to be taken on delivery is
-/// determined at the time of delivery.  Normally, signal handlers execute on the current stack of the process.
-pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut Context) -> bool {
-    let mut process = thread.parent.lock();
-
-    // Iterate over the signal queue. Linux 2.6 do_signal() uses a loop.
-    // If no more pending signals, the kernel returns to the user process.
-    let queue = process
-        .sig_queue
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, (info, dest))| {
-            if *dest == -1 || *dest as u64 == thread.id {
-                let signal = Signal::from(info.signo as u64);
-                if thread.inner.lock().sigmask.contains(signal) {
-                    None
-                } else {
-                    Some((idx, info.clone()))
+    for &tid in &process.threads {
+        if !resumed && dest != -1 && tid != dest as u64 {
+            continue;
+        }
+        let thread = THREAD_TABLE.read().get(&tid).cloned();
+        if let Some(thread) = thread {
+            let inner = thread.inner.lock();
+            if resumed || !inner.sigmask.contains(signo) {
+                if let Some(waker) = &inner.signal_waker {
+                    waker.wake_by_ref();
                 }
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-
-    for (idx, info) in queue.into_iter() {
-        let signal = Signal::from(info.signo as u64);
-        process.sig_queue.remove(idx);
-        process.pending_sigset.remove_signal(signal);
-
-        let sa = process.actions[idx];
-        let sa_flags = sa.sa_flags;
-
-        // Two ways a signal can be handled.
-        // * Signal is ignored, or default action is to be performed;
-        // * Signal has a user-mode handler. For user-process-handled signals, only one signal is handled.
-        //
-        // And there are other special cases. E.g., the child process terminates => SIGCHLD is sent.
-        // How do we handle SIGCHLD?
-        match sa.sa_handler {
-            SIG_DFL => {
-                // FIXME: NOT IMPLEMENTED FOR ALL.
-                match signal {
-                    Signal::SIGHUP
-                    | Signal::SIGTERM
-                    | Signal::SIGINT
-                    | Signal::SIGABRT
-                    | Signal::SIGKILL
-                    | Signal::SIGSEGV => {
-                        // May be too simple?
-                        if signal == Signal::SIGKILL {
-                            println!(
-                                "[{}]\t{} killed\t{}",
-                                idx + 1,
-                                thread.id,
-                                thread.parent.lock().exec_path
-                            );
-                        }
-                        if signal == Signal::SIGSEGV {
-                            println!(
-                                "[{}]\t{} segmentation fault (core dumped)\t{}",
-                                idx + 1,
-                                thread.id,
-                                thread.parent.lock().exec_path
-                            );
-                        }
-                        // quit the program.
-                        process.exit(make_unix_error_code!(signal));
-                        return true;
-                    }
-
-                    Signal::SIGCHLD => {
-                        kinfo!("handle_signal(): SIGCHILD is ignored by default.");
-                        continue;
-                    }
-
-                    _ => unimplemented!(),
-                }
-            }
-            // A signal may be ignored if the process has set its handler to SIG_IGN.
-            SIG_IGN => {
-                // Do nothing.
-                kinfo!("handle_signal(): signal {:?} is ignored.", signal);
-                continue;
-            }
-
-            SIG_ERR => {
-                // Error occurred. Exit the program.
-                kerror!("handle_signal(): error occurred.");
-                // Find an error code.
-                process.exit((SIG_ERR as u8) as _);
-            }
-
-            _ => {
-                // Must set up a new CPU context for the signal handler to use.
-
-                kinfo!("handle_signal(): use user handler.");
-                // We can override how the signal is being processed by specifying a new action handler.
-                let mut inner = thread.inner.lock();
-                let sig_mask = inner.sigmask;
-
-                // Update so that the current process blocks this type of signal.
-                // Prevents a given signal handler from interrupting itself.
-                // One kind of signal can interrupt another kind of signal.
-                inner.sigmask.add_signal(signal);
-                inner.sigmask.add(sa.sa_mask.0);
-
-                let sigstack = inner.sigaltstack.clone();
-                drop(inner);
-
-                // Get the signal stack's stack pointer.
-                let sp = match get_sigstack_sp(&sigstack, thread, sa_flags) {
-                    Some(sp) => sp,
-                    None => ctx.get_rsp(),
-                } - SIGFRAME_SIZE as u64;
-
-                // Write the sigframe to the memory.
-                let sig_frame = unsafe { &mut *(sp as *mut SigFrame) };
-                sig_frame.info = info.clone();
-                sig_frame.ucontext = SigUcontext {
-                    uc_flags: 0,
-                    uc_link: 0,
-                    uc_stack: sigstack,
-                    uc_context: SigContext::from_uctx(ctx),
-                    uc_mask: sig_mask,
-                };
-
-                if sa_flags.contains(SignalActionFlags::RESTORER) {
-                    sig_frame.pretcode = sa.sa_restorer as _;
-                } else {
-                    sig_frame.pretcode = sig_frame.retcode.as_ptr() as _;
-
-                    if sig_frame.retcode.len() <= SYSRETURN.len() {
-                        kwarn!("handle_signal(): the return code length is insufficient. This should be reported.");
-                    }
-                    sig_frame.retcode.copy_from_slice(SYSRETURN);
-                }
-
-                ctx.set_rsp(sp);
-                ctx.set_rip(sa.sa_handler as _);
-                ctx.regs.rdi = info.signo as _;
-                ctx.regs.rsi = &sig_frame.info as *const _ as _;
-                ctx.regs.rdx = &sig_frame.ucontext as *const _ as _;
             }
         }
     }
+}
 
+/// Deliver one signal on return to user mode. The next trap observes the
+/// handler's mask, including the current signal unless SA_NODEFER is set.
+pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
+    let mut process = thread.parent.lock();
+    let Some(index) = pending(&process, thread) else {
+        return false;
+    };
+    let (info, _) = process.sig_queue.remove(index).unwrap();
+    let signo = info.signo as usize;
+    let action = process.actions[signo];
+    if ignored(signo, action) {
+        return false;
+    }
+    if action.sa_handler == SIG_DFL {
+        if is_stop(info.signo) {
+            process.stop(info.signo);
+            return false;
+        }
+        process.exit_with_status(info.signo);
+        return true;
+    }
+    if action.sa_flags.contains(SignalActionFlags::RESETHAND) {
+        process.actions[signo] = SigAction::default();
+    }
+    if install_handler(thread, ctx, action, info).is_none() {
+        process.exit_with_status(Signal::SIGSEGV as i32);
+        return true;
+    }
     false
+}
+
+fn install_handler(
+    thread: &Thread,
+    ctx: &mut ThreadContext,
+    action: SigAction,
+    info: SigInfo,
+) -> Option<()> {
+    // The user stack is NX. x86-64 libc supplies its own restorer trampoline.
+    if !action.sa_flags.contains(SignalActionFlags::RESTORER)
+        || action.sa_restorer == 0
+        || action.sa_restorer >= 1 << 47
+        || action.sa_handler as usize >= 1 << 47
+    {
+        return None;
+    }
+    let (mask, stack) = {
+        let mut inner = thread.inner.lock();
+        let mask = inner.suspend_mask.take().unwrap_or(inner.sigmask);
+        (mask, inner.sigaltstack.clone())
+    };
+    let flags = StackFlag::from_bits_truncate(stack.flags);
+    let alternate = action.sa_flags.contains(SignalActionFlags::ONSTACK)
+        && !flags.intersects(StackFlag::DISABLE | StackFlag::ONSTACK);
+    let user = ctx.get_user_context();
+    // Keep the interrupted code's red zone intact and align as for a call.
+    let top = if alternate {
+        stack.sp.checked_add(stack.size)? as u64
+    } else {
+        user.get_rsp().checked_sub(128)?
+    };
+    let sp = (top.checked_sub(core::mem::size_of::<SigFrame>() as u64)? & !15).checked_sub(8)?;
+    let signo = info.signo as usize;
+    let frame = SigFrame {
+        pretcode: action.sa_restorer as u64,
+        ucontext: SigUcontext {
+            uc_flags: 0,
+            uc_link: 0,
+            uc_stack: stack.clone(),
+            uc_context: SigContext::from_uctx(user),
+            uc_mask: mask,
+        },
+        info,
+    };
+    let dest = thread.vm.lock().get_mut_ptr::<SigFrame>(sp).ok()?;
+    unsafe {
+        dest.write(frame).ok()?;
+    }
+    let mut inner = thread.inner.lock();
+    // siglongjmp can discard a handler without passing through sigreturn.
+    if !alternate {
+        while inner
+            .saved_signals
+            .last()
+            .is_some_and(|saved| saved.sp <= sp)
+        {
+            inner.saved_signals.pop();
+        }
+    }
+    inner.saved_signals.push(SavedSignal {
+        sp,
+        context: ctx.clone(),
+        mask,
+        stack,
+    });
+    if alternate {
+        inner.sigaltstack.flags |= StackFlag::ONSTACK.bits();
+    }
+    if !action.sa_flags.contains(SignalActionFlags::NODEFER) {
+        inner.sigmask.add_signal(signo);
+    }
+    inner.sigmask.0 |= action.sa_mask.blockable().0;
+    let user = ctx.get_user_context();
+    user.set_rsp(sp);
+    user.set_rip(action.sa_handler as u64);
+    user.regs.rdi = signo as u64;
+    user.regs.rsi = sp + offset_of!(SigFrame, info) as u64;
+    user.regs.rdx = sp + offset_of!(SigFrame, ucontext) as u64;
+    user.regs.rax = 0;
+    user.regs.rflags &= !(1 << 10); // System V ABI requires DF clear.
+    Some(())
 }

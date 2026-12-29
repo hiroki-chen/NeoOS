@@ -19,8 +19,7 @@ use crate::{__guard_bottom, __guard_top, memory::check_within_stack};
 
 lazy_static! {
     pub static ref UNWIND_DEPTH: usize = option_env!("RUST_BACKTRACE")
-        .unwrap()
-        .parse::<usize>()
+        .and_then(|s| s.parse().ok())
         .unwrap_or(0x10);
 }
 
@@ -88,12 +87,7 @@ impl Frame {
 
     /// Unwinds this backtrace information based on the `depth`.
     ///
-    /// To successfullly unwind the stack frame, the target specification file must specify
-    /// ```json
-    /// "frame-pointer": "always"
-    /// ```
-    /// to get this function work. Otherwise, the compiler will eliminate all RBPs if it thinks
-    /// it is unnecessary to do so.
+    /// Requires `-C force-frame-pointers=yes` as set in the kernel Cargo configuration.
     pub fn unwind(&self, depth: usize) {
         let mut prev_ip = 0x0u64;
         let mut bp = self.rbp;
@@ -112,8 +106,9 @@ impl Frame {
 
         log::error!("=========== STACK BACKTRACE ===========");
 
-        // Should prevent accesses to invalid addresses.
-        while cur_depth != depth && ip <= __guard_top as u64 && ip >= __guard_bottom as u64 {
+        // The linker defines __guard_top just past the last byte of .text.
+        let text = (&raw const __guard_bottom as u64)..(&raw const __guard_top as u64);
+        while cur_depth != depth && text.contains(&ip) {
             if prev_ip != ip {
                 // Print current situations.
                 log::error!(

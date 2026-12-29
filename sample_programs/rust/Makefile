@@ -3,10 +3,10 @@ include ../common.mk
 CARGO_DEBUG	?= 1
 
 ifeq ($(CARGO_DEBUG), 1)
-	CARGO_OUTPUT = $(CURDIR)/target/x86_64-unknown-neoos-musl/debug
+	CARGO_OUTPUT = $(CURDIR)/target/x86_64-unknown-none/debug
 else
 	CARGO_COMMAND += --release
-	CARGO_OUTPUT = $(CURDIR)/target/x86_64-unknown-neoos-musl/release
+	CARGO_OUTPUT = $(CURDIR)/target/x86_64-unknown-none/release
 endif
 
 .phony: hello all clean

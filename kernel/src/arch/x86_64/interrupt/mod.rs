@@ -127,6 +127,7 @@ pub const STACK_SEGMENT_FAULT_INTERRUPT: usize = 0x0c;
 pub const GENERAL_PROTECTION_INTERRUPT: usize = 0x0d;
 pub const PAGE_FAULT_INTERRUPT: usize = 0x0e;
 pub const FLOATING_POINT_INTERRUPT: usize = 0x10;
+pub const SIMD_FLOATING_POINT_INTERRUPT: usize = 0x13;
 pub const TIMER_INTERRUPT: usize = 0x00;
 
 pub const IRQ_MIN: usize = 0x20;
@@ -332,7 +333,6 @@ pub unsafe fn disable_and_store() -> usize {
 #[inline(always)]
 pub unsafe fn restore(flags: usize) {
     asm!("push {flags}; popf", flags = in(reg) flags);
-    asm!("sti");
 }
 
 /// Disables interrupts without getting the RFLAGS.

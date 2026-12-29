@@ -113,9 +113,6 @@ __ap_start_prot_mode:
     xor rbp, rbp
     lea rsp, [rbx - 256]
 
-    ; Indicate the BSP that this AP is ready.
-    mov qword [__ap_trampoline.ready], 1
-
     ; Enter the kernel.
     mov rax, [__ap_trampoline.trampoline_code]
     mov rdi, __ap_trampoline.page_table

@@ -114,13 +114,10 @@ impl Future for FutureWithPageTable {
         let old = unsafe { CURRENT_THREAD_PER_CPU[cpu_id()].replace(self.thread.clone()) };
 
         set_page_table(self.cr3);
-        let poll_res = self.future.lock().as_mut().poll(cx);
-
-        if let Some(old) = old {
-            drop(old);
-        }
-
-        poll_res
+        // The previous thread may own the last reference to its address
+        // space. Release it after switching CR3, before running the next task.
+        drop(old);
+        self.future.lock().as_mut().poll(cx)
     }
 }
 
@@ -330,6 +327,15 @@ where
     page_table: P,
     /// The heap ending point.
     heap_end: Option<u64>,
+}
+
+impl<P: PageTableMoreBehaviors> Drop for MemoryManager<P> {
+    fn drop(&mut self) {
+        // Each CPU keeps its current Thread alive until after switching CR3
+        // in FutureWithPageTable::poll. Release the last owner's arenas
+        // through their callbacks before dropping the page table itself.
+        self.clear();
+    }
 }
 
 impl<P> MemoryManager<P>

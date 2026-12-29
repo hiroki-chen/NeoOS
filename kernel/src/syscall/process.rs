@@ -8,11 +8,10 @@ use crate::{
     fs::file::FileObject,
     process::{
         event::{wait_for_event, Event},
-        remove_by_id, search_by_group_id, search_by_id,
-        thread::{spawn, Thread, ThreadContext},
-        WaitType,
+        remove_by_id, search_by_id,
+        thread::{spawn, Thread, ThreadContext, THREAD_TABLE},
     },
-    signal::SigAction,
+    signal::{SigAction, SIG_IGN},
     sync::futex::Futex,
     utils::{ptr::Ptr, split_path},
 };
@@ -38,105 +37,70 @@ pub async fn sys_wait4(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    // pid_t pid, int *wstatus, int options,
-    // struct rusage *rusage/
-    let pid = syscall_registers[0] as i64;
-    let wstatus = syscall_registers[1];
-    let options = syscall_registers[2];
-    let rusage = syscall_registers[3];
-
-    let wstatus = Ptr::<i32>::new(wstatus);
-
-    let wait_type = match pid {
-        -1 => WaitType::AnyChild,
-        0 => WaitType::AnyChildInGroup,
-        pid => {
-            if pid.is_positive() {
-                WaitType::Target(pid)
-            } else {
-                // Cannot wait for negative pids other than -1.
-                return Err(Errno::EINVAL);
-            }
-        }
-    };
-
+    let pid = syscall_registers[0] as i32;
+    let wstatus = Ptr::<i32>::new(syscall_registers[1]);
+    let nohang = syscall_registers[2] & 1 != 0;
     loop {
-        let mut proc = thread.parent.lock();
-        let child = match wait_type {
-            WaitType::AnyChild | WaitType::AnyChildInGroup => {
-                let found = proc.children.iter().find(|(pid, child)| {
-                    if let Some(child) = child.upgrade() {
-                        let lock = child.lock();
-                        lock.exited()
-                    } else {
-                        false
-                    }
-                });
-                if let Some(found) = found {
-                    let child = found.1.upgrade().unwrap();
-                    let lock = child.lock();
-                    Some((lock.process_id, lock.exit_code))
-                } else {
-                    None
-                }
-            }
-
-            WaitType::Target(pid) => match search_by_id(pid as _) {
-                Ok(proc) => {
-                    let lock = proc.lock();
-                    match lock.exited() {
-                        true => Some((lock.process_id, lock.exit_code)),
-                        false => None,
-                    }
-                }
-                Err(_) => None,
-            },
+        // Exit notifies the parent while holding the child lock. Take a
+        // snapshot first so wait4 never holds both locks in reverse order.
+        let (children, group, bus) = {
+            let proc = thread.parent.lock();
+            (
+                proc.children.clone(),
+                proc.process_group_id,
+                proc.event_bus.clone(),
+            )
         };
-
-        match child {
-            Some(child) => {
-                if !wstatus.is_null() {
-                    // Copy.
-                    unsafe {
-                        wstatus.write(child.1 as _)?;
-                    }
-
-                    // Remove the finished process.
-                    remove_by_id(child.0);
-                    proc.children.retain(|p| p.0 != child.0);
-                    return Ok(child.0 as _);
+        let mut eligible = false;
+        for (id, child) in children {
+            let Some(child) = child.upgrade() else {
+                continue;
+            };
+            let mut child = child.lock();
+            let matches = match pid {
+                -1 => true,
+                0 => child.process_group_id == group,
+                p if p > 0 => id == p as u64,
+                p => child.process_group_id == p.unsigned_abs() as u64,
+            };
+            if !matches {
+                continue;
+            }
+            eligible = true;
+            let exited = child.exited();
+            let status = if exited {
+                child.wait_status
+            } else {
+                let Some(status) = child.job_status else {
+                    continue;
+                };
+                let wanted = if status == 0xffff { 8 } else { 2 }; // WCONTINUED / WUNTRACED
+                if syscall_registers[2] & wanted == 0 {
+                    continue;
+                }
+                child.job_status = None;
+                status
+            };
+            drop(child);
+            if !wstatus.is_null() {
+                unsafe {
+                    wstatus.write(status)?;
                 }
             }
-            None => {
-                // Block the calling process.
-                let children = proc
-                    .children
-                    .iter()
-                    .filter(|(pid, p)| p.upgrade().is_some())
-                    .map(|(pid, _)| pid)
-                    .copied()
-                    .collect::<Vec<_>>();
-                if children.is_empty() {
-                    return Err(Errno::ECHILD);
-                }
-
-                if let WaitType::Target(pid) = wait_type {
-                    if children
-                        .iter()
-                        .copied()
-                        .find(|&id| id == pid as _)
-                        .is_none()
-                    {
-                        return Err(Errno::ECHILD);
-                    }
-                }
-
-                let eventbus = proc.event_bus.clone();
-                drop(proc);
-                wait_for_event(eventbus.clone(), Event::CHILD_PROCESS_QUIT).await;
-                eventbus.lock().clear(Event::CHILD_PROCESS_QUIT);
+            if exited {
+                thread.parent.lock().children.retain(|p| p.0 != id);
+                remove_by_id(id);
             }
+            return Ok(id as usize);
         }
+        if !eligible {
+            return Err(Errno::ECHILD);
+        }
+        if nohang {
+            return Ok(0);
+        }
+        wait_for_event(bus.clone(), Event::CHILD_STATE_CHANGED).await;
+        bus.lock().clear(Event::CHILD_STATE_CHANGED);
     }
 }
 
@@ -150,7 +114,8 @@ pub fn sys_set_tid_address(
 
     thread.inner.lock().clear_child_tid = tidptr;
 
-    Ok(0)
+    // musl caches this TID for raise() and pthread_kill().
+    Ok(thread.id as usize)
 }
 
 /// Tells the kernel that the current process ends.
@@ -164,6 +129,8 @@ pub fn sys_exit(
     // Exit the current thread.
     let mut proc = thread.parent.lock();
     proc.threads.retain(|&t| t != thread.id);
+    // exit_with_status only unregisters the remaining threads.
+    THREAD_TABLE.write().remove(&thread.id);
 
     if proc.threads.is_empty() {
         proc.exit(error_code as _);
@@ -205,14 +172,7 @@ pub fn sys_exit_group(
 ) -> KResult<usize> {
     let error_code = syscall_registers[0];
 
-    let mut proc = thread.parent.lock();
-    proc.exit(error_code as _);
-
-    let gid = proc.process_group_id;
-    // Invoke all other threads with the same group id.
-    let procs = search_by_group_id(gid);
-
-    drop(proc);
+    thread.parent.lock().exit(error_code as _);
     *PROC_EXITED.write().entry(thread.id).or_insert(true) = true;
 
     Ok(0)
@@ -224,7 +184,7 @@ pub fn sys_getppid(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    Ok(thread.parent.lock().process_id as _)
+    Ok(thread.parent.lock().parent.0 as _)
 }
 
 /// getpid() returns the process ID of the the calling process.
@@ -274,32 +234,67 @@ pub fn sys_setpgid(
     let pid = syscall_registers[0];
     let pgid = syscall_registers[1];
 
-    let proc = search_by_id(pid)?;
-    let mut proc = proc.lock();
-    proc.process_group_id = pgid as _;
+    if pid > i32::MAX as u64 || pgid > i32::MAX as u64 {
+        return Err(Errno::EINVAL);
+    }
+    let target = if pid == 0 {
+        thread.parent.clone()
+    } else {
+        search_by_id(pid)?
+    };
+    let caller = thread.parent.lock().process_id;
+    let mut proc = target.lock();
+    if proc.process_id != caller && proc.parent.0 != caller {
+        return Err(Errno::ESRCH);
+    }
+    proc.process_group_id = if pgid == 0 { proc.process_id } else { pgid };
 
     Ok(0)
 }
 
 /// sched_yield() causes the calling thread to relinquish the CPU. The thread is moved to the end of the queue for its static
 /// priority and a new thread gets to run.
-pub fn sys_sched_yield(
+pub async fn sys_sched_yield(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
+    crate::process::scheduler::wait_for_interrupt().await;
     Ok(0)
 }
 
-/// A thread's CPU affinity mask determines the set of CPUs on which it is eligible to run. On a multiprocessor system,
-/// setting the CPU affinity mask can be used to obtain performance benefits. Since our kernel aims to implement the SMP
-/// mechanism, this sycall and setaffinity is important for achieving a better performance.
+/// All runnable threads currently share the scheduler's set of logical CPUs.
+/// The raw syscall returns the number of mask bytes copied. libc turns this
+/// into zero on success and clears the rest of a larger cpu_set_t.
 pub fn sys_sched_getaffinity(
     thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
+    _ctx: &mut ThreadContext,
+    regs: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    Ok(0)
+    use crate::arch::cpu::CPU_NUM;
+    let tid = regs[0] as i32;
+    let len = regs[1] as usize;
+    let cpus = CPU_NUM.get().copied().unwrap_or(1);
+    let bytes = cpus.div_ceil(usize::BITS as usize) * core::mem::size_of::<usize>();
+    if len < bytes || len % core::mem::size_of::<usize>() != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if tid != 0 && tid as u64 != thread.id && !THREAD_TABLE.read().contains_key(&(tid as u64)) {
+        return Err(Errno::ESRCH);
+    }
+    let addr = regs[2];
+    if addr == 0 || addr.checked_add(bytes as u64).is_none() {
+        return Err(Errno::EFAULT);
+    }
+    let vm = thread.vm.lock();
+    let mask = vm
+        .get_mut_slice::<u8>(addr, bytes)
+        .map_err(|_| Errno::EFAULT)?;
+    mask.fill(0);
+    for cpu in 0..cpus {
+        mask[cpu / 8] |= 1 << (cpu % 8);
+    }
+    Ok(bytes)
 }
 
 /// execve() executes the program referred to by pathname.  This causes the program that is currently being run by the calling
@@ -330,22 +325,27 @@ pub fn sys_execve(
     let name = split_path(&pathname)?.1;
     let (stack_top, elf_entry) =
         Thread::create_memory(&inode, &pathname, name, args, envp, &mut vm)?;
-    // Reset signal actions.
-    proc.actions.iter_mut().for_each(|sigaction| {
-        *sigaction = SigAction::default();
-    });
+    // exec preserves ignored dispositions and the signal mask.
+    for action in &mut proc.actions {
+        if action.sa_handler != SIG_IGN {
+            *action = SigAction::default();
+        }
+    }
+    {
+        let mut inner = thread.inner.lock();
+        inner.saved_signals.clear();
+        inner.sigaltstack = Default::default();
+    }
 
     // Close files.
     proc.exec_path = pathname.clone();
     let should_close = proc
         .opened_files
         .iter()
-        .filter(|&(fd, file)| {
-            if let FileObject::File(file) = file {
-                file.fd_cloexec
-            } else {
-                false
-            }
+        .filter(|&(fd, file)| match file {
+            FileObject::File(file) => file.fd_cloexec,
+            FileObject::Socket(socket) => socket.cloexec(),
+            FileObject::Epoll(epoll) => epoll.epoll_cloexec,
         })
         .map(|item| item.0)
         .copied()

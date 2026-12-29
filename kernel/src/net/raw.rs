@@ -6,7 +6,7 @@ use core::{
     time::Duration,
 };
 
-use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use smoltcp::{
     socket::raw::{PacketBuffer, PacketMetadata, Socket},
     wire::{IpProtocol, IpVersion, Ipv4Address, Ipv4Packet},
@@ -29,7 +29,7 @@ use super::{
 /// protocols like ICMP, ARP, etc.
 #[derive(Clone)]
 pub struct RawSocket {
-    socket: SocketWrapper,
+    socket: Arc<SocketWrapper>,
     /// Raw file descriptor.
     raw_fd: Option<u64>,
     /// The address this socket binds to.
@@ -51,7 +51,7 @@ impl RawSocket {
         );
 
         Self {
-            socket: SocketWrapper(SOCKET_SET.lock().add(socket)),
+            socket: Arc::new(SocketWrapper(SOCKET_SET.lock().add(socket))),
             raw_fd: None,
             addr: None,
             socket_options: BTreeMap::new(),
@@ -83,10 +83,6 @@ impl SocketTrait for RawSocket {
         let mut socket_set = SOCKET_SET.lock();
         let socket = socket_set.get_mut::<Socket>(self.socket.0);
 
-        NETWORK_DRIVERS.read().iter().for_each(|driver| {
-            driver.poll();
-        });
-
         if let Ok(read_len) = socket.recv_slice(buf) {
             // Construct the remote socket address.
             let packet = Ipv4Packet::new_checked(buf.to_vec()).map_err(|_| Errno::EINVAL)?;
@@ -101,9 +97,6 @@ impl SocketTrait for RawSocket {
     }
 
     fn write(&self, buf: &[u8], dst: Option<SocketAddr>) -> KResult<usize> {
-        let mut socket_set = SOCKET_SET.lock();
-        let socket = socket_set.get_mut::<Socket>(self.socket.0);
-
         // By default, there would be no header for the raw socket.
         let has_header = self
             .socket_options
@@ -114,6 +107,8 @@ impl SocketTrait for RawSocket {
             .unwrap()
             != 0;
         if has_header {
+            let mut set = SOCKET_SET.lock();
+            let socket = set.get_mut::<Socket>(self.socket.0);
             if socket.can_send() {
                 match socket.send_slice(buf) {
                     Ok(_) => Ok(buf.len()),
@@ -131,7 +126,12 @@ impl SocketTrait for RawSocket {
                         Some(_) => return Err(Errno::ESOCKTNOSUPPORT),
                         None => {
                             // Get from the network driver.
-                            match NETWORK_DRIVERS.read().first().unwrap().ipv4_addr() {
+                            match NETWORK_DRIVERS
+                                .read()
+                                .first()
+                                .ok_or(Errno::ENOMEDIUM)?
+                                .ipv4_addr()
+                            {
                                 Some(addr) => addr.0,
                                 None => return Err(Errno::ENOMEDIUM),
                             }
@@ -143,7 +143,9 @@ impl SocketTrait for RawSocket {
                     let src_addr = Ipv4Address::from_bytes(&src_addr);
                     let packet = self.make_packet(src_addr, dst_addr, buf)?;
                     // Send the packet.
-                    socket
+                    SOCKET_SET
+                        .lock()
+                        .get_mut::<Socket>(self.socket.0)
                         .send_slice(packet.as_slice())
                         .map_err(|_| Errno::ENOTCONN)?;
 
@@ -164,7 +166,7 @@ impl SocketTrait for RawSocket {
         Ok(())
     }
 
-    fn listen(&mut self) -> KResult<()> {
+    fn listen(&mut self, _backlog: usize) -> KResult<()> {
         Err(Errno::ESOCKTNOSUPPORT)
     }
 

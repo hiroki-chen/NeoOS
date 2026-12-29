@@ -4,7 +4,7 @@
 use core::fmt::Display;
 pub use core::time::Duration;
 
-use chrono::prelude::*;
+use chrono::DateTime;
 
 use crate::{
     arch::timer::rdtsc_timer,
@@ -56,8 +56,7 @@ impl Display for SystemTime {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let seconds = self.0.as_secs();
 
-        let dt = NaiveDateTime::from_timestamp_opt(seconds as i64, 0).unwrap();
-        let datetime: DateTime<Utc> = DateTime::from_utc(dt, Utc);
+        let datetime = DateTime::from_timestamp(seconds as i64, 0).ok_or(core::fmt::Error)?;
         let newdate = datetime.format("%Y-%m-%dT%H:%M:%SZ");
         write!(f, "{}", newdate)
     }

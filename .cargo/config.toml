@@ -1,0 +1,8 @@
+# Run these from the repository root so Cargo uses the host target.
+[alias]
+xtask = "run --quiet --manifest-path xtask/Cargo.toml --"
+x = "xtask"
+kbuild = "xtask build"
+kcheck = "xtask check"
+krun = "xtask run"
+kdebug = "xtask debug"

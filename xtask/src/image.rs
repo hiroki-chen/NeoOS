@@ -1,0 +1,185 @@
+use super::{setup::formatter, FileSystem, Options, Result, MAC};
+use std::fs;
+use std::path::Path;
+use std::process::{self, Command};
+
+impl Options {
+    fn rootfs(&self, root: &Path) -> Result {
+        for dir in [
+            "dev",
+            "proc",
+            "sys",
+            "etc",
+            "usr/local/nginx/conf",
+            "usr/local/nginx/logs",
+        ] {
+            self.mkdir(root.join(dir))?;
+        }
+        for name in ["bin", "lib", "busybox"] {
+            self.run(
+                Command::new("cp")
+                    .arg("-R")
+                    .arg(self.work.join(name))
+                    .arg(root),
+            )?;
+        }
+        self.copy(
+            self.work.join("nginx.conf"),
+            root.join("usr/local/nginx/conf/nginx.conf"),
+        )?;
+        if !self.dry {
+            fs::write(root.join("usr/local/nginx/logs/error.log"), "")?;
+            fs::write(root.join("etc/passwd"), "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\nroot:x:0:0:root:/root:./busybox\n")?;
+            fs::write(root.join("etc/group"), "nogroup:x:65534:\n")?;
+        }
+        Ok(())
+    }
+
+    fn apfs_image(&self, stage: &Path, root: &Path, raw: &Path) -> Result {
+        if MAC {
+            // Build from a directory. Never select a device by parsing diskutil list.
+            let dmg = stage.join("apfs.dmg");
+            self.run(
+                Command::new("hdiutil")
+                    .args([
+                        "create",
+                        "-size",
+                        "400m",
+                        "-layout",
+                        "NONE",
+                        "-fs",
+                        "APFS",
+                        "-volname",
+                        "untitled",
+                        "-srcfolder",
+                    ])
+                    .arg(root)
+                    .args(["-format", "UDRW"])
+                    .arg(&dmg),
+            )?;
+            return self.run(
+                Command::new("hdiutil")
+                    .arg("convert")
+                    .arg(dmg)
+                    .args(["-format", "UDTO", "-o"])
+                    .arg(raw),
+            );
+        }
+
+        if !self.dry {
+            fs::File::create_new(raw)?.set_len(400 * 1024 * 1024)?;
+        }
+        let mkfs = formatter().or_else(|| self.dry.then(|| "mkapfs".into()))
+            .ok_or("APFS formatter missing. Install apfsprogs (cargo x setup) or add mkapfs or mkfs.apfs to PATH.")?;
+        self.run(Command::new(mkfs).args(["-L", "untitled"]).arg(raw))?;
+        if std::env::var("NEOOS_APFS_MOUNT").as_deref() != Ok("1") {
+            // Keep the APFS container intact. The kernel imports the archive
+            // following the container until the first native APFS checkpoint.
+            let archive = stage.join("root.tar");
+            self.run(
+                Command::new("tar")
+                    .args(["--format=ustar", "--owner=0", "--group=0", "-cf"])
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(root)
+                    .arg("."),
+            )?;
+            if !self.dry {
+                use std::io::Write;
+                let mut input = fs::File::open(archive)?;
+                let size = input.metadata()?.len();
+                if size > 64 * 1024 * 1024 {
+                    return Err("APFS boot archive exceeds 64 MiB".into());
+                }
+                let mut disk = fs::OpenOptions::new().append(true).open(raw)?;
+                let mut header = [0u8; 512];
+                header[..8].copy_from_slice(b"NEOTAR01");
+                header[8..16].copy_from_slice(&size.to_le_bytes());
+                disk.write_all(&header)?;
+                std::io::copy(&mut input, &mut disk)?;
+            }
+            return Ok(());
+        }
+        let mount = stage.join("mount");
+        self.mkdir(&mount)?;
+        self.run(
+            Command::new("sudo")
+                .args(["mount", "-t", "apfs", "-o", "loop,rw,readwrite"])
+                .arg(raw)
+                .arg(&mount),
+        )?;
+        // Always attempt unmount after a failed copy. Never clean up a mount
+        // point recursively when unmount fails.
+        let copy = self.run(
+            Command::new("sudo")
+                .args(["cp", "-R"])
+                .arg(root.join("."))
+                .arg(&mount),
+        );
+        self.run(Command::new("sudo").arg("umount").arg(&mount))?;
+        copy
+    }
+
+    pub fn image(&self) -> Result {
+        if !MAC && self.fs == FileSystem::Apfs && !self.dry && formatter().is_none() {
+            return Err("APFS formatter missing. Install apfsprogs (cargo x setup) or add mkapfs or mkfs.apfs to PATH.".into());
+        }
+        self.samples()?;
+        let stage = self.work.join(format!(".xtask-image-{}", process::id()));
+        if !self.dry {
+            fs::create_dir(&stage)?;
+        }
+        let root = stage.join("root");
+        self.rootfs(&root)?;
+        let raw = stage.join("disk.cdr");
+        match self.fs {
+            FileSystem::Apfs => self.apfs_image(&stage, &root, &raw)?,
+            FileSystem::Sfs => {
+                if !self.dry {
+                    fs::write(root.join("foo"), "test data\n")?;
+                }
+                self.run(Command::new("rcore-fs-fuse").arg(&raw).arg(root).arg("zip"))?;
+            }
+        }
+        if !self.dry && self.fs == FileSystem::Apfs {
+            // Explicitly reserve the added GiB for NeoOS. Never place
+            // journal records inside the APFS container or boot archive.
+            use std::io::Write;
+            let mut disk = fs::OpenOptions::new().append(true).open(&raw)?;
+            let mut label = [0u8; 512];
+            label[..8].copy_from_slice(b"NEOLOG01");
+            disk.write_all(&label)?;
+        }
+        let qcow = stage.join("disk.qcow2");
+        self.run(
+            Command::new("qemu-img")
+                .args(["convert", "-f", "raw"])
+                .arg(&raw)
+                .args(["-O", "qcow2"])
+                .arg(&qcow),
+        )?;
+        self.run(Command::new("qemu-img").arg("resize").arg(&qcow).arg("+1G"))?;
+        if !self.dry {
+            if self.fs == FileSystem::Apfs {
+                fs::rename(raw, self.work.join(format!("{}.backup", self.disk)))?;
+            }
+            fs::rename(qcow, self.work.join(&self.disk))?;
+            fs::remove_dir_all(stage)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_must_stay_in_work_dir() {
+        for name in ["/dev/sda", "../other", "", ".", "disk,if=virtio"] {
+            assert!(
+                Options::parse("image", ["--disk", name].map(String::from).into_iter()).is_err()
+            );
+        }
+    }
+}

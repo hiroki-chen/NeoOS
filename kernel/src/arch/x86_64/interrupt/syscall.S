@@ -86,9 +86,8 @@ __syscall_trap:
 
   mov rsp, gs:4           // load kernel rsp <- TSS.sp0
 
+  add rsp, 16             // skip Context pointer and alignment slot
   pop rbx
-  pop rbx
-  // pop rbx -> alignment?
   pop rbp
   pop r12
   pop r13
@@ -121,16 +120,11 @@ __sysreturn:
   push r12
   push rbp
   push rbx
+  // SysV enters with RSP = 8 mod 16. Save exactly nine words so TSS.sp0
+  // is aligned and both the trap and syscall paths find Context at [sp0].
+  push 0
   push rdi
 
-  mov rcx, rsp
-  and rcx, 0xf
-  jz __no_pad
-
-__pad:
-  push rdi                // keep rsp 16 bytes align
-
-__no_pad:
   mov gs:4, rsp           // store kernel rsp -> TSS.sp0
   mov rsp, rdi            // set rsp = bottom of trap frame
   // Now rsp becomes the address of &mut Box<context>.

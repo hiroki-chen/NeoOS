@@ -1,0 +1,8 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Bootstrap without resolving the kernel's Git dependencies or target configuration.
+[workspace]

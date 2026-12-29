@@ -11,20 +11,9 @@
 #![allow(unused_variables)]
 #![allow(unreachable_code)]
 #![allow(dead_code)]
-#![feature(addr_parse_ascii)]
-#![feature(ip_in_core)]
-#![feature(atomic_from_mut)]
-#![feature(naked_functions)]
 #![feature(c_size_t)]
 #![feature(linkage)]
-#![feature(allocator_api)]
-#![feature(core_intrinsics)]
-#![feature(rustc_attrs)]
 #![feature(alloc_error_handler)]
-#![feature(exclusive_range_pattern)]
-#![feature(inline_const)]
-#![feature(format_args_nl)]
-#![feature(lang_items)]
 
 extern crate alloc;
 
@@ -56,6 +45,8 @@ pub mod utils;
 pub mod f32;
 #[cfg(target_arch = "x86_64")]
 pub mod f64;
+#[cfg(target_arch = "x86_64")]
+pub mod float;
 
 use alloc::string::String;
 use core::panic::PanicInfo;
@@ -81,9 +72,9 @@ pub mod arch;
 
 extern "C" {
     /// A guard symbol for locating the top of the code segment.
-    pub fn __guard_top();
+    pub static __guard_top: u8;
     /// A guard symbol for locating the bottom of the code segment.
-    pub fn __guard_bottom();
+    pub static __guard_bottom: u8;
 }
 
 /// Kernel main. It mainly performs CPU idle to wait for scheduling, if any.
@@ -98,6 +89,11 @@ pub fn kmain() -> ! {
 
 pub fn cpu_idle() -> ! {
     loop {
+        if cpu_id() == BSP_ID.get().copied().unwrap_or(0) as usize {
+            fs::devfs::tty::TTY.service();
+            net::service_io();
+            process::scheduler::notify_waiters();
+        }
         FIFO_SCHEDULER.start_schedule();
         x86_64::instructions::interrupts::enable_and_hlt();
     }
@@ -111,19 +107,7 @@ pub fn cpu_idle() -> ! {
 #[global_allocator]
 static ALLOCATOR: LockedHeapWithRescue<32> = LockedHeapWithRescue::new(memory::grow_heap_on_oom);
 
-/// `#![no_std]` is a crate level attribute that indicates that the crate will link to the core crate instead of the std crate,
-/// but what does this mean for applications?
-///
-/// The `std` crate is Rust's standard library. It contains functionality that assumes that the program will run on an operating
-/// system rather than directly on the metal. std also assumes that the operating system is a general purpose operating system,
-/// like the ones one would find in servers and desktops. For this reason, std provides a standard API over functionality one
-/// usually finds in such operating systems: Threads, files, sockets, a filesystem, processes, etc.
-#[lang = "eh_personality"]
-extern "C" fn eh_personality() {}
-
-/// Handles the panic within the kernel.
-/// If we disable standard library, we must implement it manually to properly make
-/// `eh_personality` work.
+/// The kernel aborts on panic after logging a stack trace.
 #[panic_handler]
 pub fn panic_unwind(info: &PanicInfo<'_>) -> ! {
     // TODO: Make backtrace more meaningful.

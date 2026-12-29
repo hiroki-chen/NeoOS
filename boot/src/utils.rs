@@ -101,10 +101,6 @@ pub struct BootLoaderConfig<'a> {
     pub cmdline: &'a str,
     /// The starting virtual address of the allocatable memory.
     pub physical_mem: u64,
-    /// The starting address of the initramfs.
-    pub initramfs: u64,
-    /// The size of the initramfs.
-    pub initramfs_size: u64,
     /// The first process's name.
     pub first_proc: &'a str,
     /// The arguments for the first process.
@@ -120,8 +116,6 @@ impl<'a> BootLoaderConfig<'a> {
         let kernel_path = parse_str(config_str, "kernel_path");
         let cmdline = parse_str(config_str, "cmdline");
         let physical_mem = parse_u64(config_str, "physical_mem");
-        let initramfs = parse_u64(config_str, "initramfs");
-        let initramfs_size = parse_u64(config_str, "initramfs_size");
         let first_proc = parse_str(config_str, "first_proc");
         let args = parse_str(config_str, "args");
 
@@ -131,8 +125,6 @@ impl<'a> BootLoaderConfig<'a> {
             kernel_path,
             cmdline,
             physical_mem,
-            initramfs,
-            initramfs_size,
             first_proc,
             args,
         }
@@ -147,8 +139,6 @@ impl<'a> Default for BootLoaderConfig<'a> {
             kernel_path: "\\efi\\boot\\NeoOS.img",
             cmdline: "",
             physical_mem: 0xFFFF800000000000,
-            initramfs: 0,
-            initramfs_size: 0,
             first_proc: "",
             args: "",
         }

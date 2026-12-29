@@ -2,10 +2,7 @@
 
 #![no_std]
 #![allow(unused)]
-#![feature(lang_items)]
 #![feature(linkage)]
-#![feature(start)]
-#![feature(format_args_nl)]
 
 extern crate alloc;
 
@@ -18,11 +15,8 @@ use sys::sys_exit;
 #[macro_use]
 pub mod io;
 
-pub mod sys;
 pub mod fs;
-
-#[lang = "eh_personality"]
-fn eh_personality() {}
+pub mod sys;
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
@@ -47,11 +41,12 @@ pub unsafe extern "C" fn _start(_argc: isize, _argv: *const *const u8) {
 }
 
 fn heap_init() {
-    static mut INIT_HEAP: [u8; 0x1000] = [0u8; 0x1000];
+    const HEAP_SIZE: usize = 0x1000;
+    static mut INIT_HEAP: [u8; HEAP_SIZE] = [0u8; HEAP_SIZE];
     unsafe {
         ALLOCATOR
             .lock()
-            .init(INIT_HEAP.as_mut_ptr() as _, INIT_HEAP.len());
+            .init(&raw mut INIT_HEAP as usize, HEAP_SIZE);
     }
 }
 

@@ -9,7 +9,10 @@ use alloc::{
 };
 use rcore_fs::vfs::{FileType, FsError, INode, Metadata, PollStatus, Result, Timespec};
 
-use crate::{fs::INODE_COUNT, process::thread::current};
+use crate::{
+    fs::INODE_COUNT,
+    process::{thread::current, KERNEL_PROCESS_LIST},
+};
 
 use super::ProcInode;
 
@@ -52,7 +55,7 @@ impl INode for SelfDir {
     fn metadata(&self) -> Result<Metadata> {
         // todo: more meaningful.
         Ok(Metadata {
-            dev: 0,
+            dev: super::PROC_ID,
             inode: self.inode as _,
             size: 1,
             blk_size: 0,
@@ -70,16 +73,17 @@ impl INode for SelfDir {
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
-        // Redirect to the calling process id.
-        let pid = current().unwrap().parent.lock().process_id;
-        let parent = self.parent_ptr.upgrade().unwrap();
-        let parent_children = parent.children.read();
-
-        // Read from the real one.
-        Ok(parent_children
-            .get(&format!("{pid}"))
-            .ok_or(FsError::EntryNotFound)?
-            .find(name)?
-            .clone())
+        let parent = self.parent_ptr.upgrade().ok_or(FsError::EntryNotFound)?;
+        if name == "mounts" {
+            return parent.find(name);
+        }
+        // openat already holds the calling process lock during path lookup.
+        let thread = current().map_err(|_| FsError::EntryNotFound)?;
+        let pid = KERNEL_PROCESS_LIST
+            .read()
+            .iter()
+            .find_map(|(&id, process)| Arc::ptr_eq(process, &thread.parent).then_some(id))
+            .ok_or(FsError::EntryNotFound)?;
+        parent.find(&format!("{pid}"))?.find(name)
     }
 }

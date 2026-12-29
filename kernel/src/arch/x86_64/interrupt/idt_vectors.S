@@ -1022,6 +1022,7 @@ gate255:
 
 .section .rodata
 .global __idt_vectors
+.balign 8
 __idt_vectors:
 	.quad gate0
 	.quad gate1

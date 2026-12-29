@@ -21,6 +21,8 @@ use crate::{
 
 use super::INODE_COUNT;
 
+pub(crate) const DEVICE_ID: usize = 1;
+
 pub mod null;
 pub mod random;
 pub mod serial;
@@ -81,14 +83,14 @@ impl FileSystem for DeviceFilesystem {
 
     fn info(&self) -> FsInfo {
         FsInfo {
-            bsize: 0,
-            frsize: 0,
+            bsize: crate::arch::PAGE_SIZE,
+            frsize: crate::arch::PAGE_SIZE,
             blocks: 0,
             bfree: 0,
             bavail: 0,
             files: 0,
             ffree: 0,
-            namemax: 0,
+            namemax: 255,
         }
     }
 }
@@ -122,7 +124,11 @@ impl INode for DeviceINode {
     }
 
     fn list(&self) -> rcore_fs::vfs::Result<Vec<(usize, String)>> {
-        unimplemented!()
+        self.children
+            .read()
+            .iter()
+            .map(|(name, child)| Ok((child.metadata()?.inode, name.clone())))
+            .collect()
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> rcore_fs::vfs::Result<usize> {
@@ -135,7 +141,7 @@ impl INode for DeviceINode {
 
     fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
         Ok(Metadata {
-            dev: 0,
+            dev: DEVICE_ID,
             inode: self.id as _,
             size: self.children.read().len(),
             blk_size: 0,

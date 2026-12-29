@@ -9,45 +9,15 @@ use alloc::{string::ToString, sync::Arc, vec::Vec};
 
 use crate::{drivers::SERIAL_DRIVERS, error::KResult, process::thread::Thread};
 
+/// COM1 is the terminal. Keep diagnostics on COM2 even while editing a line.
 pub fn writefmt(arg: Arguments) {
-    // Default to serial port.
-    // RwLock<Vec<Arc<dyn SerialDriver>>>
-    // To ensure printing can proceed, we need to prevent timer interrupt so that the lock can be properly
-    // dropped; otherwise, if we do something in the handler that requries the logger, read/write causes
-    // deadlock, and it never ends.
+    write_serial(1, arg.to_string().as_bytes());
+}
 
-    // Wait for 10000000 at most; if we cannot acquire the lock, then it means a possible deadlock.
-    // We can force unlock the rwlock then (still unsafe).
-    const MAX_ATTEPMT_COUNT: usize = 10000000;
-
-    // Try to acquire the lock; if timeout, force unlock.
-    let mut attepmt = 0usize;
-    loop {
-        match SERIAL_DRIVERS.try_write() {
-            Some(lock) => {
-                lock // remember to make it write.
-                    .first()
-                    .unwrap()
-                    .write(arg.to_string().as_bytes());
-                break;
-            }
-            None => {
-                attepmt += 1;
-                if attepmt == MAX_ATTEPMT_COUNT {
-                    // force unlock.
-                    unsafe {
-                        SERIAL_DRIVERS.force_write_unlock();
-                        SERIAL_DRIVERS
-                            .write()
-                            .first()
-                            .unwrap()
-                            .write(arg.to_string().as_bytes());
-                    }
-
-                    break;
-                }
-            }
-        }
+pub fn write_serial(port: usize, bytes: &[u8]) {
+    let driver = SERIAL_DRIVERS.read().get(port).cloned();
+    if let Some(driver) = driver {
+        driver.write(bytes);
     }
 }
 
@@ -72,18 +42,15 @@ impl IoVec {
         iov_count: usize,
     ) -> KResult<Vec<Vec<u8>>> {
         let vm = thread.vm.lock();
-        let io_vectors = unsafe { core::slice::from_raw_parts(iov_ptr, iov_count) };
+        if iov_count == 0 {
+            return Ok(Vec::new());
+        }
+        let io_vectors = vm.get_slice::<Self>(iov_ptr as u64, iov_count)?;
 
         let mut v = Vec::with_capacity(io_vectors.len());
         for iov in io_vectors.iter() {
             if iov.iov_len != 0 {
-                vm.get_slice::<u8>(iov.iov_base as _, iov.iov_len)?;
-                unsafe {
-                    v.push(
-                        core::slice::from_raw_parts(iov.iov_base as *const u8, iov.iov_len)
-                            .to_vec(),
-                    );
-                }
+                v.push(vm.get_slice::<u8>(iov.iov_base as _, iov.iov_len)?.to_vec());
             }
         }
 
@@ -97,16 +64,22 @@ impl IoVec {
         iov_count: usize,
         buf: &[u8],
     ) -> KResult<usize> {
-        let io_vectors = unsafe { core::slice::from_raw_parts(iov_ptr, iov_count) };
-
-        // Denote the position of buf.
+        if buf.is_empty() || iov_count == 0 {
+            return Ok(0);
+        }
+        let vm = thread.vm.lock();
+        let io_vectors = vm.get_slice::<Self>(iov_ptr as u64, iov_count)?;
         let mut cur = 0usize;
         for iov in io_vectors.iter() {
-            let byte_write = (buf.len() - cur + 1).min(iov.iov_len);
-            (0..byte_write).for_each(|i| unsafe {
-                core::ptr::write(iov.iov_base.add(i) as *mut u8, buf[cur + i]);
-            });
-            cur += byte_write;
+            if cur == buf.len() {
+                break;
+            }
+            let n = (buf.len() - cur).min(iov.iov_len);
+            if n != 0 {
+                let dst = vm.get_mut_slice::<u8>(iov.iov_base as u64, n)?;
+                dst.copy_from_slice(&buf[cur..cur + n]);
+                cur += n;
+            }
         }
 
         Ok(cur)

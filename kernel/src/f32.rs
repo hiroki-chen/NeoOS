@@ -18,7 +18,7 @@ pub use core::f32::{
     MIN_EXP, MIN_POSITIVE, NAN, NEG_INFINITY, RADIX,
 };
 
-impl f32 {
+impl crate::float::FloatExt for f32 {
     /// Returns the largest integer less than or equal to `self`.
     ///
     /// # Examples
@@ -32,10 +32,8 @@ impl f32 {
     /// assert_eq!(g.floor(), 3.0);
     /// assert_eq!(h.floor(), -4.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn floor(self) -> f32 {
+    fn floor(self) -> f32 {
         {
             libm::floorf(self)
         }
@@ -52,10 +50,8 @@ impl f32 {
     /// assert_eq!(f.ceil(), 4.0);
     /// assert_eq!(g.ceil(), 4.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn ceil(self) -> f32 {
+    fn ceil(self) -> f32 {
         {
             libm::ceilf(self)
         }
@@ -73,10 +69,8 @@ impl f32 {
     /// assert_eq!(f.round(), 3.0);
     /// assert_eq!(g.round(), -3.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn round(self) -> f32 {
+    fn round(self) -> f32 {
         {
             libm::roundf(self)
         }
@@ -96,10 +90,8 @@ impl f32 {
     /// assert_eq!(g.trunc(), 3.0);
     /// assert_eq!(h.trunc(), -3.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn trunc(self) -> f32 {
+    fn trunc(self) -> f32 {
         {
             libm::truncf(self)
         }
@@ -118,93 +110,9 @@ impl f32 {
     /// assert!(abs_difference_x <= f32::EPSILON);
     /// assert!(abs_difference_y <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn fract(self) -> f32 {
+    fn fract(self) -> f32 {
         self - self.trunc()
-    }
-
-    /// Computes the absolute value of `self`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let x = 3.5_f32;
-    /// let y = -3.5_f32;
-    ///
-    /// let abs_difference_x = (x.abs() - x).abs();
-    /// let abs_difference_y = (y.abs() - (-y)).abs();
-    ///
-    /// assert!(abs_difference_x <= f32::EPSILON);
-    /// assert!(abs_difference_y <= f32::EPSILON);
-    ///
-    /// assert!(f32::NAN.abs().is_nan());
-    /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
-    #[inline]
-    pub fn abs(self) -> f32 {
-        {
-            libm::fabsf(self)
-        }
-    }
-
-    /// Returns a number that represents the sign of `self`.
-    ///
-    /// - `1.0` if the number is positive, `+0.0` or `INFINITY`
-    /// - `-1.0` if the number is negative, `-0.0` or `NEG_INFINITY`
-    /// - NaN if the number is NaN
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let f = 3.5_f32;
-    ///
-    /// assert_eq!(f.signum(), 1.0);
-    /// assert_eq!(f32::NEG_INFINITY.signum(), -1.0);
-    ///
-    /// assert!(f32::NAN.signum().is_nan());
-    /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
-    #[inline]
-    pub fn signum(self) -> f32 {
-        if self.is_nan() {
-            Self::NAN
-        } else {
-            1.0_f32.copysign(self)
-        }
-    }
-
-    /// Returns a number composed of the magnitude of `self` and the sign of
-    /// `sign`.
-    ///
-    /// Equal to `self` if the sign of `self` and `sign` are the same, otherwise
-    /// equal to `-self`. If `self` is a NaN, then a NaN with the sign bit of
-    /// `sign` is returned. Note, however, that conserving the sign bit on NaN
-    /// across arithmetical operations is not generally guaranteed.
-    /// See [explanation of NaN as a special value](primitive@f32) for more info.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let f = 3.5_f32;
-    ///
-    /// assert_eq!(f.copysign(0.42), 3.5_f32);
-    /// assert_eq!(f.copysign(-0.42), -3.5_f32);
-    /// assert_eq!((-f).copysign(0.42), 3.5_f32);
-    /// assert_eq!((-f).copysign(-0.42), -3.5_f32);
-    ///
-    /// assert!(f32::NAN.copysign(1.0).is_nan());
-    /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
-    #[inline]
-    pub fn copysign(self, sign: f32) -> f32 {
-        {
-            libm::copysignf(self, sign)
-        }
     }
 
     /// Fused multiply-add. Computes `(self * a) + b` with only one rounding
@@ -227,10 +135,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn mul_add(self, a: f32, b: f32) -> f32 {
+    fn mul_add(self, a: f32, b: f32) -> f32 {
         {
             libm::fmaf(self, a, b)
         }
@@ -253,10 +159,8 @@ impl f32 {
     /// assert_eq!(a.div_euclid(-b), -1.0); // 7.0 >= -4.0 * -1.0
     /// assert_eq!((-a).div_euclid(-b), 2.0); // -7.0 >= -4.0 * 2.0
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn div_euclid(self, rhs: f32) -> f32 {
+    fn div_euclid(self, rhs: f32) -> f32 {
         let q = (self / rhs).trunc();
         if self % rhs < 0.0 {
             return if rhs > 0.0 { q - 1.0 } else { q + 1.0 };
@@ -287,10 +191,8 @@ impl f32 {
     /// // limitation due to round-off error
     /// assert!((-f32::EPSILON).rem_euclid(3.0) != 0.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn rem_euclid(self, rhs: f32) -> f32 {
+    fn rem_euclid(self, rhs: f32) -> f32 {
         let r = self % rhs;
         if r < 0.0 {
             r + rhs.abs()
@@ -313,10 +215,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn powi(self, n: i32) -> f32 {
+    fn powi(self, n: i32) -> f32 {
         {
             libm::powf(self, n as _)
         }
@@ -332,10 +232,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn powf(self, n: f32) -> f32 {
+    fn powf(self, n: f32) -> f32 {
         {
             libm::powf(self, n)
         }
@@ -358,10 +256,8 @@ impl f32 {
     /// assert!(negative.sqrt().is_nan());
     /// assert!(negative_zero.sqrt() == negative_zero);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn sqrt(self) -> f32 {
+    fn sqrt(self) -> f32 {
         {
             libm::sqrtf(self)
         }
@@ -381,10 +277,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn exp(self) -> f32 {
+    fn exp(self) -> f32 {
         {
             libm::expf(self)
         }
@@ -402,10 +296,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn exp2(self) -> f32 {
+    fn exp2(self) -> f32 {
         {
             libm::exp2f(self)
         }
@@ -425,10 +317,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn ln(self) -> f32 {
+    fn ln(self) -> f32 {
         {
             libm::logf(self)
         }
@@ -450,10 +340,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn log(self, base: f32) -> f32 {
+    fn log(self, base: f32) -> f32 {
         self.ln() / base.ln()
     }
 
@@ -469,10 +357,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn log2(self) -> f32 {
+    fn log2(self) -> f32 {
         libm::log2f(self)
     }
 
@@ -488,10 +374,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn log10(self) -> f32 {
+    fn log10(self) -> f32 {
         libm::log10f(self)
     }
 
@@ -512,10 +396,8 @@ impl f32 {
     /// assert!(abs_difference_x <= f32::EPSILON);
     /// assert!(abs_difference_y <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn abs_sub(self, other: f32) -> f32 {
+    fn abs_sub(self, other: f32) -> f32 {
         libm::fdimf(self, other)
     }
 
@@ -531,10 +413,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn cbrt(self) -> f32 {
+    fn cbrt(self) -> f32 {
         libm::cbrtf(self)
     }
 
@@ -552,10 +432,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn hypot(self, other: f32) -> f32 {
+    fn hypot(self, other: f32) -> f32 {
         libm::hypotf(self, other)
     }
 
@@ -570,10 +448,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn sin(self) -> f32 {
+    fn sin(self) -> f32 {
         libm::sinf(self)
     }
 
@@ -588,10 +464,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn cos(self) -> f32 {
+    fn cos(self) -> f32 {
         libm::cosf(self)
     }
 
@@ -605,10 +479,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn tan(self) -> f32 {
+    fn tan(self) -> f32 {
         libm::tanf(self)
     }
 
@@ -626,10 +498,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn asin(self) -> f32 {
+    fn asin(self) -> f32 {
         libm::asinf(self)
     }
 
@@ -647,10 +517,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn acos(self) -> f32 {
+    fn acos(self) -> f32 {
         libm::acosf(self)
     }
 
@@ -667,10 +535,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn atan(self) -> f32 {
+    fn atan(self) -> f32 {
         libm::atanf(self)
     }
 
@@ -700,10 +566,8 @@ impl f32 {
     /// assert!(abs_difference_1 <= f32::EPSILON);
     /// assert!(abs_difference_2 <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn atan2(self, other: f32) -> f32 {
+    fn atan2(self, other: f32) -> f32 {
         libm::atan2f(self, other)
     }
 
@@ -722,9 +586,8 @@ impl f32 {
     /// assert!(abs_difference_0 <= f32::EPSILON);
     /// assert!(abs_difference_1 <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
     #[inline]
-    pub fn sin_cos(self) -> (f32, f32) {
+    fn sin_cos(self) -> (f32, f32) {
         (self.sin(), self.cos())
     }
 
@@ -742,10 +605,8 @@ impl f32 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn exp_m1(self) -> f32 {
+    fn exp_m1(self) -> f32 {
         libm::expm1f(self)
     }
 
@@ -763,10 +624,8 @@ impl f32 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn ln_1p(self) -> f32 {
+    fn ln_1p(self) -> f32 {
         {
             libm::log1pf(self)
         }
@@ -787,10 +646,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn sinh(self) -> f32 {
+    fn sinh(self) -> f32 {
         libm::sinhf(self)
     }
 
@@ -809,10 +666,8 @@ impl f32 {
     /// // Same result
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn cosh(self) -> f32 {
+    fn cosh(self) -> f32 {
         libm::coshf(self)
     }
 
@@ -831,10 +686,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn tanh(self) -> f32 {
+    fn tanh(self) -> f32 {
         libm::tanhf(self)
     }
 
@@ -850,10 +703,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn asinh(self) -> f32 {
+    fn asinh(self) -> f32 {
         (self.abs() + ((self * self) + 1.0).sqrt())
             .ln()
             .copysign(self)
@@ -871,10 +722,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= f32::EPSILON);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn acosh(self) -> f32 {
+    fn acosh(self) -> f32 {
         if self < 1.0 {
             Self::NAN
         } else {
@@ -894,10 +743,8 @@ impl f32 {
     ///
     /// assert!(abs_difference <= 1e-5);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn atanh(self) -> f32 {
+    fn atanh(self) -> f32 {
         0.5 * ((2.0 * self) / (1.0 - self)).ln_1p()
     }
 }

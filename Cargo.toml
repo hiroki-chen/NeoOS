@@ -1,4 +1,5 @@
 [workspace]
+resolver = "2"
 members = ["boot", "boot_header", "kernel"]
 
-exclude = ["test", "tools", "sample_programs"]
+exclude = ["test", "tools", "sample_programs", "xtask"]

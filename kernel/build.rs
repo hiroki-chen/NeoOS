@@ -23,7 +23,11 @@ fn main() {
 
     println!("cargo:rerun-if-changed=linker.ld");
     println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=x86_64.json");
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-unknown-none") {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        println!("cargo:rustc-link-arg-bin=kernel=-T{dir}/linker.ld");
+        println!("cargo:rustc-link-arg-bin=kernel=-export-dynamic");
+    }
 
     let metadata = rustc_version::version_meta().unwrap();
     let output_path = format!("{}/{}", env!("CARGO_MANIFEST_DIR"), "meta");

@@ -5,10 +5,10 @@
 #include <arpa/inet.h>
 
 struct sockaddr_in get_default() {
-  struct sockaddr_in server_address;
+  struct sockaddr_in server_address = {0};
   server_address.sin_family = AF_INET;
-  server_address.sin_port = htons(80);
-  server_address.sin_addr.s_addr = inet_addr("10.0.1.100");
+  server_address.sin_port = htons(8080);
+  server_address.sin_addr.s_addr = inet_addr("192.168.179.233");
 
   return server_address;
 }

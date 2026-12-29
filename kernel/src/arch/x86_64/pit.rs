@@ -19,7 +19,7 @@ pub const CHAN0_DIVISOR: u16 = 11931;
 pub const RATE: u128 = (CHAN0_DIVISOR as u128 * PERIOD_FS) / 1_000_000;
 
 const SELECT_CHAN0: u8 = 0b00 << 6;
-const SELECT_CHAN2: u8 = 0b10;
+const SELECT_CHAN2: u8 = 0b10 << 6;
 const ACCESS_LATCH: u8 = 0b00 << 4;
 const ACCESS_LOHI: u8 = 0b11 << 4;
 const MODE_1: u8 = 0b001;
@@ -83,40 +83,33 @@ pub fn disable_pit() {
     }
 }
 
-/// Reference:https://github.com/theseus-os/Theseus/blob/a0d7090ec7e2d3d183f1c80f81f45cfdadd5928a/kernel/pit_clock_basic/src/lib.rs
-///
-/// # Note
-/// If you enabled IRQ0 when this functon is called, then you may need to execute `countdown` in an interrupt
-/// free envrionment to prevent inaccuracy.
+/// Measure a short calibration interval using PIT channel 2 in mode 0.
+/// The output goes low on programming and high at terminal count.
 pub fn countdown(microseconds: u32) {
-    let divisor = PIT_FREQ / (1_000_000 / microseconds);
-    if divisor > u16::max_value() as u32 {
-        error!("countdown(): integer overflow! Try smaller ones!");
+    let ticks = (PIT_FREQ as u64 * microseconds as u64).div_ceil(1_000_000);
+    if ticks == 0 || ticks > u16::MAX as u64 {
+        error!("PIT calibration interval out of range");
         return;
     }
-
     let mut pit = PIT.write();
-    let mut port_60 = Port::<u8>::new(0x60);
-    let mut port_61 = Port::<u8>::new(0x61);
-
+    let mut control = Port::<u8>::new(0x61);
     unsafe {
-        // see code example: https://wiki.osdev.org/APIC_timer
-        let port_61_val = port_61.read();
-        port_61.write(port_61_val & 0xFD | 0x1); // sets the speaker channel 2 to be controlled by PIT hardware
-        pit.command.write(0b10110010); // channel 2, access mode: lobyte/hibyte, hardware-retriggerable one shot mode, 16-bit binary (not BCD)
-
-        // set frequency; must write the low byte first and then the high byte
-        pit.chan2.write(divisor as u8);
-        // read from PS/2 port 0x60, which acts as a short delay and acknowledges the status register
-        let _: u8 = port_60.read();
-        pit.chan2.write((divisor >> 8) as u8);
-
-        // reset PIT one-shot counter
-        let port_61_val = port_61.read() & 0xFE;
-        port_61.write(port_61_val); // clear bit 0
-        port_61.write(port_61_val | 0x1); // set bit 0
-                                          // here, PIT channel 2 timer has started counting
-                                          // wait for PIT timer to reach 0, which is tested by checking bit 5
-        while port_61.read() & 0x20 != 0 {}
+        let saved = control.read();
+        // Hold the gate low and disconnect the speaker during programming.
+        control.write(saved & !3);
+        pit.command.write(SELECT_CHAN2 | ACCESS_LOHI);
+        pit.chan2.write(ticks as u8);
+        pit.chan2.write((ticks >> 8) as u8);
+        control.write((saved & !3) | 1);
+        // Bound the wait if the machine does not emulate an 8254.
+        for _ in 0..1_000_000 {
+            if control.read() & 0x20 != 0 {
+                control.write(saved);
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        control.write(saved);
+        error!("PIT channel 2 did not reach terminal count");
     }
 }

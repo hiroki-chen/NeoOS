@@ -6,7 +6,6 @@ use rcore_fs::dev::{self, BlockDevice, DevError};
 
 use crate::{
     error::{Errno, KResult},
-    function, kerror,
     memory::{allocate_frame_contiguous, deallocate_frame, phys_to_virt, virt_to_phys},
     sync::mutex::SpinLock as Mutex,
 };
@@ -23,6 +22,8 @@ use super::{
 };
 
 pub trait BlockDriver: Driver {
+    fn sectors(&self) -> usize;
+    fn flush(&self) -> bool;
     /// Read block.
     fn read_block(&self, _bid: usize, _buf: &mut [u8]) -> bool {
         panic!("read_block(): Not a driver");
@@ -84,6 +85,12 @@ impl Driver for AhciDriver {
 }
 
 impl BlockDriver for AhciDriver {
+    fn sectors(&self) -> usize {
+        self.inner.lock().sectors
+    }
+    fn flush(&self) -> bool {
+        self.inner.lock().flush()
+    }
     fn read_block(&self, bid: usize, buf: &mut [u8]) -> bool {
         let bytes = self.inner.lock().read_block(bid, buf);
         bytes != 0
@@ -120,64 +127,145 @@ pub fn init_ahci(header: usize, size: usize) -> KResult<Arc<AhciDriver>> {
     }
 }
 
-pub struct BlockDriverWrapper(pub Arc<dyn BlockDriver>);
+pub struct BlockDriverWrapper {
+    driver: Arc<dyn BlockDriver>,
+    #[cfg(feature = "apfs")]
+    checkpoint_limit: usize,
+}
+
+impl BlockDriverWrapper {
+    pub fn new(driver: Arc<dyn BlockDriver>) -> Self {
+        let wrapper = Self {
+            driver,
+            #[cfg(feature = "apfs")]
+            checkpoint_limit: 0,
+        };
+        #[cfg(all(feature = "apfs", feature = "mount_apfs", feature = "apfs_write"))]
+        let wrapper = Self {
+            checkpoint_limit: wrapper.checkpoint_limit().unwrap_or(0),
+            ..wrapper
+        };
+        wrapper
+    }
+
+    /// Require both the Linux xtask container geometry and a recognized
+    /// journal reservation. The APFS writer also validates allocation maps.
+    #[cfg(all(feature = "apfs", feature = "mount_apfs", feature = "apfs_write"))]
+    fn checkpoint_limit(&self) -> Option<usize> {
+        let driver = &self.driver;
+        let mut sector = [0u8; BLOCK_SIZE];
+        if !driver.read_block(0, &mut sector) || &sector[32..36] != b"NXSB" {
+            return None;
+        }
+        let block_size = u32::from_le_bytes(sector[36..40].try_into().ok()?) as usize;
+        let count = u64::from_le_bytes(sector[40..48].try_into().ok()?) as usize;
+        let end = block_size.checked_mul(count)?;
+        if block_size != AhciProvider::PAGE_SIZE || end != 400 * 1024 * 1024 {
+            return None;
+        }
+        crate::fs::apfs::journal_start(self, end).ok()??;
+        Some(end)
+    }
+}
 
 #[cfg(feature = "sfs")]
 impl BlockDevice for BlockDriverWrapper {
     const BLOCK_SIZE_LOG2: u8 = 9; // 512
     fn read_at(&self, block_id: usize, buf: &mut [u8]) -> dev::Result<()> {
-        match self.0.read_block(block_id, buf) {
+        match self.driver.read_block(block_id, buf) {
             true => Ok(()),
             false => Err(DevError),
         }
     }
 
     fn write_at(&self, block_id: usize, buf: &[u8]) -> dev::Result<()> {
-        match self.0.write_block(block_id, buf) {
+        match self.driver.write_block(block_id, buf) {
             true => Ok(()),
             false => Err(DevError),
         }
     }
 
     fn sync(&self) -> dev::Result<()> {
-        Ok(())
+        self.driver.flush().then_some(()).ok_or(DevError)
     }
 }
 
 #[cfg(feature = "apfs")]
 impl Device for BlockDriverWrapper {
-    fn read_buf_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
-        // Note that the block_size for AHCI driver is 512 bytes.
-        let start = offset / BLOCK_SIZE;
-        // How many AHCI blocks to be read.
-        let nblocks = (buf.len() as f64 / BLOCK_SIZE as f64).ceil() as usize;
+    fn supports_checkpoints(&self) -> bool {
+        self.checkpoint_limit > 0
+    }
 
-        for i in 0..nblocks {
-            // The buf range.
-            let range_start = i * BLOCK_SIZE;
-            let range_end = (range_start + BLOCK_SIZE).min(buf.len());
-
-            if !self
-                .0
-                .read_block(i + start, &mut buf[range_start..range_end])
-            {
-                kerror!("read AHCI block error.");
-                return Err(Errno::ENODEV);
-            }
+    fn write_checkpoint_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
+        // Keep the recovery locator at block zero and the boot archive immutable.
+        if offset == 0
+            || offset % AhciProvider::PAGE_SIZE != 0
+            || buf.len() != AhciProvider::PAGE_SIZE
+            || offset
+                .checked_add(buf.len())
+                .is_none_or(|end| end > self.checkpoint_limit)
+        {
+            return Err(Errno::EROFS);
         }
-
+        if !self.driver.write_block(offset / BLOCK_SIZE, buf) {
+            return Err(Errno::EIO);
+        }
         Ok(buf.len())
     }
 
-    fn write_buf_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
-        #[cfg(feature = "apfs_write")]
-        unimplemented!();
+    fn read_buf_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
+        offset.checked_add(buf.len()).ok_or(Errno::EOVERFLOW)?;
+        let mut done = 0;
+        // One DMA page per command, including partial first and last sectors.
+        let mut bounce =
+            alloc::vec![0; buf.len().min(AhciProvider::PAGE_SIZE).next_multiple_of(BLOCK_SIZE)];
+        while done < buf.len() {
+            let pos = offset + done;
+            let within = pos % BLOCK_SIZE;
+            let n = (buf.len() - done).min(bounce.len() - within);
+            let transfer = (within + n).next_multiple_of(BLOCK_SIZE);
+            // Only touch the caller's pages after dropping the AHCI lock.
+            // A page fault in a file-backed mapping can itself need this disk.
+            if !self
+                .driver
+                .read_block(pos / BLOCK_SIZE, &mut bounce[..transfer])
+            {
+                return Err(Errno::EIO);
+            }
+            buf[done..done + n].copy_from_slice(&bounce[within..within + n]);
+            done += n;
+        }
+        Ok(done)
+    }
 
-        #[cfg(not(feature = "apfs_write"))]
-        panic!("cannot write to a read-only partition!");
+    fn capacity(&self) -> Option<usize> {
+        self.driver.sectors().checked_mul(BLOCK_SIZE)
+    }
+
+    fn write_buf_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
+        // This backend accepts only journal sectors in the reserved tail.
+        let size = self.capacity().ok_or(Errno::EIO)?;
+        if offset
+            < size
+                .checked_sub(crate::fs::apfs::JOURNAL_SIZE)
+                .ok_or(Errno::EROFS)?
+            || offset % BLOCK_SIZE != 0
+            || buf.len() % BLOCK_SIZE != 0
+            || offset.checked_add(buf.len()).is_none_or(|end| end > size)
+        {
+            return Err(Errno::EINVAL);
+        }
+        let mut block = offset / BLOCK_SIZE;
+        for data in buf.chunks(AhciProvider::PAGE_SIZE) {
+            if !self.driver.write_block(block, data) {
+                return Err(Errno::EIO);
+            }
+            block += data.len() / BLOCK_SIZE;
+        }
+        Ok(buf.len())
     }
 
     fn sync(&self) -> KResult<()> {
-        Ok(())
+        self.driver.flush().then_some(()).ok_or(Errno::EIO)
     }
 }

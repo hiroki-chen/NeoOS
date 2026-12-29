@@ -1,5 +1,8 @@
 use acpi::{madt::Madt, AcpiHandler, PhysicalMapping};
-use core::{ffi::c_void, sync::atomic::Ordering};
+use core::{
+    ffi::c_void,
+    sync::atomic::{AtomicU64, AtomicU8, Ordering},
+};
 
 use acpi::madt::{EntryHeader, LocalApicEntry, MadtEntry};
 
@@ -7,7 +10,7 @@ use crate::{
     arch::{
         acpi::{AP_STARTUP, AP_TRAMPOLINE_CODE},
         boot::_start_ap,
-        cpu::{ApHeader, CPU_NUM},
+        cpu::{ApHeader, BSP_ID, CPU_NUM},
         interrupt::ipi::{send_init_ipi, send_startup_ipi},
         mm::paging::{KernelPageTable, PageTableBehaviors},
         PAGE_SIZE,
@@ -28,7 +31,8 @@ where
         let ap_trampoline_addr = phys_to_virt(AP_STARTUP);
 
         AP_TRAMPOLINE_CODE.iter().enumerate().for_each(|(idx, d)| {
-            core::intrinsics::atomic_store_seqcst((ap_trampoline_addr as *mut u8).add(idx), *d);
+            AtomicU8::from_ptr((ap_trampoline_addr as *mut u8).add(idx))
+                .store(*d, Ordering::SeqCst);
         });
 
         // Map the trampoline page.
@@ -48,27 +52,26 @@ where
         for item in madt.entries() {
             // First check if the APIC id is 0 (self).
             if let MadtEntry::LocalApic(lapic) = item {
-                // LocalX2ApicEntry contains all private field and we want to break this constraint.
-                // Becauset this struct is also borrowed (i.e., read from raw memory represented by the rsdt pointer),
-                // it is 'safe' to cast it back to raw pointer and read something from it.
+                // The packed MADT entry does not expose the APIC ID as a public field.
                 let p_lapic = lapic as *const LocalApicEntry as *const c_void;
-                let offset = core::mem::size_of::<EntryHeader>();
+                // The ACPI processor UID precedes the hardware APIC ID.
+                let offset = core::mem::size_of::<EntryHeader>() + 1;
                 let apic_id = read_at::<u8>(p_lapic, offset);
                 kinfo!("init_aps(): parsing CPU {:#x}", apic_id);
 
-                if *apic_id == 0x0 {
+                if apic_id as usize == BSP_ID.get().copied().unwrap_or(0) as usize {
                     kinfo!("init_aps(): it is BSP; skip.");
                 } else {
                     // Initialize the AP.
                     let ap_header_addr =
                         phys_to_virt(AP_STARTUP) + core::mem::size_of::<u64>() as u64;
                     // Make sure the header is cleared. This is done by writing zeros to that address.
-                    let ap_header = &mut *(ap_header_addr as *mut u8 as *mut ApHeader);
                     atomic_memset::<ApHeader>(ap_header_addr as *mut _, 0u8, Ordering::SeqCst);
+                    let ap_header = &mut *(ap_header_addr as *mut ApHeader);
 
                     // Check header.
                     if !ap_header.sanity_check() {
-                        kerror!("init_aps(): AP {:#x} contains corrupted header!", *apic_id);
+                        kerror!("init_aps(): AP {:#x} contains corrupted header!", apic_id);
                         continue;
                     }
 
@@ -81,37 +84,26 @@ where
                         .start_address()
                         .as_u64();
 
-                    core::intrinsics::atomic_store_seqcst(&mut ap_header.ready as *mut _, 0u64);
-                    core::intrinsics::atomic_store_seqcst(
-                        &mut ap_header.cpu_id as *mut _,
-                        *apic_id as u64,
-                    );
-                    core::intrinsics::atomic_store_seqcst(
-                        &mut ap_header.trampoline_code as *mut _,
-                        _start_ap as u64,
-                    );
-                    core::intrinsics::atomic_store_seqcst(
-                        &mut ap_header.stack_top as *mut _,
-                        stack_top,
-                    );
-                    core::intrinsics::atomic_store_seqcst(
-                        &mut ap_header.stack_bottom as *mut _,
-                        stack_bottom,
-                    );
-                    core::intrinsics::atomic_store_seqcst(
-                        &mut ap_header.page_table as *mut _,
-                        page_table,
-                    );
+                    AtomicU64::from_ptr(&raw mut ap_header.ready).store(0, Ordering::SeqCst);
+                    AtomicU64::from_ptr(&raw mut ap_header.cpu_id)
+                        .store(apic_id as u64, Ordering::SeqCst);
+                    AtomicU64::from_ptr(&raw mut ap_header.trampoline_code)
+                        .store(_start_ap as *const () as u64, Ordering::SeqCst);
+                    AtomicU64::from_ptr(&raw mut ap_header.stack_top)
+                        .store(stack_top, Ordering::SeqCst);
+                    AtomicU64::from_ptr(&raw mut ap_header.stack_bottom)
+                        .store(stack_bottom, Ordering::SeqCst);
+                    AtomicU64::from_ptr(&raw mut ap_header.page_table)
+                        .store(page_table, Ordering::SeqCst);
 
                     kdebug!("init_aps(): filled {:#x?}", ap_header);
 
                     // Send init IPI.
-                    send_init_ipi(*apic_id as _);
+                    send_init_ipi(apic_id as _);
                     // Send startup IPI.
-                    send_startup_ipi(*apic_id as _);
+                    send_startup_ipi(apic_id as _);
                     // Wait.
-                    while core::intrinsics::atomic_load_seqcst(&mut ap_header.ready as *mut u64)
-                        == 0
+                    while AtomicU64::from_ptr(&raw mut ap_header.ready).load(Ordering::SeqCst) == 0
                     {
                         core::hint::spin_loop();
                     }

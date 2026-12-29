@@ -190,8 +190,10 @@ pub fn fserror_to_kerror(err: FsError) -> Errno {
     match err {
         FsError::Again => Errno::EAGAIN,
         FsError::Busy => Errno::EBUSY,
-        FsError::DeviceError => Errno::EACCES,
-        FsError::DirNotEmpty => Errno::EINVAL,
+        FsError::DeviceError => Errno::EIO,
+        FsError::NotSupported => Errno::EOPNOTSUPP,
+        FsError::NotDir => Errno::ENOTDIR,
+        FsError::DirNotEmpty => Errno::ENOTEMPTY,
         FsError::EntryExist => Errno::EEXIST,
         FsError::EntryNotFound => Errno::ENOENT,
         FsError::NotFile => Errno::EISDIR,

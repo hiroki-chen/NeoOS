@@ -21,7 +21,7 @@ use crate::{
         scheduler::FIFO_SCHEDULER,
         thread::{current, Thread, ThreadContext},
     },
-    signal::{send_signal, SiFields, SigInfo, Signal},
+    signal::{send_signal, SigInfo, Signal},
     syscall::handle_syscall,
 };
 
@@ -93,12 +93,7 @@ pub async fn trap_dispatcher_user(
             send_signal(
                 thread.parent.clone(),
                 -1,
-                SigInfo {
-                    signo: Signal::SIGSEGV as _,
-                    code: 0,
-                    errno: 0,
-                    sifields: SiFields::default(),
-                },
+                SigInfo::new(Signal::SIGSEGV as i32, 0),
             );
             true
         }
@@ -117,12 +112,7 @@ pub async fn trap_dispatcher_user(
                 send_signal(
                     thread.parent.clone(),
                     -1,
-                    SigInfo {
-                        signo: Signal::SIGSEGV as _,
-                        code: 0,
-                        errno: 0,
-                        sifields: SiFields::default(),
-                    },
+                    SigInfo::new(Signal::SIGSEGV as i32, 0),
                 );
                 panic!(
                     "cannot handle page fault! Dumepd context is {:#x?}",
@@ -133,12 +123,15 @@ pub async fn trap_dispatcher_user(
                 true
             }
         }
-        FLOATING_POINT_INTERRUPT => {
-            kerror!(
-                "cannot handle floating point exception. Dumped context is {:#x?}",
-                ctx.get_user_context()
+        super::DIVIDE_BY_ZERO_INTERRUPT
+        | FLOATING_POINT_INTERRUPT
+        | super::SIMD_FLOATING_POINT_INTERRUPT => {
+            send_signal(
+                thread.parent.clone(),
+                thread.id as i64,
+                SigInfo::new(Signal::SIGFPE as i32, 0),
             );
-            false
+            true
         }
         IRQ_MIN..=IRQ_MAX => handle_irq(tf as _, true, Some(should_yield)),
         SYSCALL => {

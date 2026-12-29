@@ -3,7 +3,7 @@
 
 use core::sync::atomic::Ordering;
 
-use rcore_fs::vfs::{INode, Metadata};
+use rcore_fs::vfs::{make_rdev, FileType, INode, Metadata, Timespec};
 
 use crate::fs::INODE_COUNT;
 
@@ -39,6 +39,25 @@ impl INode for NullINode {
 
     fn as_any_ref(&self) -> &dyn core::any::Any {
         self
+    }
+
+    fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
+        Ok(Metadata {
+            dev: super::DEVICE_ID,
+            inode: self.id as usize,
+            size: 0,
+            blk_size: 0,
+            blocks: 0,
+            atime: Timespec { sec: 0, nsec: 0 },
+            mtime: Timespec { sec: 0, nsec: 0 },
+            ctime: Timespec { sec: 0, nsec: 0 },
+            type_: FileType::CharDevice,
+            mode: 0o666,
+            nlinks: 1,
+            uid: 0,
+            gid: 0,
+            rdev: make_rdev(1, 3),
+        })
     }
 
     fn set_metadata(&self, _metadata: &Metadata) -> rcore_fs::vfs::Result<()> {

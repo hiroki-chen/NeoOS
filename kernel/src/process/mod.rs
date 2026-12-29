@@ -5,11 +5,9 @@ use crate::{
     error::{fserror_to_kerror, Errno, KResult},
     fs::{file::FileObject, proc::PROC_FS, AT_FDCWD, MAXIMUM_FOLLOW, ROOT_INODE},
     mm::MemoryManager,
-    net::Shutdown,
     process::event::Event,
-    signal::{SigAction, SigInfo, SigSet},
+    signal::{send_signal, SigAction, SigInfo, Signal, SignalActionFlags},
     sync::{futex::SimpleFutex, mutex::SpinLockNoInterrupt as Mutex},
-    utils::split_path,
 };
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -83,8 +81,11 @@ pub struct Process {
     pub name: String,
     /// Opened files.
     pub opened_files: BTreeMap<u64, FileObject>,
-    /// Exit code.
-    pub exit_code: u8,
+    /// Linux wait4 status (exit code in bits 8..15 or terminating signal in bits 0..6).
+    pub wait_status: i32,
+    pub stopped: bool,
+    /// Unconsumed WUNTRACED/WCONTINUED notification, independent of exit.
+    pub job_status: Option<i32>,
     /// Events like exiting
     pub event_bus: Arc<Mutex<EventBus>>,
     pub futexes: BTreeMap<u64, Arc<SimpleFutex>>,
@@ -93,8 +94,6 @@ pub struct Process {
     pub parent: (u64, Weak<Mutex<Process>>),
     /// Children process
     pub children: Vec<(u64, Weak<Mutex<Process>>)>,
-    /// Pending signals.
-    pub pending_sigset: SigSet,
     /// Signal queue.
     pub sig_queue: VecDeque<(SigInfo, i64)>,
     /// Signal actions.
@@ -125,13 +124,56 @@ impl Process {
         self.opened_files.contains_key(&fd)
     }
 
-    pub fn add_file(&mut self, file: FileObject) -> KResult<u64> {
+    pub fn add_file(&mut self, mut file: FileObject) -> KResult<u64> {
         let fd = self.get_free_fd()?;
+        if let FileObject::Socket(socket) = &mut file {
+            socket.set_fd(fd);
+        }
         self.opened_files.insert(fd, file);
         Ok(fd)
     }
 
+    pub fn stop(&mut self, signo: i32) {
+        self.stopped = true;
+        self.job_status = Some((signo << 8) | 0x7f);
+        self.notify_parent(5, signo); // CLD_STOPPED
+    }
+
+    pub fn resume(&mut self) {
+        if self.stopped {
+            self.stopped = false;
+            self.job_status = Some(0xffff);
+            self.notify_parent(6, Signal::SIGCONT as i32); // CLD_CONTINUED
+        }
+    }
+
+    fn notify_parent(&self, code: i32, status: i32) {
+        let Some(parent) = self.parent.1.upgrade() else {
+            return;
+        };
+        {
+            let parent = parent.lock();
+            parent.event_bus.lock().set(Event::CHILD_STATE_CHANGED);
+            if matches!(code, 5 | 6)
+                && parent.actions[Signal::SIGCHLD as usize]
+                    .sa_flags
+                    .contains(SignalActionFlags::NOCLDSTOP)
+            {
+                return;
+            }
+        }
+        let mut info = SigInfo::new(Signal::SIGCHLD as i32, code);
+        info.sifields.pid = self.process_id as i32;
+        info.sifields.status = status;
+        send_signal(parent, -1, info);
+    }
+
     pub fn exit(&mut self, exit_code: u8) {
+        self.exit_with_status(i32::from(exit_code) << 8);
+    }
+
+    pub fn exit_with_status(&mut self, status: i32) {
+        self.wait_status = status;
         let all_fd = self.opened_files.keys().copied().collect::<Vec<u64>>();
         for fd in all_fd.iter() {
             let file = self.opened_files.remove(fd).unwrap();
@@ -139,14 +181,11 @@ impl Process {
         }
 
         self.event_bus.lock().set(Event::PROCESS_QUIT);
-        if let Some(parent) = self.parent.1.upgrade() {
-            parent
-                .lock()
-                .event_bus
-                .lock()
-                .set(Event::CHILD_PROCESS_QUIT);
-        }
-        self.exit_code = exit_code;
+        let killed = status & 0x7f != 0;
+        self.notify_parent(
+            if killed { 2 } else { 1 },
+            if killed { status & 0x7f } else { status >> 8 },
+        );
 
         let mut table = THREAD_TABLE.write();
         for thread in self.threads.iter() {
@@ -154,7 +193,7 @@ impl Process {
         }
         self.threads.clear();
 
-        kdebug!("process {} exit with {}", self.process_id, self.exit_code);
+        kdebug!("process {} exit with {}", self.process_id, self.wait_status);
         kdebug!("mmap is\n{}", self.vm.lock().get_maps().unwrap());
     }
 
@@ -172,28 +211,36 @@ impl Process {
         path: &str,
         follow_symlink: bool,
     ) -> KResult<Arc<dyn INode>> {
-        let (directory, filename) = split_path(path)?;
         let follow_time = match follow_symlink {
             true => MAXIMUM_FOLLOW,
             false => 0,
         };
-        if dirfd == AT_FDCWD as _ {
+        if path.starts_with('/') {
+            return ROOT_INODE
+                .lookup_follow(path, follow_time)
+                .map_err(fserror_to_kerror);
+        }
+        if dirfd as i32 == AT_FDCWD as i32 {
             return ROOT_INODE
                 .lookup(&self.cwd)
                 .map_err(fserror_to_kerror)?
                 .lookup_follow(path, follow_time)
                 .map_err(fserror_to_kerror);
         }
-        todo!()
+        match self.get_fd_ref(dirfd)? {
+            FileObject::File(dir) => dir.lookup_with_symlink(path, follow_time),
+            _ => Err(Errno::ENOTDIR),
+        }
     }
 
     #[inline]
     pub fn remove_file(&mut self, fd: u64) -> KResult<()> {
-        let file = self.opened_files.remove(&fd).ok_or(Errno::EBADF)?;
-        if let FileObject::Socket(mut socket) = file {
-            socket.shutdown(Shutdown::Both)?;
+        self.opened_files.remove(&fd).ok_or(Errno::EBADF)?;
+        for file in self.opened_files.values() {
+            if let FileObject::Epoll(epoll) = file {
+                epoll.events.lock().remove(&fd);
+            }
         }
-
         Ok(())
     }
 
@@ -225,19 +272,20 @@ pub fn remove_by_id(id: u64) {
 }
 
 pub fn search_by_group_id(id: u64) -> Vec<Arc<Mutex<Process>>> {
-    KERNEL_PROCESS_LIST
-        .read()
-        .iter()
-        .filter(|item| item.1.lock().process_group_id == id)
-        .map(|(_, item)| item.clone())
-        .collect::<Vec<_>>()
+    // fork holds the parent's lock while registering a new process.
+    // Release the process table before acquiring any individual process lock.
+    let mut processes: Vec<_> = KERNEL_PROCESS_LIST.read().values().cloned().collect();
+    processes.retain(|p| {
+        let p = p.lock();
+        p.process_group_id == id && !p.exited()
+    });
+    processes
 }
 
 pub fn search_by_thread(id: u64) -> KResult<Arc<Mutex<Process>>> {
-    KERNEL_PROCESS_LIST
+    THREAD_TABLE
         .read()
-        .iter()
-        .find(|(_, item)| item.lock().threads.contains(&id))
-        .map(|(_, item)| item.clone())
-        .ok_or(Errno::EEXIST)
+        .get(&id)
+        .map(|thread| thread.parent.clone())
+        .ok_or(Errno::ESRCH)
 }

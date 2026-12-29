@@ -10,10 +10,7 @@ use alloc::{
 };
 use bitflags::bitflags;
 use crc::{Crc, CRC_32_ISCSI};
-use rcore_fs::{
-    dirty::Dirty as MaybeDirty,
-    vfs::{FileType, Timespec},
-};
+use rcore_fs::vfs::{FileType, Timespec};
 use serde::{Deserialize, Serialize};
 use spin::RwLock;
 use unicode_normalization::char::decompose_canonical;
@@ -24,7 +21,7 @@ use crate::{
     function, kdebug, kerror, kinfo,
 };
 
-use super::{read_fs_tree, read_object, read_omap, AppleFileSystem, Device};
+use super::{data::FileData, read_fs_tree, read_object, read_omap, Device};
 
 // Some type alias.
 
@@ -50,7 +47,7 @@ pub type Xid = u64;
 /// We may need to serialize this thing. virtual -> physical;
 pub type ObjectMap = BTreeMap<ObjectMapKey, ObjectMapValue>;
 /// The filesystem trees.
-pub type InodeMap = BTreeMap<JInodeKey, JInodeVal>;
+pub type InodeMap = BTreeMap<JInodeKey, Arc<RwLock<JInodeVal>>>;
 pub type DirRecordMap = BTreeMap<JDrecHashedKey, JDrecVal>;
 pub type PhysExtMap = BTreeMap<JPhysExtKey, JPhysExtVal>;
 pub type FileExtentMap = BTreeMap<JFileExtentKey, JFileExtentVal>;
@@ -58,7 +55,7 @@ pub type DirStatMap = BTreeMap<JDirStatKey, JDirStatVal>;
 
 // Some important constants.
 
-pub const BLOCK_SIZE: usize = 0x1000;
+pub use super::data::BLOCK_SIZE;
 pub const NX_MAGIC: &[u8; 4] = b"NXSB";
 pub const APFS_MAGIC: &[u8; 4] = b"APSB";
 pub const OBJECT_HDR_SIZE: usize = core::mem::size_of::<ObjectPhysical>();
@@ -131,30 +128,18 @@ pub trait XFieldsInterepretable: Clone + Debug {
 
     /// Interpret the xfields.
     fn interpret_xfields(&self, ty: u8) -> KResult<Vec<Vec<u8>>> {
-        let xf_blob = unsafe { &*(self.get_xfields().as_ptr() as *const XfBlob) };
-        let xf_num_exts = xf_blob.xf_num_exts as usize;
-        let xf_used_data = xf_blob.xf_used_data as usize;
-        // Locate the data.
-        let mut xf_data_offset = xf_num_exts * core::mem::size_of::<Xfields>();
-
-        // Iterate over xfields.
+        let bytes = self.get_xfields();
+        let count = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        let mut offset = DWORD_LEN + count * DWORD_LEN;
+        let headers = bytes.get(DWORD_LEN..offset).ok_or(Errno::EINVAL)?;
         let mut xfields = Vec::new();
-        for idx in 0..xf_num_exts {
-            let xf = unsafe { &*(xf_blob.xf_data.as_ptr().add(idx * DWORD_LEN) as *const Xfields) };
-            let mut xf_size = xf.x_size as usize;
-
-            // Check the type
-            let xf_type = xf.x_type;
-            if xf_type == ty {
-                xfields.push(xf_blob.xf_data[xf_data_offset..xf_data_offset + xf_size].to_vec());
+        for header in headers.chunks_exact(DWORD_LEN) {
+            let size = u16::from_le_bytes([header[2], header[3]]) as usize;
+            let data = bytes.get(offset..offset + size).ok_or(Errno::EINVAL)?;
+            if header[0] == ty {
+                xfields.push(data.to_vec());
             }
-
-            // Since xfields data are aligned to 8-byte, we need to round up the offset
-            // if not properly aligned.
-            if xf_size % QWORD_LEN != 0 {
-                xf_size += QWORD_LEN - xf_size % QWORD_LEN;
-            }
-            xf_data_offset += xf_size;
+            offset += (size + QWORD_LEN - 1) & !(QWORD_LEN - 1);
         }
 
         Ok(xfields)
@@ -482,40 +467,23 @@ impl NxSuperBlock {
 /// As per the doc by Apple, we search the B-tree for a key whose object identifier is the same as the desired object
 /// identifier, and whose transaction identifier is less than or equal to the desired transaction identifier. If there are
 /// multiple keys that satisfy this test, use the key with the **largest** transaction identifier.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(C, align(8))]
 pub struct ObjectMapKey {
     pub ok_oid: Oid,
     pub ok_xid: Xid,
 }
 
-impl PartialEq for ObjectMapKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for ObjectMapKey {}
-
-impl PartialOrd for ObjectMapKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ObjectMapKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Determine the relationship between their object ids.
-        match self.ok_oid.cmp(&other.ok_oid) {
-            Ordering::Equal => match self.ok_xid.cmp(&other.ok_xid) {
-                // Ensures that we always read the latest record.
-                // The BTreemap's comparison is other.cmp(self); so we must reverse the order here.
-                Ordering::Less | Ordering::Equal => Ordering::Equal,
-                Ordering::Greater => Ordering::Greater,
-            },
-            res => res,
-        }
-    }
+/// Resolve the most recent mapping visible at the chosen checkpoint. A
+/// deletion at that checkpoint hides older versions of the same object.
+pub(super) fn lookup_object(map: &ObjectMap, oid: Oid, xid: Xid) -> Option<&ObjectMapValue> {
+    let key = |ok_xid| ObjectMapKey {
+        ok_oid: oid,
+        ok_xid,
+    };
+    let (_, value) = map.range(key(0)..=key(xid)).next_back()?;
+    let flags = ObjectMapValueFlags::from_bits_truncate(value.ov_flags);
+    (!flags.contains(ObjectMapValueFlags::OMAP_VAL_DELETED)).then_some(value)
 }
 
 /// A value in the object map.
@@ -748,6 +716,12 @@ pub struct FsMap {
     pub dir_record_map: DirRecordMap,
     pub phys_ext_map: PhysExtMap,
     pub file_extent_map: FileExtentMap,
+    /// Blocks owned by data forks in the committed checkpoint, before replay.
+    pub(super) committed_data_blocks: usize,
+    pub(super) file_data: BTreeMap<u64, Arc<RwLock<FileData>>>,
+    pub(super) unlinked: Vec<alloc::sync::Weak<RwLock<FileData>>>,
+    /// An unhandled record (e.g. xattr) would be lost by a catalog rebuild.
+    pub(super) unsupported_records: bool,
     pub dir_stat_map: DirStatMap,
 }
 
@@ -958,7 +932,10 @@ impl PartialOrd for JFileExtentKey {
 
 impl Ord for JFileExtentKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.hdr.cmp(&other.hdr)
+        // Each stream can have multiple extents with the same header.
+        let lhs = self.logical_addr;
+        let rhs = other.logical_addr;
+        self.hdr.cmp(&other.hdr).then_with(|| lhs.cmp(&rhs))
     }
 }
 
@@ -1216,14 +1193,15 @@ impl XFieldsInterepretable for JDrecVal {
 }
 
 impl JInodeVal {
-    /// Get shte actual data stream on the disk.
+    /// Read the data stream metadata containing the logical file length.
     pub fn get_dstream(&self) -> KResult<JDstream> {
-        let dstream = self
-            .interpret_xfields(INO_EXT_TYPE_DSTREAM)
-            .unwrap_or_default();
-        let dstream = dstream.first().ok_or(Errno::ENOENT)?;
-
-        let ret = unsafe { &*(dstream.as_ptr() as *const JDstream) }.clone();
+        let fields = self.interpret_xfields(INO_EXT_TYPE_DSTREAM)?;
+        let data = fields.first().ok_or(Errno::ENOENT)?;
+        if data.len() < core::mem::size_of::<JDstream>() {
+            return Err(Errno::EINVAL);
+        }
+        // JDstream contains only integers and is packed.
+        let ret = unsafe { (data.as_ptr() as *const JDstream).read_unaligned() };
         Ok(ret)
     }
 
@@ -1525,6 +1503,18 @@ pub struct SpacemanPhysical {
     pub sm_datazone: SpacemanAllocationZoneInfoPhys,
 }
 
+/// Copy the fixed prefix and the available bytes of a variable length record.
+/// The caller must only use integer records with all bit patterns valid.
+unsafe fn record<T>(bytes: &[u8], variable_tail: usize) -> KResult<T> {
+    let size = core::mem::size_of::<T>();
+    if bytes.len() < size - variable_tail || bytes.len() > size {
+        return Err(Errno::EINVAL);
+    }
+    let mut result = core::mem::MaybeUninit::<T>::zeroed();
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), result.as_mut_ptr().cast(), bytes.len());
+    Ok(result.assume_init())
+}
+
 impl BTreeNodePhysical {
     /// Traverses the B-Tree level by level. `insert_func` indicates how the caller inserts into a map.
     pub fn level_traverse<F>(
@@ -1534,7 +1524,7 @@ impl BTreeNodePhysical {
         mut insert_func: F,
     ) -> KResult<()>
     where
-        F: FnMut(&Vec<u8>, &Vec<u8>),
+        F: FnMut(&[u8], &[u8]) -> KResult<()>,
     {
         let mut queue = VecDeque::new();
 
@@ -1544,33 +1534,25 @@ impl BTreeNodePhysical {
                 .contains(BTreeNodeFlags::BTNODE_LEAF)
                 && node.btn_level != 0
             {
-                let values = self
-                    .interpret_as_values()?
-                    .iter()
-                    .map(|elem| Oid::from_le_bytes(elem.as_slice().try_into().unwrap()))
-                    .collect::<Vec<_>>();
-
-                // Insert the next-level nodes.
-                values.iter().for_each(|value| {
+                for value in node.interpret_as_values()? {
+                    let id =
+                        Oid::from_le_bytes(value.as_slice().try_into().map_err(|_| Errno::EINVAL)?);
                     let node_oid = match omap {
-                        Some(omap) => omap
-                            .get(&ObjectMapKey {
-                                ok_oid: *value,
-                                ok_xid: Oid::MIN,
-                            })
-                            .map(|val| val.ov_paddr)
-                            .unwrap_or(*value),
-                        None => *value,
+                        Some(omap) => {
+                            lookup_object(omap, id, self.btn_o.o_xid)
+                                .ok_or(Errno::ENOENT)?
+                                .ov_paddr
+                        }
+                        None => id,
                     };
-                    let node_buf = read_object(device, node_oid).unwrap();
-                    let node_cur =
-                        unsafe { &*(node_buf.as_ptr() as *const BTreeNodePhysical) }.clone();
-                    if ObjectTypes::from_bits_truncate((self.btn_o.o_type & 0xff) as _).intersects(
-                        ObjectTypes::OBJECT_TYPE_BTREE_NODE | ObjectTypes::OBJECT_TYPE_BTREE,
-                    ) {
-                        queue.push_back(node_cur);
+                    let node_buf = read_object(device, node_oid)?;
+                    let child =
+                        unsafe { (node_buf.as_ptr() as *const BTreeNodePhysical).read_unaligned() };
+                    if child.btn_level != node.btn_level - 1 {
+                        return Err(Errno::EINVAL);
                     }
-                });
+                    queue.push_back(child);
+                }
             } else {
                 let keys = node.interpret_as_keys()?;
                 let values = node.interpret_as_values()?;
@@ -1580,11 +1562,9 @@ impl BTreeNodePhysical {
                     return Err(Errno::EINVAL);
                 }
 
-                let kv = keys.into_iter().zip(values).collect::<Vec<_>>();
-                // It is the leaf node. We read into the memory.
-                kv.iter().cloned().for_each(|(key, value)| {
-                    insert_func(&key, &value);
-                });
+                for (key, value) in keys.iter().zip(values.iter()) {
+                    insert_func(key, value)?;
+                }
             }
         }
 
@@ -1615,9 +1595,10 @@ impl BTreeNodePhysical {
 
         let mut omap = ObjectMap::new();
         self.level_traverse(device, None, |key, val| unsafe {
-            let key_obj = (*(key.as_ptr() as *const ObjectMapKey)).clone();
-            let val_obj = (*(val.as_ptr() as *const ObjectMapValue)).clone();
+            let key_obj = record::<ObjectMapKey>(key, 0)?;
+            let val_obj = record::<ObjectMapValue>(val, 0)?;
             omap.insert(key_obj, val_obj);
+            Ok(())
         })?;
 
         Ok(omap)
@@ -1629,21 +1610,27 @@ impl BTreeNodePhysical {
             .intersects(BTreeNodeFlags::from_bits_truncate(self.btn_flags));
 
         let mut toc = Vec::new();
-        let toc_off = self.btn_table_space.off as u32;
-        // The real length, not the capacity.
-        let toc_len = self.btn_nkeys;
-        let key_size = if fixed {
+        let off = self.btn_table_space.off as usize;
+        let capacity = self.btn_table_space.len as usize;
+        let table = self
+            .btn_data
+            .get(off..off + capacity)
+            .ok_or(Errno::EINVAL)?;
+        let entry_size = if fixed {
             core::mem::size_of::<KvOff>()
         } else {
             core::mem::size_of::<KvLoc>()
         };
-
-        for i in (toc_off..toc_off + toc_len * key_size as u32).step_by(key_size) {
+        let count = self.btn_nkeys as usize;
+        if count > capacity / entry_size {
+            return Err(Errno::EINVAL);
+        }
+        for bytes in table.chunks_exact(entry_size).take(count) {
             let entry = unsafe {
                 if fixed {
-                    TocEntry::Off((*(self.btn_data.as_ptr().add(i as _) as *const KvOff)).clone())
+                    TocEntry::Off(record(bytes, 0)?)
                 } else {
-                    TocEntry::Loc((*(self.btn_data.as_ptr().add(i as _) as *const KvLoc)).clone())
+                    TocEntry::Loc(record(bytes, 0)?)
                 }
             };
             toc.push(entry);
@@ -1655,65 +1642,42 @@ impl BTreeNodePhysical {
     /// Extracts the tree keys as a vector.
     pub fn interpret_as_keys(&self) -> KResult<Vec<Vec<u8>>> {
         let toc = self.interpret_as_toc()?;
-        let key_off = self.btn_table_space.off + self.btn_table_space.len;
-        // Need to first check the key header.
-        let mut vec = Vec::new();
-        for entry in toc.iter() {
-            let key = match entry {
-                TocEntry::Off(kv) => {
-                    let start = (key_off + kv.k) as usize;
-                    // Because this is fixed, we do not need to give a size.
-                    let end = start + core::mem::size_of::<ObjectMapKey>();
-                    self.btn_data[start..end].to_vec()
-                }
-                TocEntry::Loc(kv) => {
-                    let start = (key_off + kv.k.off) as usize;
-                    let end = start + kv.k.len as usize;
-                    self.btn_data[start..end].to_vec()
-                }
+        let key_off = self.btn_table_space.off as usize + self.btn_table_space.len as usize;
+        let mut keys = Vec::new();
+        for entry in toc {
+            let (offset, len) = match entry {
+                TocEntry::Off(kv) => (kv.k as usize, core::mem::size_of::<ObjectMapKey>()),
+                TocEntry::Loc(kv) => (kv.k.off as usize, kv.k.len as usize),
             };
-
-            vec.push(key);
+            let start = key_off + offset;
+            let key = self.btn_data.get(start..start + len).ok_or(Errno::EINVAL)?;
+            keys.push(key.to_vec());
         }
-
-        Ok(vec)
+        Ok(keys)
     }
 
     /// Extacts the map values as a vector.
     pub fn interpret_as_values(&self) -> KResult<Vec<Vec<u8>>> {
         let toc = self.interpret_as_toc()?;
         let mut values = Vec::new();
-        let data_rev = self.btn_data.iter().copied().rev().collect::<Vec<_>>();
-
-        // kinfo!("self = {:x?}", self);
-
-        let value_off = if BTreeNodeFlags::from_bits_truncate(self.btn_flags)
-            .contains(BTreeNodeFlags::BTNODE_ROOT)
+        let mut end = self.btn_data.len();
+        if BTreeNodeFlags::from_bits_truncate(self.btn_flags).contains(BTreeNodeFlags::BTNODE_ROOT)
         {
-            core::mem::size_of::<BTreeInfo>()
-        } else {
-            0
-        };
-
-        for (idx, entry) in toc.iter().enumerate() {
-            let (offset, len) = match entry {
-                TocEntry::Loc(kv) => (kv.v.off, kv.v.len),
-                TocEntry::Off(kv) => (kv.v, 0),
-            };
-
-            let range = if self.btn_level == 0 {
-                match len {
-                    0 => value_off..value_off + offset as usize,
-                    len => value_off + (offset - len) as usize..value_off + offset as usize,
+            end -= core::mem::size_of::<BTreeInfo>();
+        }
+        for entry in toc {
+            let (off, len) = match entry {
+                TocEntry::Loc(kv) => (kv.v.off as usize, kv.v.len as usize),
+                TocEntry::Off(kv) if self.btn_level == 0 => {
+                    (kv.v as usize, core::mem::size_of::<ObjectMapValue>())
                 }
-            } else {
-                // Because all values stored in non-leaf nodes are object identifiers of the child nodes,
-                // it is always safe to assume that the layout is u64 aligned for values.
-                value_off + idx * QWORD_LEN..value_off + (idx + 1) * QWORD_LEN
+                TocEntry::Off(kv) => (kv.v as usize, QWORD_LEN),
             };
-
-            let slice = data_rev[range].iter().copied().rev().collect::<Vec<_>>();
-            values.push(slice);
+            let start = end.checked_sub(off).ok_or(Errno::EINVAL)?;
+            if len > off {
+                return Err(Errno::EINVAL);
+            }
+            values.push(self.btn_data[start..start + len].to_vec());
         }
 
         Ok(values)
@@ -1723,42 +1687,35 @@ impl BTreeNodePhysical {
         let mut fs_map = FsMap::default();
 
         self.level_traverse(device, Some(omap), |key, val| unsafe {
-            let ty = &*(key.as_ptr() as *const JKey);
-            match ty.get_type() {
+            let prefix = key
+                .get(..core::mem::size_of::<JKey>())
+                .ok_or(Errno::EINVAL)?;
+            match record::<JKey>(prefix, 0)?.get_type() {
                 APFS_TYPE_DIR_REC => {
-                    let key_obj = (*(key.as_ptr() as *const JDrecHashedKey)).clone();
-                    let mut val_obj = (*(val.as_ptr() as *const JDrecVal)).clone();
-
-                    let pad_start = core::mem::size_of::<JDrecVal>() - val.len();
-                    val_obj.xfields[pad_start..].fill(0);
-                    fs_map.dir_record_map.insert(key_obj, val_obj);
+                    let key = record::<JDrecHashedKey>(key, 255)?;
+                    let value = record::<JDrecVal>(val, DEFAULT_XF_LEN)?;
+                    fs_map.dir_record_map.insert(key, value);
                 }
                 APFS_TYPE_INODE => {
-                    // We may need to exert some special care on the `xfields`?
-                    let key_obj = (*(key.as_ptr() as *const JInodeKey)).clone();
-                    let mut val_obj = (*(val.as_ptr() as *const JInodeVal)).clone();
-
-                    let pad_start = core::mem::size_of::<JInodeVal>() - val.len();
-                    val_obj.xfields[pad_start..].fill(0);
-                    fs_map.inode_map.insert(key_obj, val_obj);
+                    let key = record::<JInodeKey>(key, 0)?;
+                    let value = record::<JInodeVal>(val, DEFAULT_XF_LEN)?;
+                    fs_map.inode_map.insert(key, Arc::new(RwLock::new(value)));
                 }
                 APFS_TYPE_EXTENT => {
-                    let key_obj = (*(key.as_ptr() as *const JPhysExtKey)).clone();
-                    let val_obj = (*(val.as_ptr() as *const JPhysExtVal)).clone();
-                    fs_map.phys_ext_map.insert(key_obj, val_obj);
+                    fs_map.phys_ext_map.insert(record(key, 0)?, record(val, 0)?);
                 }
                 APFS_TYPE_FILE_EXTENT => {
-                    let key_obj = (*(key.as_ptr() as *const JFileExtentKey)).clone();
-                    let val_obj = (*(val.as_ptr() as *const JFileExtentVal)).clone();
-                    fs_map.file_extent_map.insert(key_obj, val_obj);
+                    fs_map
+                        .file_extent_map
+                        .insert(record(key, 0)?, record(val, 0)?);
                 }
                 APFS_TYPE_DIR_STATS => {
-                    let key_obj = (*(key.as_ptr() as *const JDirStatKey)).clone();
-                    let val_obj = (*(val.as_ptr() as *const JDirStatVal)).clone();
-                    fs_map.dir_stat_map.insert(key_obj, val_obj);
+                    fs_map.dir_stat_map.insert(record(key, 0)?, record(val, 0)?);
                 }
-                other => (),
+                APFS_TYPE_DSTREAM_ID | APFS_TYPE_SIBLING_LINK | APFS_TYPE_SIBLING_MAP => (),
+                _ => fs_map.unsupported_records = true,
             }
+            Ok(())
         })?;
 
         Ok(fs_map)
@@ -1828,16 +1785,14 @@ pub struct ApfsVolumn {
     pub name: String,
     pub superblock: ApfsSuperblock,
     pub object_map: ObjectMap,
-    pub fs_map: RwLock<MaybeDirty<FsMap>>,
+    pub fs_map: RwLock<FsMap>,
     pub occupied_inode_numbers: RwLock<BTreeSet<u64>>,
-    pub apfs: Arc<AppleFileSystem>,
 }
 
 impl ApfsVolumn {
     /// Parses the raw `apfs_superblock` struct and constructs a Self.
     pub fn from_raw(
         device: &Arc<dyn Device>,
-        apfs: Arc<AppleFileSystem>,
         apfs_superblock: ApfsSuperblock,
     ) -> KResult<Arc<Self>> {
         let apfs_omap_oid = apfs_superblock.apfs_omap_oid;
@@ -1846,17 +1801,21 @@ impl ApfsVolumn {
         // Read omap.
         let apfs_omap = read_omap(device, apfs_omap_oid)?;
         // Read root node's oid.
-        let apfs_root_addr = apfs_omap
-            .omap
-            .get(&ObjectMapKey {
-                ok_oid: apfs_root_tree_oid,
-                ok_xid: Xid::MIN,
-            })
-            .ok_or(Errno::ENOENT)?
-            .ov_paddr;
+        let apfs_root_addr = lookup_object(
+            &apfs_omap.omap,
+            apfs_root_tree_oid,
+            apfs_superblock.apfs_o.o_xid,
+        )
+        .ok_or(Errno::ENOENT)?
+        .ov_paddr;
 
         // Read the file system tree.
-        let apfs_tree = read_fs_tree(device, apfs_root_addr, &apfs_omap.omap)?;
+        let mut apfs_tree = read_fs_tree(device, apfs_root_addr, &apfs_omap.omap)?;
+        apfs_tree.committed_data_blocks = apfs_tree
+            .file_extent_map
+            .values()
+            .map(JFileExtentVal::block_len)
+            .fold(0, usize::saturating_add);
 
         kdebug!("apfs tree: {:x?}", apfs_tree);
 
@@ -1868,17 +1827,16 @@ impl ApfsVolumn {
             .collect::<BTreeSet<_>>();
 
         let name = CStr::from_bytes_until_nul(&apfs_superblock.apfs_volname)
-            .unwrap_or_default()
+            .map_err(|_| Errno::EINVAL)?
             .to_str()
-            .unwrap_or_default()
+            .map_err(|_| Errno::EINVAL)?
             .to_string();
         Ok(Arc::new(Self {
             name,
             superblock: apfs_superblock,
             object_map: apfs_omap.omap,
-            fs_map: RwLock::new(MaybeDirty::new(apfs_tree)),
+            fs_map: RwLock::new(apfs_tree),
             occupied_inode_numbers: RwLock::new(occupied_inode_numbers),
-            apfs,
         }))
     }
 }

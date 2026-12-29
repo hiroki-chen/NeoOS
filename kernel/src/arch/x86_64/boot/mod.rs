@@ -44,7 +44,6 @@ pub unsafe extern "C" fn _start(header: *const Header) -> ! {
     // Initialize the serial port for logging.
     init_all_serial_ports();
 
-    kwarn!("logger started!");
     kinfo!("logging level is {}", *LOG_LEVEL);
     kinfo!("heap starts at {:#x}", heap);
 
@@ -123,10 +122,10 @@ pub unsafe extern "C" fn _start(header: *const Header) -> ! {
     crate::process::thread::init_ash(first_proc, args);
 
     // Step into the kernel main function.
-    AP_CAN_INIT.store(true, Ordering::Relaxed);
+    AP_CAN_INIT.store(true, Ordering::Release);
 
     // Wait for all APs.
-    while AP_UP_NUM.load(Ordering::Relaxed) != *CPU_NUM.get().unwrap() - 1 {
+    while AP_UP_NUM.load(Ordering::Acquire) != *CPU_NUM.get().unwrap() - 1 {
         spin_loop();
     }
 
@@ -137,12 +136,16 @@ pub unsafe extern "C" fn _start(header: *const Header) -> ! {
 /// then the AP should be able to call `_start_ap` (which is loaded into rax).
 #[no_mangle]
 pub unsafe extern "C" fn _start_ap(ap_header: *mut ApHeader) -> ! {
+    // The BSP can reuse the shared trampoline header for the next AP
+    // once this CPU has copied all its parameters and switched stacks.
+    let header = ApHeader::from_raw(ap_header);
+    core::sync::atomic::AtomicU64::from_ptr(&raw mut (*ap_header).ready)
+        .store(1, Ordering::Release);
     // Wait for BSP.
-    while !AP_CAN_INIT.load(Ordering::Relaxed) {
+    while !AP_CAN_INIT.load(Ordering::Acquire) {
         spin_loop();
     }
 
-    let header = ApHeader::from_raw(ap_header);
     kdebug!("reading header: {:#x?}", header);
 
     // Setup interrupt and related data structures.
@@ -162,7 +165,7 @@ pub unsafe extern "C" fn _start_ap(ap_header: *mut ApHeader) -> ! {
         );
     }
 
-    AP_UP_NUM.fetch_add(0x1, Ordering::Relaxed);
+    AP_UP_NUM.fetch_add(0x1, Ordering::Release);
 
     // Jump into the main routine.
     kmain();

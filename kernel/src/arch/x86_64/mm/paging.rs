@@ -8,7 +8,7 @@ use x86_64::{
     instructions::tlb::flush,
     registers::control::{Cr0, Cr0Flags, Cr2, Cr3, Cr3Flags},
     structures::paging::{
-        mapper::PageTableFrameMapping,
+        mapper::{CleanUp, PageTableFrameMapping},
         page_table::{PageTableEntry, PageTableLevel},
         FrameAllocator, FrameDeallocator, MappedPageTable, Mapper, Page, PageTable, PageTableFlags,
         PhysFrame, Size4KiB,
@@ -19,7 +19,7 @@ use x86_64::{
 use crate::{
     arch::{KERNEL_PM4, PAGE_SIZE, PHYSICAL_MEMORY_PM4},
     error::{Errno, KResult},
-    memory::{allocate_frame, deallocate_frame, phys_to_virt, BitMapAlloc, LOCKED_FRAME_ALLOCATOR},
+    memory::{add_frame_range, allocate_frame, deallocate_frame, phys_to_virt},
     mm::AccessType,
     process::thread::current,
 };
@@ -398,12 +398,20 @@ impl KernelPageTable {
 }
 
 impl Drop for KernelPageTable {
-    /// If you want to invalidate this page table, call this function `manually`.
     fn drop(&mut self) {
         kdebug!(
             "drop(): dropping page table at {:#x?}",
             self.page_table_frame
         );
+        // The user arenas are unmapped and their lower-half page tables
+        // belong to this address space. The upper kernel entries are shared.
+        debug_assert_ne!(Cr3::read().0, self.page_table_frame);
+        self.page_table_entry = None;
+        let user = Page::range_inclusive(page!(0), page!(0x0000_7fff_ffff_ffff_u64));
+        unsafe {
+            self.page_table
+                .clean_up_addr_range(user, &mut PTFrameAllocator)
+        };
         deallocate_frame(self.page_table_frame.start_address().as_u64()).unwrap();
     }
 }
@@ -581,8 +589,6 @@ pub fn get_page_table() -> &'static mut PageTable {
 /// Inserts all UEFI mapped memory regions into the bitmap-based frame allocator.
 /// It is important for the use of the memory management.
 pub fn init_mm(header: &'static Header) -> KResult<()> {
-    // Initialize the kernel frame allocator for the user space.
-    let mut allocator = LOCKED_FRAME_ALLOCATOR.lock();
     // Reinterpret the memory region.
     let mmap = unsafe {
         core::slice::from_raw_parts(
@@ -597,7 +603,7 @@ pub fn init_mm(header: &'static Header) -> KResult<()> {
         if descriptor.ty == MemoryType::CONVENTIONAL {
             let start_frame = descriptor.phys_start as usize / PAGE_SIZE;
             let end_frame = start_frame + descriptor.page_count as usize;
-            allocator.insert(start_frame..end_frame)?;
+            add_frame_range(start_frame..end_frame)?;
         }
     }
 

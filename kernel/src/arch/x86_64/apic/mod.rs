@@ -103,39 +103,14 @@ pub fn disable_irq(irq: u64) {
 /// Initializes the local APIC.
 pub fn init_apic() -> KResult<()> {
     let feature = cpuid().get_feature_info().ok_or(Errno::EINVAL)?;
-    let (has_x2apic, has_xapic) = (feature.has_x2apic(), feature.has_apic());
-    if let (false, false) = (has_x2apic, has_xapic) {
-        kerror!("both x2APIC and xAPIC are not supported on this platform!");
-        return Err(Errno::ENODEV);
-    }
-
-    #[cfg(feature = "x2apic")]
-    {
-        let apic: Box<dyn ApicSupport> = match has_x2apic {
-            true => Box::new(X2Apic),
-            false => match cfg!(feature = "xapic") {
-                true => Box::new(XApic::new(phys_to_virt(LAPIC_ADDR as _))),
-                false => return Err(Errno::ENODEV),
-            },
-        };
-
-        apic.init();
-        // Push it to the btreemap.
-        LOCAL_APIC.write().insert(cpu_id(), apic);
-        kinfo!("APIC initialized as x2APIC.");
-    }
-    #[cfg(not(feature = "x2apic"))]
-    {
-        let apic = match has_xapic {
-            true => Box::new(XApic::new(phys_to_virt(LAPIC_ADDR as _))),
-            false => return Err(Errno::ENODEV),
-        };
-
-        apic.init();
-        // Push it to the btreemap.
-        LOCAL_APIC.write().insert(cpu_id(), apic);
-        kinfo!("APIC initialized as xAPIC.");
-    }
-
+    let apic: Box<dyn ApicSupport> = match (feature.has_x2apic(), feature.has_apic()) {
+        #[cfg(feature = "x2apic")]
+        (true, _) => Box::new(X2Apic),
+        (_, true) => Box::new(XApic::new(phys_to_virt(LAPIC_ADDR as _))),
+        _ => return Err(Errno::ENODEV),
+    };
+    apic.init();
+    kinfo!("APIC initialized as {:?}.", apic.ty());
+    LOCAL_APIC.write().insert(cpu_id(), apic);
     Ok(())
 }

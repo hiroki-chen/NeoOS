@@ -1,29 +1,26 @@
 //! The driver for the network card on the PCI bus. On Qemu, this is 0x8086, 0x100e, a.k.a.:
 //! Intel Corporation 82545EM Gigabit Ethernet Controller.
 
-use core::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    ops::DerefMut,
-};
+use core::ops::DerefMut;
 
 use alloc::{collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle},
     phy::{DeviceCapabilities, RxToken, TxToken},
-    socket::tcp::{Socket as TcpSocket, State},
+    socket::tcp::Socket as TcpSocket,
     time::Instant,
     wire::{
-        EthernetAddress as MacAddress, EthernetFrame, HardwareAddress, IpAddress, IpCidr,
-        IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
+        EthernetAddress as MacAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
+        IpListenEndpoint, Ipv4Address,
     },
 };
 
 use crate::{
     arch::{interrupt::timer::tick_microsecond, PAGE_SIZE},
     error::{Errno, KResult},
-    function, kerror, kinfo, kwarn,
+    function, kinfo, kwarn,
     memory::{allocate_frame_contiguous, deallocate_frame, phys_to_virt, virt_to_phys},
-    net::{get_free_port, LISTEN_TABLE, SOCKET_SET},
+    net::SOCKET_SET,
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
@@ -69,7 +66,12 @@ pub trait NetworkDriver: Driver {
     fn poll(&self);
 
     /// Connects to the tcp socket.
-    fn connect(&self, addr: SocketAddr, socket_handle: SocketHandle) -> KResult<()>;
+    fn connect(
+        &self,
+        addr: IpEndpoint,
+        local: IpListenEndpoint,
+        socket_handle: SocketHandle,
+    ) -> KResult<()>;
 
     /// Gets the ip address of the interface.
     fn ip_addrs(&self) -> Vec<IpCidr>;
@@ -127,7 +129,8 @@ impl IntelEthernetDriverWrapper {
 
     fn poll(&mut self) {
         let mut inner = self.inner.lock();
-        while let Some(data) = inner.receive() {
+        while self.receive_queue.len() < 64 {
+            let Some(data) = inner.receive() else { break };
             self.receive_queue.push_back(RxTokenIntel(data));
         }
     }
@@ -138,31 +141,6 @@ impl RxToken for RxTokenIntel {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        // Preprocess something if there is any incoming TCP connections.
-        let mut ethernet_frame = EthernetFrame::new_unchecked(self.0.clone());
-        if let Ok(mut ip_frame) = Ipv4Packet::new_checked(ethernet_frame.payload_mut()) {
-            if ip_frame.next_header() == IpProtocol::Tcp {
-                let ip_src = ip_frame.src_addr().as_bytes().to_vec();
-                let ip_dst = ip_frame.dst_addr().as_bytes().to_vec();
-                if let Ok(tcp_packet) = TcpPacket::new_checked(ip_frame.payload_mut()) {
-                    if tcp_packet.syn() && !tcp_packet.ack() {
-                        let src_addr = SocketAddr::V4(SocketAddrV4::new(
-                            Ipv4Addr::new(ip_src[0], ip_src[1], ip_src[2], ip_src[3]),
-                            tcp_packet.src_port(),
-                        ));
-                        let dst_addr = SocketAddr::V4(SocketAddrV4::new(
-                            Ipv4Addr::new(ip_dst[0], ip_dst[1], ip_dst[2], ip_dst[3]),
-                            tcp_packet.dst_port(),
-                        ));
-                        LISTEN_TABLE
-                            .write()
-                            .add_incoming_connection(src_addr, dst_addr)
-                            .unwrap();
-                    }
-                }
-            }
-        }
-
         f(&mut self.0)
     }
 }
@@ -172,7 +150,7 @@ impl TxToken for TxTokenIntel {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; 1536];
+        let mut buf = vec![0u8; len];
         // Construct a valid packet for sending.
         let res = f(&mut buf[..len]);
 
@@ -191,6 +169,9 @@ impl smoltcp::phy::Device for IntelEthernetDriverWrapper {
         &mut self,
         timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if !self.inner.lock().can_send() {
+            return None;
+        }
         self.receive()
             .map(|data| (data, TxTokenIntel(self.inner.clone())))
     }
@@ -277,7 +258,6 @@ impl Driver for IntelEthernetController {
         // By default we check by matching the irq.
         if irq.map(|irq| irq as u8).unwrap_or(u8::MIN) == self.irq.unwrap_or(u8::MAX) {
             self.driver.lock().inner.lock().handle_interrupt();
-            self.poll();
             true
         } else {
             false
@@ -307,10 +287,9 @@ impl NetworkDriver for IntelEthernetController {
     }
 
     fn send(&self, buf: &[u8]) -> KResult<usize> {
-        TxTokenIntel(self.driver.lock().inner.clone()).consume(buf.len(), |data| {
-            data.copy_from_slice(buf);
-            Ok(data.len())
-        })
+        let driver = self.driver.lock();
+        let ok = driver.inner.lock().send(buf);
+        ok.then_some(buf.len()).ok_or(Errno::EAGAIN)
     }
 
     fn poll(&self) {
@@ -323,47 +302,17 @@ impl NetworkDriver for IntelEthernetController {
         interface.poll(timestamp, driver.deref_mut(), &mut socket_set);
     }
 
-    fn connect(&self, addr: SocketAddr, socket_handle: SocketHandle) -> KResult<()> {
-        if let SocketAddr::V4(addr) = addr {
-            let mut interface = self.interface.lock();
-            let mut socket_set = SOCKET_SET.lock();
-            let socket = socket_set.get_mut::<TcpSocket>(socket_handle);
-            // Currently, we only support ipv4.
-            let temporary_port = get_free_port();
-            let remote_endpoint = IpEndpoint::new(
-                IpAddress::Ipv4(Ipv4Address::from_bytes(&addr.ip().octets())),
-                addr.port(),
-            );
-
-            match socket.connect(interface.context(), remote_endpoint, temporary_port) {
-                Ok(_) => {
-                    drop(socket_set);
-                    drop(interface);
-                    // do something.
-
-                    loop {
-                        self.poll();
-
-                        // Is connected?
-                        let mut socket_set = SOCKET_SET.lock();
-                        let socket = socket_set.get_mut::<TcpSocket>(socket_handle);
-                        match socket.state() {
-                            State::SynSent => continue,
-                            State::Established => break,
-                            _ => return Err(Errno::ECONNREFUSED),
-                        }
-                    }
-
-                    Ok(())
-                }
-                Err(err) => {
-                    kerror!("connection refused due to {:?}", err);
-                    Err(Errno::ECONNREFUSED)
-                }
-            }
-        } else {
-            Err(Errno::EINVAL)
-        }
+    fn connect(
+        &self,
+        addr: IpEndpoint,
+        local: IpListenEndpoint,
+        socket_handle: SocketHandle,
+    ) -> KResult<()> {
+        let mut interface = self.interface.lock();
+        let mut set = SOCKET_SET.lock();
+        set.get_mut::<TcpSocket>(socket_handle)
+            .connect(interface.context(), addr, local)
+            .map_err(|_| Errno::EADDRNOTAVAIL)
     }
 
     fn ip_addrs(&self) -> Vec<IpCidr> {

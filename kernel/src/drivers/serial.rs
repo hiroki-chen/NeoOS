@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 use uart_16550::SerialPort;
-use x86_64::instructions::{interrupts::without_interrupts, port::Port};
+use x86_64::instructions::port::Port;
 
 use crate::{fs::devfs::tty::TTY, function, ktrace, sync::mutex::SpinLockNoInterrupt as Mutex};
 
@@ -53,6 +53,9 @@ impl ComPort {
     pub fn new(addr: u16, uuid: &'static str) -> Self {
         let serial_port = Mutex::new(unsafe { SerialPort::new(addr) });
         serial_port.lock().init();
+        // Interrupt on the first byte instead of waiting for 14 bytes or
+        // the UART timeout. Bursts can still fill the FIFO.
+        unsafe { Port::<u8>::new(addr + 2).write(0x01) };
         Self {
             serial_port,
             addr,
@@ -69,19 +72,28 @@ impl Driver for ComPort {
     fn dispatch(&self, irq: Option<u64>) -> bool {
         ktrace!("serial::dispatch(): received IRQ {:#x?}", irq);
 
-        let read_byte = {
-            let read_byte = self.read();
-            // Convert '\r' to '\n'.
-            if read_byte == 0xd {
-                0xa
-            } else {
-                read_byte
+        // Drain the 16550 FIFO without spinning on an empty/stale IRQ.
+        // Bound work per interrupt even if the host keeps pasting.
+        let mut bytes = [0; 256];
+        let mut count = 0;
+        {
+            let _port = self.serial_port.lock();
+            let mut status = Port::<u8>::new(self.addr + 5);
+            let mut data = Port::<u8>::new(self.addr);
+            while count < bytes.len() {
+                let lsr = unsafe { status.read() };
+                if lsr == 0xff || lsr & 1 == 0 {
+                    break;
+                }
+                bytes[count] = unsafe { data.read() };
+                count += 1;
             }
-        };
-
-        // Send this key to the teleprinter device so that the application can read it.
-        TTY.write_byte(read_byte);
-
+        }
+        if self.addr == COM0_ADDR {
+            TTY.receive(&bytes[..count]);
+        } else {
+            TTY.receive_sizes(&bytes[..count]);
+        }
         true
     }
 
@@ -102,11 +114,12 @@ impl SerialDriver for ComPort {
     }
 
     fn write(&self, bytes: &[u8]) {
-        without_interrupts(|| {
-            for byte in bytes.iter() {
-                self.serial_port.lock().send(*byte);
-            }
-        });
+        // Shell line editors use BS to move left. SerialPort::send expands
+        // it to BS SPACE BS, erasing the character under the cursor.
+        let mut port = self.serial_port.lock();
+        for &byte in bytes {
+            port.send_raw(byte);
+        }
     }
 
     fn enable_irq(&self) {

@@ -8,122 +8,13 @@
 
 如果你在使用 Windows 或者 macOS，请使用虚拟机（VMware、VirtualBox）。
 
-> 注意： Windows 用户请避免使用 WSL2。使用 WSL2 需要在 WSL2 内部使用 qemu 模拟一个虚拟机出来，KVM 的虚拟化可能存在一些问题。**而且，我们需要使用 apfs 驱动，这需要 linux header，但是 wsl2 编译 linux header十分困难，甚至会失败。**
->
-## apfs
+## APFS 和虚拟化
 
-### APFS
+在 Ubuntu 上安装 `apfsprogs`，或运行下文的 `cargo x setup`。格式化工具通常叫 `mkapfs`，有些发行版还提供 `mkfs.apfs` 别名。用 `command -v mkapfs` 检查路径。
 
-先安装[APFS](https://github.com/linux-apfs/linux-apfs-rw).
+Linux 默认用 `mkapfs` 创建空卷，把启动文件打包为 ustar 归档放在 APFS 容器之后。首次原生 checkpoint 提交前，NeoOS 启动时先导入归档，再回放日志。提交后直接从 APFS 卷加载文件，只回放该次提交之后的日志。这个模式不需要在宿主机挂载 APFS。若要将启动文件直接写入卷，需要先配置可写 APFS 驱动，再执行 `NEOOS_APFS_MOUNT=1 cargo x image`。
 
-首先需要 clone 仓库
-
-```shell
-git clone https://github.com/linux-apfs/linux-apfs-rw
-```
-
-然后依次执行如下命令：
-
-```shell
-sudo apt-get install linux-headers-$(uname -r)
-make
-modprobe libcrc32c
-sudo insmod apfs.ko
-```
-
-然后，安装这个：[apfsprogs](https://github.com/linux-apfs/apfsprogs)
-
-先
-
-```sh
-git clone https://github.com/linux-apfs/apfsprogs
-```
-
-然后在这个项目之中
-
-```sh
-cd mkapfs
-```
-
-其中，需要把它原来的Makefile替换成如下：
-
-```makefile
-SRCS = btree.c dir.c mkapfs.c object.c spaceman.c super.c
-OBJS = $(SRCS:.c=.o)
-DEPS = $(SRCS:.c=.d)
-
-LIBDIR = ../lib
-LIBRARY = $(LIBDIR)/libapfs.a
-
-BINDIR = /bin
-MANDIR = /share/man/man8
-
-SPARSE_VERSION := $(shell sparse --version 2>/dev/null)
-
-override CFLAGS += -Wall -Wno-address-of-packed-member -fno-strict-aliasing -I$(CURDIR)/../include
-
-mkapfs: $(OBJS) $(LIBRARY)
- @echo '  Linking...'
- @$(CC) $(CFLAGS) $(LDFLAGS) -o mkapfs $(OBJS) $(LIBRARY)
- @echo '  Build complete'
-
-# Build the common libraries
-$(LIBRARY): FORCE
- @echo '  Building libraries...'
- @$(MAKE) -C $(LIBDIR) --silent --no-print-directory
- @echo '  Library build complete'
-FORCE:
-
-%.o: %.c
- @echo '  Compiling $<...'
- @$(CC) $(CFLAGS) -o $@ -MMD -MP -c $<
-ifdef SPARSE_VERSION
- @sparse $(CFLAGS) $<
-endif
-
--include $(DEPS)
-
-clean:
- rm -f $(OBJS) $(DEPS) mkapfs
-install:
- install -d $(BINDIR)
- install -t $(BINDIR) mkapfs
- ln -fs -T mkapfs $(BINDIR)/mkfs.apfs
- install -d $(MANDIR)
- install -m 644 -t $(MANDIR) mkapfs.8
- ln -fs -T mkapfs.8 $(MANDIR)/mkfs.apfs.8
-```
-
-**注意，由于不同的系统和编辑器的原因，直接复制可能会导致对齐问题，因此在复制后建议手动使用 tab 对齐。**
-
-然后进去执行：
-
-```sh
-sudo make
-```
-
-和
-
-```sh
-sudo make install
-```
-
-至此，驱动就装完了。
-
-### NOTICE
-
-注意，如果你采用的是 Vmware 虚拟机，在安装的时候需要进行如下设置：
-
-在 `虚拟机设置`->`处理器`->`虚拟化引擎`之中，勾选`虚拟化 Intel VT-x/EPT 或 AMD-V/RVI`，然后启动虚拟机，**这是必要的工作**。
-
-如果这一步导致了以下问题：
->此平台不支持虚拟化的 Intel VT-x/EPT。 不使用虚拟化的 Intel VT-x/EPT,是否继续？
-那么，可行的方式有如下几种：
-* 首先需要确认 任务管理器——性能——虚拟化，为已启用。如果没有启用，需要进入BIOS自行启用。
-* win10专业版：控制面板——程序——打开或关闭 Windows 功能，取消勾选 Hyper-V，确定禁用Hyper-V服务。之后重启电脑。
-* 如果没有 Hyper-V，那么最有效的办法是：打开Windows安全中心>设备安全性>内核隔离，确保“DMA”已关闭，然后重启。
-
-**注意！ WINDOWS 用户必须点击 `重启` 而不是 关机再开机 或其他替代方式！**
+Linux 默认用 KVM 启动 4 个虚拟 CPU。没有 KVM 时可加 `--tcg` 使用单核软件模拟。可在虚拟机中用 `nproc`、`nproc --all` 和 `cat /sys/devices/system/cpu/online` 查看 CPU 数和编号。
 
 ## 安装 Rust 工具链
 
@@ -160,39 +51,58 @@ registry = "git://mirrors.ustc.edu.cn/crates.io-index"
 因为我们需要用到一些不稳定的特性，而我们默认安装的 Rust 工具链是 stable channel 的，所以我们需要安装 nightly 版本。这很简单，在你正确安装了 Rust 之后，执行如下命令。
 
 ```shell
-nightly=$(cat ./rust-toolchain)
-rustup component add rust-src llvm-tools-preview --toolchain ${nightly}-x86_64-unknown-linux-gnu
-cargo install --git https://github.com/rcore-os/rcore-fs.git --rev 7f5eeac --force rcore-fs-fuse
-cargo install cargo-binutils
+# 在仓库根目录执行，rustup 根据 rust-toolchain.toml 安装工具链及组件
+rustc --version
 ```
 
-我们的仓库指定了一个 nightly 的版本，请不要随便修改版本，可能会出现一些奇怪的兼容问题。当然我们会尽可能将版本更新到最新的。
+引导程序使用 `x86_64-unknown-uefi`，内核和 Rust 示例使用 Rust 自带的 `x86_64-unknown-none` 目标。调试版内核符号在 `target/x86_64-unknown-none/debug/kernel`。
+
+如果以前运行过旧版 x.py，请用 `rustup show active-toolchain` 检查当前目录。如果该目录仍然覆盖了仓库指定的版本，可在仓库根目录执行 `rustup override unset`。
 
 ## 安装必备的软件包
 
-我们假设你使用的操作系统是 Ubuntu。执行如下命令。
-
-```shell
-sudo apt install -y qemu-system qemu-kvm build-essential ovmf git \
-     libvirt-daemon-system libvirt-clients bridge-utils musl-tools nasm
-```
-
-> 提示：我们的仓库根目录下提供了一个一键安装（Rust 和 软件包）的脚本。用 Python 执行即可。
->
-> ```shell
-> python3 x.py
-> ```
-
-## Build NeoOS
-
-现阶段的 NeoOS 还存在一些小问题，因此 build 的过程如下：
+在仓库根目录运行 `xtask`。简写为 `cargo x`。第一条命令只检查依赖，第二条预览安装命令，第三条实际安装。
 
 ```sh
-make run
+cargo xtask setup --check
+cargo x setup --dry-run
+cargo x setup
 ```
 
-如果看到出现 logo 了，就进入成功了。
+Ubuntu 上使用 apt 安装系统包。也可以执行 `cargo x setup --fs sfs`，安装用于制作 SFS 镜像的工具。
 
-最后退出系统：
+## 构建和运行 NeoOS
 
-和退出qemu一样，先按 ctrl + a，然后输入字母 "x"，就能正常退出了。
+```sh
+cargo kcheck
+cargo kbuild
+cargo krun --release
+```
+
+`cargo kbuild` 对应 `cargo xtask build`，会在 `test/esp/efi/boot` 生成 `bootx64.efi`、`kernel.img` 和 `boot.cfg`。示例默认下载静态 BusyBox，如果已有 x86_64 静态版本，可以在运行前设置 `BUSYBOX` 环境变量。
+
+`cargo krun` 和 `cargo kdebug` 每次都会编译内核，默认复用 `test/disk.img`。只有找不到镜像时才会新建。加上 `--reuse-disk` 后，如果找不到镜像就会报错。使用 SFS 时可以指定 `--fs sfs --disk sfs.img`，与 APFS 分开保存。
+
+**`cargo x image` 会替换目标镜像，清掉其中的修改。** 需要新版示例程序时，可以用 `cargo krun --release --disk samples-v2.img` 新建另一块磁盘。以后使用同一个工作目录和镜像名就能继续上次的工作。备份前请先退出 QEMU，再复制整个 QCOW2 文件。`disk.img.backup` 只包含初始内容。
+
+默认 APFS 镜像在末尾预留 1 GiB 存放重做日志。旧版 Linux xtask 镜像如果带有 `NEOTAR01` 启动归档且归档后恰好预留 1 GiB，也能直接复用。升级前建议在 QEMU 停止后备份当前 `disk.img`，首次原生提交后旧内核无法回放新版日志。
+
+在虚拟机里执行 `echo hello > /note` 和 `sync`，退出后用原命令再次启动，运行 `cat /note` 就能验证。每条修改先写入日志并刷盘。有待提交的修改时，`sync`、`fsync` 和 `fdatasync` 会尝试写入原生 APFS checkpoint。日志达到 75% 后，下一次修改也会触发尝试。内核写完新一代文件和元数据，刷盘并发布新的容器超级块，再次刷盘后才复用旧日志空间。宿主机上的 APFS 工具可以看到最近一次原生提交。回收日志不会缩小 QCOW2 文件。
+
+目前原生写入支持 Linux xtask 默认的 400 MiB、4 KiB 块的单卷 `mkapfs` 布局。两块区域交替保存整卷，每代约 159 MiB，包含元数据，稀疏文件按完整大小计算。已删除的文件仍被打开时，关闭后再次执行 `sync` 即可尝试回收。卷布局不兼容、文件名大小写折叠冲突或容量超限时，系统保留日志，写满会返回 `ENOSPC`。普通 APFS 镜像若没有预留区，修改仅保留在内存中。可在工作目录的 `kernel.log` 中查找 `NeoOS journal replayed` 和 `APFS checkpoint`。
+
+用 `free -h` 查看物理页分配器管理的内存。总量扣除了固件和引导保留区，可用量按空闲页计算。当前没有交换区和可回收缓存。用 `df -h /` 查看根卷，`df -a` 还会列出虚拟文件系统。APFS 的可用量扣除了另一代 checkpoint 所需空间，因此总量减去已用量会大于可用量。文件数据包含待提交的修改，元数据暂按最近一次提交计算。`df -i` 按每个可用块一个 inode 估算剩余数量。
+
+Linux 默认使用 KVM 和 QEMU 用户态网络。普通用户可以运行以下命令，复用已经生成的镜像。
+
+```sh
+cargo krun --release --reuse-disk
+cargo krun --release --reuse-disk --tcg
+cargo krun --release --reuse-disk --forward 18080:8080
+```
+
+第三条命令把宿主机的 `127.0.0.1:18080` 转发到虚拟机的 `192.168.179.233:8080`。如果需要使用预先配置并授权的 `tap0`，显式加 `--tap`。完全关闭网络用 `--no-net`。调试时用 `cargo kdebug --reuse-disk`，根据终端提示连接 GDB。
+
+终端通过 COM1 交互，内核日志写入工作目录的 `kernel.log`，QEMU 设备诊断写入 `qemu.log`。未配置 TPM 时，OVMF 在引导程序运行之前可能会探测 `0xFED40000` 附近的地址。QEMU 启动错误仍会在终端显示。在宿主机运行 `tail -f test/kernel.log` 可以跟踪日志。在虚拟机里用 `stty size` 查看行列数。Ctrl+A/E 跳到行首或行尾，Ctrl+U 清行，Ctrl+W 删词，Ctrl+L 清屏。Ctrl+C 中断前台任务，Ctrl+Z 暂停，`jobs`、`bg`、`fg` 管理任务，空行按 Ctrl+D 发送 EOF。
+
+使用 `cargo xtask --help` 查看所有任务。退出 QEMU 时先按 **Ctrl+]**，松开后按 **x**。切换到 QEMU 监视器用 Ctrl+] 再按 c。

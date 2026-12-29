@@ -1,35 +1,31 @@
 //! Teletypewriter. TTY is a virtual terminal that provides a text-based interface for interacting with the system.
 
-use core::{
-    any::Any,
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
-};
+use core::{any::Any, future::Future, pin::Pin, time::Duration};
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use bitflags::bitflags;
 use lazy_static::lazy_static;
 use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, Timespec};
-use spin::RwLock;
 
 use crate::{
-    function, kerror, print,
-    process::{
-        event::{Event, EventBus},
-        search_by_group_id,
-    },
-    signal::{send_signal, SigInfo, Signal},
+    arch::{interrupt::timer::tick_microsecond, io::write_serial},
+    error::{Errno, KResult},
+    process::scheduler::wait_for_interrupt,
+    process::{search_by_group_id, thread::current},
+    signal::{send_signal, SigInfo, Signal, SIG_IGN},
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
 lazy_static! {
     pub static ref TTY: Arc<TtyInode> = Arc::new(TtyInode::new());
-    static ref WINSIZE: RwLock<Winsize> = RwLock::new(Winsize::default());
 }
 
 const TCGETS: u32 = 0x5401;
 const TCSETS: u32 = 0x5402;
+const TCSETSW: u32 = 0x5403;
+const TCSETSF: u32 = 0x5404;
+const VINTR: usize = 0;
+const TIOCSWINSZ: u32 = 0x5414;
 const TIOCGWINSZ: u32 = 0x5413;
 const TIOCGPGRP: u32 = 0x540f;
 const TIOCSPGRP: u32 = 0x5410;
@@ -40,22 +36,22 @@ bitflags! {
     /// <https://elixir.bootlin.com/linux/v6.2/source/include/uapi/asm-generic/termbits.h#L166>
     #[derive(Default)]
     pub struct LocalModes: u32 {
-        const ISIG = 0000001;
-        const ICANON = 0000002;
-        const XCASE = 0000004;
-        const ECHO = 0000010;
-        const ECHOE = 0000020;
-        const ECHOK = 0000040;
-        const ECHONL = 0000100;
-        const NOFLSH = 0000200;
-        const TOSTOP = 0000400;
-        const ECHOCTL = 0001000;
-        const ECHOPRT = 0002000;
-        const ECHOKE = 0004000;
-        const FLUSHO = 0010000;
-        const PENDIN = 0040000;
-        const IEXTEN = 0100000;
-        const EXTPROC = 0200000;
+        const ISIG = 0o000001;
+        const ICANON = 0o000002;
+        const XCASE = 0o000004;
+        const ECHO = 0o000010;
+        const ECHOE = 0o000020;
+        const ECHOK = 0o000040;
+        const ECHONL = 0o000100;
+        const NOFLSH = 0o000200;
+        const TOSTOP = 0o000400;
+        const ECHOCTL = 0o001000;
+        const ECHOPRT = 0o002000;
+        const ECHOKE = 0o004000;
+        const FLUSHO = 0o010000;
+        const PENDIN = 0o040000;
+        const IEXTEN = 0o100000;
+        const EXTPROC = 0o200000;
     }
 
     /// <https://elixir.bootlin.com/linux/v6.2/source/include/uapi/asm-generic/termbits.h#L64>
@@ -149,117 +145,490 @@ bitflags! {
     }
 }
 
-const CONTROL_BYTES: &[u8; 4] = &[0o3, 0o31, 0o32, 0o34];
+// Linux indices into c_cc, including noncanonical read parameters.
+const VQUIT: usize = 1;
+const VERASE: usize = 2;
+const VKILL: usize = 3;
+const VEOF: usize = 4;
+const VTIME: usize = 5;
+const VMIN: usize = 6;
+const VSUSP: usize = 10;
+const VEOL: usize = 11;
+const VREPRINT: usize = 12;
+const VWERASE: usize = 14;
+const VLNEXT: usize = 15;
+const VEOL2: usize = 16;
 
-struct Serial<'ctx> {
-    inner: &'ctx TtyInode,
+const MAX_CANON: usize = 4096;
+const MAX_INPUT: usize = 65536;
+
+#[derive(Default)]
+struct Input {
+    termios: Termios,
+    foreground: u64,
+    size: Winsize,
+    resize: [u8; 10],
+    resize_pos: usize,
+    requested_size: bool,
+    // Completed canonical records share the byte queue with raw input.
+    // A zero-length record represents an EOF at the start of a line.
+    bytes: VecDeque<u8>,
+    records: VecDeque<usize>,
+    editing: Vec<u8>,
+    quoted: bool,
+    echo: Vec<u8>,
+    signals: VecDeque<(u64, Signal)>,
 }
 
-impl<'ctx> Future for Serial<'ctx> {
-    type Output = rcore_fs::vfs::Result<PollStatus>;
+impl Input {
+    fn modes(&self) -> LocalModes {
+        LocalModes::from_bits_truncate(self.termios.c_lflag)
+    }
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.inner.buf_available() {
-            true => Poll::Ready(self.inner.poll()),
-            false => {
-                let waker = cx.waker().clone();
-                self.inner.eventbus.lock().subscribe(Box::new(move |_| {
-                    waker.wake_by_ref();
-                    true
-                }));
+    fn flush(&mut self) {
+        self.bytes.clear();
+        self.records.clear();
+        self.editing.clear();
+        self.quoted = false;
+    }
 
-                Poll::Pending
+    fn configure(&mut self, next: Termios, flush: bool) {
+        let old_canon = self.modes().contains(LocalModes::ICANON);
+        self.termios = next;
+        if flush {
+            self.flush();
+        } else if old_canon != self.modes().contains(LocalModes::ICANON) {
+            self.quoted = false;
+            self.records.clear();
+            if old_canon {
+                self.bytes.extend(self.editing.drain(..));
+            } else if !self.bytes.is_empty() {
+                // Bytes that were already readable stay readable after tcsetattr.
+                self.records.push_back(self.bytes.len());
             }
         }
     }
+
+    fn signal(&mut self, signal: Signal) {
+        let pending = (self.foreground, signal);
+        if self.foreground != 0 && !self.signals.contains(&pending) {
+            self.signals.push_back(pending);
+        }
+    }
+
+    fn set_size(&mut self, size: Winsize) {
+        if self.size != size {
+            self.size = size;
+            self.signal(Signal::SIGWINCH);
+        }
+    }
+
+    fn echo_byte(&mut self, ch: u8) {
+        let local = self.modes();
+        if !local.contains(LocalModes::ECHO)
+            && !(ch == b'\n' && local.contains(LocalModes::ECHONL | LocalModes::ICANON))
+        {
+            return;
+        }
+        if ch == b'\n' && self.termios.crlf() {
+            self.echo.push(b'\r');
+        }
+        if ch.is_ascii_control()
+            && !matches!(ch, b'\n' | b'\t')
+            && local.contains(LocalModes::ECHOCTL)
+        {
+            self.echo.extend([b'^', ch ^ 0x40]);
+        } else {
+            self.echo.push(ch);
+        }
+    }
+
+    fn erase(&mut self, visible: bool) {
+        let Some(mut ch) = self.editing.pop() else {
+            return;
+        };
+        if self.termios.c_iflag & InputModes::IUTF8.bits() != 0 {
+            while ch & 0xc0 == 0x80 {
+                let Some(next) = self.editing.pop() else {
+                    break;
+                };
+                ch = next;
+            }
+        }
+        if visible {
+            let width = if ch == b'\t' {
+                let col = self.editing.iter().fold(0usize, |col, &c| {
+                    if c == b'\t' {
+                        (col + 8) & !7
+                    } else {
+                        col + usize::from(c & 0xc0 != 0x80)
+                    }
+                });
+                8 - col % 8
+            } else if ch.is_ascii_control() && self.modes().contains(LocalModes::ECHOCTL) {
+                2
+            } else {
+                1
+            };
+            for _ in 0..width {
+                self.echo.extend_from_slice(b"\x08 \x08");
+            }
+        }
+    }
+
+    fn receive(&mut self, mut ch: u8) {
+        let flags = InputModes::from_bits_truncate(self.termios.c_iflag);
+        if flags.contains(InputModes::ISTRIP) {
+            ch &= 0x7f;
+        }
+        let local = self.modes();
+        let canon = local.contains(LocalModes::ICANON);
+        let ext = local.contains(LocalModes::IEXTEN);
+        let quoted = core::mem::take(&mut self.quoted);
+        if !quoted {
+            match ch {
+                b'\r' if flags.contains(InputModes::IGNCR) => return,
+                b'\r' if flags.contains(InputModes::ICRNL) => ch = b'\n',
+                b'\n' if flags.contains(InputModes::INLCR) => ch = b'\r',
+                _ => (),
+            }
+        }
+        let cc = self.termios.c_cc;
+        let key = |i: usize| !quoted && ch != 0 && ch == cc[i];
+        if local.contains(LocalModes::ISIG) {
+            let signal = if key(VINTR) {
+                Some(Signal::SIGINT)
+            } else if key(VQUIT) {
+                Some(Signal::SIGQUIT)
+            } else if key(VSUSP) {
+                Some(Signal::SIGTSTP)
+            } else {
+                None
+            };
+            if let Some(signal) = signal {
+                if !local.contains(LocalModes::NOFLSH) {
+                    self.flush();
+                }
+                self.echo_byte(ch);
+                if local.contains(LocalModes::ECHO) {
+                    self.echo_byte(b'\n');
+                }
+                self.signal(signal);
+                return;
+            }
+        }
+        if self.bytes.len() + self.records.len() >= MAX_INPUT {
+            return;
+        }
+        if !canon {
+            self.echo_byte(ch);
+            self.bytes.push_back(ch);
+            return;
+        }
+        if ext && key(VLNEXT) {
+            self.quoted = true;
+            if local.contains(LocalModes::ECHO | LocalModes::ECHOCTL) {
+                self.echo.extend_from_slice(b"^\x08");
+            }
+            return;
+        }
+        if key(VERASE) || key(VKILL) || (ext && key(VWERASE)) {
+            let visible = local.contains(LocalModes::ECHO | LocalModes::ECHOE)
+                && (!key(VKILL) || local.contains(LocalModes::ECHOKE));
+            if key(VKILL) {
+                while !self.editing.is_empty() {
+                    self.erase(visible);
+                }
+            } else if key(VWERASE) && ext {
+                while self.editing.last().is_some_and(u8::is_ascii_whitespace) {
+                    self.erase(visible);
+                }
+                while self
+                    .editing
+                    .last()
+                    .is_some_and(|c| !c.is_ascii_whitespace())
+                {
+                    self.erase(visible);
+                }
+            } else {
+                self.erase(visible);
+            }
+            if !visible && local.contains(LocalModes::ECHO) {
+                self.echo_byte(ch);
+                if key(VKILL) && local.contains(LocalModes::ECHOK) {
+                    self.echo_byte(b'\n');
+                }
+            }
+            return;
+        }
+        if ext && key(VREPRINT) {
+            if local.contains(LocalModes::ECHO) {
+                self.echo_byte(ch);
+                self.echo_byte(b'\n');
+                for i in 0..self.editing.len() {
+                    self.echo_byte(self.editing[i]);
+                }
+            }
+            return;
+        }
+        let end = (!quoted && ch == b'\n') || key(VEOL) || (ext && key(VEOL2));
+        if !key(VEOF) && (end || self.editing.len() < MAX_CANON - 1) {
+            self.echo_byte(ch);
+            self.editing.push(ch);
+        }
+        if end || key(VEOF) {
+            self.records.push_back(self.editing.len());
+            self.bytes.extend(self.editing.drain(..));
+        }
+    }
+
+    fn readable(&self) -> bool {
+        if self.modes().contains(LocalModes::ICANON) {
+            !self.records.is_empty()
+        } else {
+            let cc = self.termios.c_cc;
+            let threshold = if cc[VTIME] == 0 { cc[VMIN].max(1) } else { 1 };
+            self.bytes.len() >= threshold as usize
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8], nonblock: bool, timer: &mut ReadTimer) -> Option<usize> {
+        if buf.is_empty() {
+            return Some(0);
+        }
+        let count = if self.modes().contains(LocalModes::ICANON) {
+            let line = self.records.front_mut()?;
+            let count = (*line).min(buf.len());
+            *line -= count;
+            if *line == 0 {
+                self.records.pop_front();
+            }
+            count
+        } else {
+            let cc = self.termios.c_cc;
+            let count = buf.len().min(self.bytes.len());
+            let min = buf.len().min(cc[VMIN] as usize);
+            let timeout = cc[VTIME];
+            if nonblock {
+                if count == 0 && (min != 0 || timeout != 0) {
+                    return None;
+                }
+            } else if count < min || (count == 0 && timeout != 0) {
+                // VMIN=0 starts the timer on entry. VMIN>0 waits indefinitely
+                // for the first byte, then restarts the inter-byte timer.
+                if timeout == 0 || (min > 0 && count == 0) {
+                    timer.deadline = None;
+                    return None;
+                }
+                let now = tick_microsecond();
+                if timer.deadline.is_none() || timer.count != count {
+                    timer.count = count;
+                    timer.deadline = Some(now + Duration::from_millis(timeout as u64 * 100));
+                }
+                if Some(now) < timer.deadline {
+                    return None;
+                }
+            }
+            count
+        };
+        for dst in &mut buf[..count] {
+            *dst = self.bytes.pop_front().unwrap();
+        }
+        Some(count)
+    }
 }
 
-/// The TTY inode located under `/dev`. It should be lazily initialized after the filesystem is up.
-/// The file /dev/tty is a character file with major number 5 and minor number 0, usually of mode 0666 and
-/// owner.group root.tty. It is a synonym for the controlling terminal of a process, if any.
+#[derive(Default)]
+struct ReadTimer {
+    deadline: Option<Duration>,
+    count: usize,
+}
+
 pub struct TtyInode {
-    /// The process pid thatcurrently occupies the tty.
-    fg_pid: RwLock<usize>,
-    buffer: Mutex<VecDeque<u8>>,
-    eventbus: Mutex<EventBus>,
-    termios: RwLock<Termios>,
+    input: Mutex<Input>,
 }
 
 impl TtyInode {
     pub fn new() -> Self {
         Self {
-            fg_pid: RwLock::new(0),
-            buffer: Mutex::new(VecDeque::new()),
-            eventbus: Mutex::new(EventBus::default()),
-            termios: RwLock::new(Termios::new()),
+            input: Mutex::new(Input::default()),
         }
     }
 
-    pub fn get_fd_pid(&self) -> usize {
-        *self.fg_pid.read()
+    pub fn set_foreground(&self, pgid: u64) {
+        self.input.lock().foreground = pgid;
     }
-
-    pub fn buf_available(&self) -> bool {
-        !self.buffer.lock().is_empty()
+    pub fn foreground(&self) -> u64 {
+        self.input.lock().foreground
     }
-
-    pub fn read_byte(&self) -> u8 {
-        let mut buf = self.buffer.lock();
-        let byte = buf.pop_front().unwrap();
-
-        if buf.is_empty() {
-            self.eventbus.lock().clear(Event::READABLE);
+    pub fn validate_ioctl(&self, cmd: u32, addr: u64) -> KResult<()> {
+        use core::mem::size_of;
+        let len = match cmd {
+            TCGETS | TCSETS | TCSETSW | TCSETSF => size_of::<Termios>(),
+            TIOCGWINSZ | TIOCSWINSZ => size_of::<Winsize>(),
+            TIOCGPGRP | TIOCSPGRP => size_of::<i32>(),
+            _ => return Err(Errno::ENOTTY),
+        };
+        if addr == 0 || addr.checked_add(len as u64).is_none() {
+            return Err(Errno::EFAULT);
         }
-        byte
-    }
-
-    pub fn write_byte(&self, byte: u8) {
-        // Resort to ioctl?
-        let local_modes = LocalModes::from_bits_truncate(self.termios.read().c_lflag);
-        if local_modes.contains(LocalModes::ISIG) && CONTROL_BYTES.contains(&byte) {
-            // Send signal to foreground process!
-            let foreground_processes = search_by_group_id(self.get_fd_pid() as _);
-            foreground_processes.into_iter().for_each(|proc| {
-                send_signal(
-                    proc,
-                    -1,
-                    SigInfo {
-                        signo: Signal::SIGINT as _,
-                        code: 128,
-                        errno: 0,
-                        sifields: Default::default(),
-                    },
-                );
-            });
+        let thread = current()?;
+        let vm = thread.vm.lock();
+        if matches!(cmd, TCGETS | TIOCGWINSZ | TIOCGPGRP) {
+            vm.get_mut_slice::<u8>(addr, len)
+                .map_err(|_| Errno::EFAULT)?;
         } else {
-            self.buffer.lock().push_back(byte);
-            self.eventbus.lock().set(Event::READABLE);
+            vm.get_slice::<u8>(addr, len).map_err(|_| Errno::EFAULT)?;
+        }
+        Ok(())
+    }
+
+    /// A background task must stop on input, and optionally on output.
+    /// Terminal-setting ioctls have the same rules as writes with TOSTOP.
+    pub async fn check_job(&self, read: bool, ioctl: Option<u32>) -> KResult<()> {
+        if let Some(cmd) = ioctl {
+            if !matches!(cmd, TCSETS | TCSETSW | TCSETSF | TIOCSPGRP | TIOCSWINSZ) {
+                return Ok(());
+            }
+        } else if !read && !self.input.lock().modes().contains(LocalModes::TOSTOP) {
+            return Ok(());
+        }
+        let thread = current()?;
+        let sig = if read {
+            Signal::SIGTTIN
+        } else {
+            Signal::SIGTTOU
+        };
+        loop {
+            let (group, ignored) = {
+                let process = thread.parent.lock();
+                (
+                    process.process_group_id,
+                    process.actions[sig as usize].sa_handler == SIG_IGN,
+                )
+            };
+            if group == self.foreground() {
+                return Ok(());
+            }
+            if ignored || thread.inner.lock().sigmask.contains(sig as usize) {
+                return if read { Err(Errno::EIO) } else { Ok(()) };
+            }
+            for process in search_by_group_id(group) {
+                send_signal(process, -1, SigInfo::new(sig as i32, 128));
+            }
+            // Let the syscall wrapper park the interrupted job. Recheck
+            // foreground ownership when SIGCONT wakes it.
+            wait_for_interrupt().await;
+        }
+    }
+
+    pub fn receive(&self, bytes: &[u8]) {
+        let mut input = self.input.lock();
+        for &ch in bytes {
+            input.receive(ch);
+        }
+    }
+
+    // COM2 carries fixed-size little-endian winsize frames from xtask.
+    pub fn receive_sizes(&self, bytes: &[u8]) {
+        let mut input = self.input.lock();
+        for &ch in bytes {
+            let pos = input.resize_pos;
+            if pos < 2 && ch != b"WS"[pos] {
+                input.resize_pos = usize::from(ch == b'W');
+                continue;
+            }
+            input.resize[pos] = ch;
+            input.resize_pos += 1;
+            if input.resize_pos == input.resize.len() {
+                input.resize_pos = 0;
+                let field = |i| u16::from_le_bytes([input.resize[i], input.resize[i + 1]]);
+                let size = Winsize {
+                    ws_row: field(2),
+                    ws_col: field(4),
+                    ws_xpixel: field(6),
+                    ws_ypixel: field(8),
+                };
+                if size.ws_row != 0 && size.ws_col != 0 {
+                    input.set_size(size);
+                }
+            }
+        }
+    }
+
+    // No printing or process table locks in the hardware interrupt path.
+    pub fn service(&self) {
+        let mut input = self.input.lock();
+        if !input.requested_size {
+            input.requested_size = true;
+            drop(input);
+            write_serial(1, b"\x05");
+            input = self.input.lock();
+        }
+        if input.echo.is_empty() && input.signals.is_empty() {
+            return;
+        }
+        let echo = core::mem::take(&mut input.echo);
+        let signals = core::mem::take(&mut input.signals);
+        drop(input);
+        if !echo.is_empty() {
+            write_serial(0, &echo);
+        }
+        for (group, signal) in signals {
+            for process in search_by_group_id(group) {
+                send_signal(process, -1, SigInfo::new(signal as i32, 128));
+            }
+        }
+    }
+
+    pub async fn read(&self, buf: &mut [u8], nonblock: bool) -> KResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut timer = ReadTimer::default();
+        loop {
+            self.check_job(true, None).await?;
+            // Finish echoing a complete line before returning it to cat.
+            let (n, echo) = {
+                let mut input = self.input.lock();
+                (
+                    input.read(buf, nonblock, &mut timer),
+                    core::mem::take(&mut input.echo),
+                )
+            };
+            if !echo.is_empty() {
+                write_serial(0, &echo);
+            }
+            if let Some(n) = n {
+                return Ok(n);
+            }
+            if nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            wait_for_interrupt().await;
         }
     }
 }
 
 impl INode for TtyInode {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> rcore_fs::vfs::Result<usize> {
-        match self.buf_available() {
-            true => {
-                if buf.is_empty() {
-                    kerror!("cannot input an empty buffer.");
-                    return Err(FsError::InvalidParam);
-                }
-
-                buf[0] = self.read_byte();
-                Ok(1)
-            }
-            false => Err(FsError::Again),
-        }
+    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> rcore_fs::vfs::Result<usize> {
+        self.input
+            .lock()
+            .read(buf, true, &mut ReadTimer::default())
+            .ok_or(FsError::Again)
     }
 
     fn io_control(&self, cmd: u32, data: usize) -> rcore_fs::vfs::Result<usize> {
         match cmd {
+            TIOCSWINSZ => {
+                let size = unsafe { (data as *const Winsize).read_unaligned() };
+                self.input.lock().set_size(size);
+                Ok(0)
+            }
             TIOCGWINSZ => {
                 let ptr = data as *mut Winsize;
                 unsafe {
-                    ptr.write(WINSIZE.read().clone());
+                    ptr.write_unaligned(self.input.lock().size);
                 }
 
                 Ok(0)
@@ -268,22 +637,24 @@ impl INode for TtyInode {
             TCGETS => {
                 let ptr = data as *mut Termios;
                 unsafe {
-                    ptr.write(self.termios.read().clone());
+                    ptr.write_unaligned(self.input.lock().termios.clone());
                 }
 
                 Ok(0)
             }
 
-            TCSETS => {
-                let termios = unsafe { (data as *const Termios).read() };
-                *self.termios.write() = termios;
-
+            TCSETS | TCSETSW | TCSETSF => {
+                let termios = unsafe { (data as *const Termios).read_unaligned() };
+                self.input.lock().configure(termios, cmd == TCSETSF);
                 Ok(0)
             }
 
             TIOCSPGRP => {
-                let pid = unsafe { (data as *const i32).read() };
-                *self.fg_pid.write() = pid as _;
+                let pid = unsafe { (data as *const i32).read_unaligned() };
+                if pid <= 0 || search_by_group_id(pid as u64).is_empty() {
+                    return Err(FsError::InvalidParam);
+                }
+                self.set_foreground(pid as u64);
 
                 Ok(0)
             }
@@ -291,7 +662,7 @@ impl INode for TtyInode {
             TIOCGPGRP => {
                 let ptr = data as *mut i32;
                 unsafe {
-                    ptr.write(*self.fg_pid.read() as i32);
+                    ptr.write_unaligned(self.input.lock().foreground as i32);
                 }
 
                 Ok(0)
@@ -301,14 +672,24 @@ impl INode for TtyInode {
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> rcore_fs::vfs::Result<usize> {
-        let utf_str = unsafe { core::str::from_utf8_unchecked(buf) };
-        print!("{}", utf_str);
+        if self.input.lock().termios.crlf() && buf.contains(&b'\n') {
+            let mut output = Vec::with_capacity(buf.len());
+            for &byte in buf {
+                if byte == b'\n' {
+                    output.push(b'\r');
+                }
+                output.push(byte);
+            }
+            write_serial(0, &output);
+        } else {
+            write_serial(0, buf);
+        }
         Ok(buf.len())
     }
 
     fn poll(&self) -> rcore_fs::vfs::Result<PollStatus> {
         Ok(PollStatus {
-            read: self.buf_available(),
+            read: self.input.lock().readable(),
             write: true,
             error: false,
         })
@@ -345,7 +726,12 @@ impl INode for TtyInode {
     fn async_poll<'ctx>(
         &'ctx self,
     ) -> Pin<Box<dyn Future<Output = rcore_fs::vfs::Result<PollStatus>> + Send + Sync + 'ctx>> {
-        Box::pin(Serial { inner: self })
+        Box::pin(async move {
+            while !self.input.lock().readable() {
+                wait_for_interrupt().await;
+            }
+            self.poll()
+        })
     }
 }
 
@@ -363,11 +749,9 @@ pub struct Termios {
     pub c_lflag: u32,   /* local modes */
     pub c_line: u8,     /* line discipline */
     pub c_cc: [u8; 19], /* special characters */
-    pub c_ispeed: u32,  /* input speed */
-    pub c_ospeed: u32,  /* output speed */
 }
 
-#[derive(Clone, Debug, Copy)]
+#[derive(Clone, Debug, Copy, PartialEq, Eq)]
 #[repr(C)]
 struct Winsize {
     pub ws_row: u16,
@@ -379,19 +763,23 @@ struct Winsize {
 impl Default for Winsize {
     fn default() -> Self {
         Self {
-            ws_row: 400,
-            ws_col: 200,
-            ws_xpixel: 100,
-            ws_ypixel: 100,
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
         }
     }
 }
 
 impl Termios {
+    fn crlf(&self) -> bool {
+        OutputModes::from_bits_truncate(self.c_oflag)
+            .contains(OutputModes::OPOST | OutputModes::ONLCR)
+    }
+
     pub fn new() -> Self {
         Self {
             c_iflag: (InputModes::IMAXBEL
-                | InputModes::IUCLC
                 | InputModes::IUTF8
                 | InputModes::BRKINT
                 | InputModes::ICRNL
@@ -401,6 +789,7 @@ impl Termios {
             c_cflag: (ControlModes::HUPCL | ControlModes::CREAD | ControlModes::CSIZE).bits()
                 | 0x0000000f,
             c_lflag: (LocalModes::IEXTEN
+                | LocalModes::ECHO
                 | LocalModes::ECHOCTL
                 | LocalModes::ECHOKE
                 | LocalModes::ECHOE
@@ -425,11 +814,8 @@ impl Termios {
             //      INIT_C_CC_VDSUSP_EXTRA
             //      [VMIN] = 1 }
             c_cc: [
-                3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 255, 18, 15, 23, 22, 255, 0, 0,
+                3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0,
             ],
-            // baud speed: 38400.
-            c_ispeed: 38400,
-            c_ospeed: 38400,
         }
     }
 }

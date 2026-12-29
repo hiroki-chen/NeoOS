@@ -6,18 +6,18 @@
 
 use core::sync::atomic::AtomicU64;
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc};
 use bitflags::bitflags;
 use lazy_static::lazy_static;
-use rcore_fs::vfs::INode;
+use rcore_fs::vfs::{FileSystem, FileType, FsError, INode};
 use rcore_fs_mountfs::MountFS;
 
-use crate::{
-    drivers::{block::BlockDriverWrapper, BLOCK_DRIVERS},
-    error::KResult,
-    fs::{devfs::DEV_FS, proc::PROC_FS},
-};
+use crate::drivers::{block::BlockDriverWrapper, BLOCK_DRIVERS};
+#[cfg(feature = "apfs")]
+use crate::error::KResult;
 
+#[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
+mod boot_archive;
 pub mod devfs;
 pub mod epoll;
 pub mod file;
@@ -51,7 +51,7 @@ pub const MAXIMUM_FOLLOW: usize = 0x4;
 
 #[cfg(feature = "apfs")]
 // A debugging implementation.
-impl apfs::Device for Vec<u8> {
+impl apfs::Device for alloc::vec::Vec<u8> {
     fn read_buf_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
         buf.copy_from_slice(&self[offset..offset + buf.len()]);
         Ok(buf.len())
@@ -68,37 +68,66 @@ impl apfs::Device for Vec<u8> {
 
 #[cfg(feature = "mount_sfs")]
 lazy_static! {
-    use rcore_fs_mountfs::MountFS;
-
-    use crate::fs::sfs::SimpleFileSystem;
     /// Mounts the simple filesystem and returns a root inode.
     pub static ref ROOT_INODE: Arc<dyn INode> = {
-        let device = Arc::new( BlockDriverWrapper(BLOCK_DRIVERS.read().iter().next().unwrap().clone()));
-        let sfs = SimpleFileSystem::open(device).expect("failed to open SFS");
-        let rootfs = MountFS::new(sfs);
-        let root = rootfs.root_inode();
-
-        root
+        let device = Arc::new(BlockDriverWrapper::new(
+            BLOCK_DRIVERS.read().iter().next().unwrap().clone(),
+        ));
+        let sfs = sfs::SimpleFileSystem::open(device).expect("failed to open SFS");
+        mount_root(sfs, "sfs", true)
     };
 }
 
 #[cfg(feature = "mount_apfs")]
 lazy_static! {
     pub static ref ROOT_INODE: Arc<dyn INode> = {
-        let device = Arc::new(BlockDriverWrapper(
+        let device = Arc::new(BlockDriverWrapper::new(
             BLOCK_DRIVERS.read().iter().next().unwrap().clone(),
         ));
-        let apfs = apfs::AppleFileSystem::mount_container(device).unwrap();
+        let apfs = apfs::AppleFileSystem::mount_container(device.clone()).unwrap();
         apfs.load_nx_object_map().unwrap();
         apfs.mount_volumns_all().unwrap();
 
-        let apfs = MountFS::new(apfs);
-        let root = apfs.mountpoint_root_inode();
-        let dev = root.find(true, "dev").unwrap();
-        dev.mount(DEV_FS.clone()).unwrap();
-        let proc = root.find(true, "proc").unwrap();
-        proc.mount(PROC_FS.clone()).unwrap();
-
-        root
+        #[cfg(feature = "apfs_write")]
+        {
+            let root = apfs.root_inode();
+            let info = apfs.info();
+            let offset = info.blocks.checked_mul(info.bsize).expect("APFS container size");
+            // A published checkpoint owns the complete namespace. In
+            // particular, deleting /busybox must not resurrect the archive.
+            if !apfs.has_native_checkpoint() && matches!(root.find("busybox"), Err(FsError::EntryNotFound)) {
+                boot_archive::import(&*device, offset, &root).expect("APFS boot archive");
+            }
+            apfs.recover(offset).expect("NeoOS journal recovery failed");
+        }
+        mount_root(apfs, "apfs", cfg!(feature = "apfs_write"))
     };
+}
+
+// The namespace is fixed at boot. Build /proc/mounts from the filesystems
+// actually mounted, including older read-only images missing a mount point.
+static MOUNTS: spin::Once<String> = spin::Once::new();
+
+fn mount_root(fs: Arc<dyn FileSystem>, kind: &str, writable: bool) -> Arc<dyn INode> {
+    use core::fmt::Write;
+    let root = MountFS::new(fs).mountpoint_root_inode();
+    let mode = if writable { "rw" } else { "ro" };
+    let mut table = alloc::format!("/dev/sda / {kind} {mode} 0 0\n");
+    let mut mount = |name: &str, kind: &str, mode: &str, fs: Arc<dyn FileSystem>| {
+        let point = match root.find(true, name) {
+            Ok(point) => point,
+            Err(FsError::EntryNotFound) if !writable => return,
+            Err(FsError::EntryNotFound) => root
+                .create(name, FileType::Dir, 0o755)
+                .expect("create mount point"),
+            Err(e) => panic!("cannot find /{name}: {e:?}"),
+        };
+        point.mount(fs).expect("mount pseudo-filesystem");
+        writeln!(table, "{kind} /{name} {kind} {mode} 0 0").unwrap();
+    };
+    mount("sys", "sysfs", "ro", proc::SYS_FS.clone());
+    mount("dev", "devfs", "rw", devfs::DEV_FS.clone());
+    mount("proc", "proc", "ro", proc::PROC_FS.clone());
+    MOUNTS.call_once(|| table);
+    root
 }

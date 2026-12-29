@@ -1,411 +1,519 @@
-use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
-use rcore_fs::vfs::PollStatus;
-use smoltcp::{
-    socket::tcp::{RecvError, Socket, SocketBuffer},
-    wire::IpListenEndpoint,
+//! TCP operations make one attempt. The syscall layer waits without owning
+//! the process, interface or socket-set lock.
+use super::{
+    convert_addr, Shutdown, Socket as SocketTrait, SocketType, PORT_IN_USE, RECVBUF_LEN,
+    SENDBUF_LEN, SOCKET_SET,
 };
-
-use core::{any::Any, net::SocketAddr, time::Duration};
-
 use crate::{
+    arch::interrupt::timer::tick_microsecond,
     drivers::NETWORK_DRIVERS,
     error::{Errno, KResult},
-    function, kdebug, kerror, kinfo,
-    net::{LISTEN_TABLE, RECVBUF_LEN, SENDBUF_LEN, SOCKET_SET},
+    sync::mutex::SpinLock as Mutex,
     sys::SocketOptions,
 };
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use core::{
+    any::Any,
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+use lazy_static::lazy_static;
+use rcore_fs::vfs::PollStatus;
+use smoltcp::{
+    iface::{SocketHandle, SocketSet},
+    socket::tcp::{Socket, SocketBuffer, State},
+    wire::{IpEndpoint, IpListenEndpoint},
+};
 
-use super::{convert_addr, Shutdown, Socket as SocketTrait, SocketType, SocketWrapper};
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BACKLOG: usize = 64;
 
-/// This enum represents the state of a TCP connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TcpState {
-    /// A tcp is not initialized. This means the corresponding socket is created.
-    Uninit,
-    /// The tcp is waiting for the peer.
-    Listening,
-    /// The tcp is working.
-    Alive,
-    /// The tcp is closing with a [`Shutdown`] option, denoting whether read/write can still be handled.
-    Closing(Shutdown),
-    /// The tcp is completely closed and needs to be cleaned.
-    Dead,
+lazy_static! {
+    // Always take SOCKET_SET before CLOSING. The network stack must have
+    // a chance to flush queued data and FIN after the last descriptor closes.
+    static ref CLOSING: Mutex<Vec<(SocketHandle, Duration)>> = Mutex::new(Vec::new());
 }
 
-/// A TCP stream between a local and a remote socket.
-///
-/// After creating a `TcpStream` by either [`connect`]ing to a remote host or
-/// [`accept`]ing a connection on a [`TcpListener`], data can be transmitted
-/// by [reading] and [writing] to it.
-///
-/// The connection will be closed when the value is dropped. The reading and writing
-/// portions of the connection can also be shut down individually with the [`shutdown`]
-/// method.
-///
-/// The Transmission Control Protocol is specified in [IETF RFC 793].
-///
-/// [`accept`]: TcpListener::accept
-/// [`connect`]: TcpStream::connect
-/// [IETF RFC 793]: https://tools.ietf.org/html/rfc793
-/// [reading]: Read
-/// [`shutdown`]: TcpStream::shutdown
-/// [writing]: Write
-///
-/// # Notes
-///
-/// In kernel, there is no difference between a listener and a stream, so we treat them as `TcpStream`.
-#[derive(Debug, Clone)]
-pub struct TcpStream {
-    /// The inner socket instance.
-    socket: Option<SocketWrapper>,
-    /// The socket's address.
-    addr: Option<SocketAddr>,
-    /// Peer's address.
+pub(super) fn reap() {
+    let mut set = SOCKET_SET.lock();
+    let now = tick_microsecond();
+    CLOSING.lock().retain(|&(h, end)| {
+        if now >= end || set.get::<Socket>(h).state() == State::Closed {
+            set.remove(h);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn socket() -> Socket<'static> {
+    Socket::new(
+        SocketBuffer::new(vec![0; RECVBUF_LEN]),
+        SocketBuffer::new(vec![0; SENDBUF_LEN]),
+    )
+}
+
+fn endpoint(addr: SocketAddr) -> KResult<IpListenEndpoint> {
+    let SocketAddr::V4(v4) = addr else {
+        return Err(Errno::EINVAL);
+    };
+    Ok(IpListenEndpoint {
+        addr: (!v4.ip().is_unspecified()).then(|| convert_addr(&v4)),
+        port: v4.port(),
+    })
+}
+
+fn address(ep: IpEndpoint) -> SocketAddr {
+    let ip = ep.addr.as_bytes();
+    SocketAddr::from(([ip[0], ip[1], ip[2], ip[3]], ep.port))
+}
+
+fn listener(addr: SocketAddr) -> KResult<Socket<'static>> {
+    let mut s = socket();
+    s.listen(endpoint(addr)?).map_err(|_| Errno::EINVAL)?;
+    s.set_timeout(Some(smoltcp::time::Duration::from_secs(
+        HANDSHAKE_TIMEOUT.as_secs(),
+    )));
+    Ok(s)
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    New,
+    Listening(Vec<SocketHandle>),
+    Connecting(SocketHandle, Duration),
+    Connected(SocketHandle),
+    Failed(Errno),
+}
+
+#[derive(Default)]
+struct Inner {
+    phase: Phase,
+    local: Option<SocketAddr>,
     peer: Option<SocketAddr>,
-    /// Is this socket still alive?
-    state: TcpState,
-    /// The socket options.
+    owns_port: bool,
+    nonblocking: bool,
+    read_closed: bool,
+    write_closed: bool,
+    error: Option<Errno>,
+    rx_timeout: Option<Duration>,
+    tx_timeout: Option<Duration>,
     options: BTreeMap<SocketOptions, Vec<u8>>,
-    /// The fd.
+}
+
+impl Inner {
+    fn bind(&mut self, mut addr: SocketAddr) -> KResult<()> {
+        if self.local.is_some() || !addr.is_ipv4() {
+            return Err(Errno::EINVAL);
+        }
+        let mut ports = PORT_IN_USE.lock();
+        if addr.port() == 0 {
+            // Rotate through the ephemeral range to avoid immediately reusing
+            // a recently closed connection's four-tuple.
+            use core::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let first = NEXT.fetch_add(1, Ordering::Relaxed) & 0x3fff;
+            let port = (0..16384)
+                .map(|i| 49152 + ((first + i) & 0x3fff) as u16)
+                .find(|p| !ports.contains(p))
+                .ok_or(Errno::EADDRNOTAVAIL)?;
+            addr.set_port(port);
+        }
+        if !ports.insert(addr.port()) {
+            return Err(Errno::EADDRINUSE);
+        }
+        self.local = Some(addr);
+        self.owns_port = true;
+        Ok(())
+    }
+
+    fn local(&mut self) -> KResult<SocketAddr> {
+        if self.local.is_none() {
+            self.bind((Ipv4Addr::UNSPECIFIED, 0).into())?;
+        }
+        self.local.ok_or(Errno::EADDRNOTAVAIL)
+    }
+
+    fn connected(&mut self, set: &mut SocketSet<'static>) -> KResult<SocketHandle> {
+        let (h, end) = match self.phase {
+            Phase::Connected(h) => return Ok(h),
+            Phase::Connecting(h, end) => (h, end),
+            Phase::Failed(err) => return Err(err),
+            _ => return Err(Errno::ENOTCONN),
+        };
+        let s = set.get_mut::<Socket>(h);
+        let err = match s.state() {
+            State::Established | State::CloseWait => {
+                self.local = s.local_endpoint().map(address);
+                self.peer = s.remote_endpoint().map(address);
+                self.phase = Phase::Connected(h);
+                return Ok(h);
+            }
+            State::SynSent | State::SynReceived if tick_microsecond() < end => {
+                return Err(Errno::EAGAIN)
+            }
+            State::SynSent | State::SynReceived => Errno::ETIMEDOUT,
+            _ => Errno::ECONNREFUSED,
+        };
+        set.remove(h);
+        self.phase = Phase::Failed(err);
+        self.error = Some(err);
+        Err(err)
+    }
+
+    fn ready(&self, set: &mut SocketSet<'static>) -> KResult<Option<usize>> {
+        let Phase::Listening(handles) = &self.phase else {
+            return Err(Errno::EINVAL);
+        };
+        let mut ready = None;
+        for (idx, &h) in handles.iter().enumerate() {
+            let s = set.get_mut::<Socket>(h);
+            match s.state() {
+                State::Established | State::CloseWait => {
+                    s.set_timeout(None);
+                    ready.get_or_insert(idx);
+                }
+                State::Closed => *s = listener(self.local.ok_or(Errno::EINVAL)?)?,
+                _ => {}
+            }
+        }
+        Ok(ready)
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if !self.owns_port && matches!(self.phase, Phase::New | Phase::Failed(_)) {
+            return;
+        }
+        let mut set = SOCKET_SET.lock();
+        match &self.phase {
+            Phase::Listening(handles) => {
+                for &h in handles {
+                    set.remove(h);
+                }
+            }
+            Phase::Connecting(h, _) => {
+                set.remove(*h);
+            }
+            Phase::Connected(h) => {
+                let s = set.get_mut::<Socket>(*h);
+                s.close();
+                if s.state() == State::Closed {
+                    set.remove(*h);
+                } else {
+                    CLOSING
+                        .lock()
+                        .push((*h, tick_microsecond() + Duration::from_secs(60)));
+                }
+            }
+            _ => {}
+        }
+        drop(set);
+        if self.owns_port {
+            if let Some(addr) = self.local {
+                PORT_IN_USE.lock().remove(&addr.port());
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TcpStream {
+    inner: Arc<Mutex<Inner>>,
     fd: Option<u64>,
-    // ADD "socket flags" like non-blocking.
+    cloexec: bool,
 }
 
 impl TcpStream {
     pub fn new() -> Self {
-        let tcp_socket_inner = Socket::new(
-            SocketBuffer::new(vec![0u8; RECVBUF_LEN]),
-            SocketBuffer::new(vec![0u8; SENDBUF_LEN]),
-        );
-        let socket = SocketWrapper(SOCKET_SET.lock().add(tcp_socket_inner));
         Self {
-            socket: Some(socket),
-            addr: None,
-            peer: None,
-            state: TcpState::Uninit,
-            options: BTreeMap::new(),
+            inner: Arc::new(Mutex::new(Inner::default())),
             fd: None,
+            cloexec: false,
         }
     }
 
-    #[inline]
-    pub fn state(&self) -> TcpState {
-        self.state
+    pub fn finish_connect(&self) -> KResult<()> {
+        self.inner
+            .lock()
+            .connected(&mut SOCKET_SET.lock())
+            .map(|_| ())
     }
 
-    pub fn accept(&mut self) -> KResult<Box<dyn SocketTrait>> {
-        if self.state != TcpState::Listening {
-            kerror!("This socket is not listening.");
+    pub fn accept(&self) -> KResult<Box<dyn SocketTrait>> {
+        let mut inner = self.inner.lock();
+        let mut set = SOCKET_SET.lock();
+        let idx = inner.ready(&mut set)?.ok_or(Errno::EAGAIN)?;
+        let local = inner.local.ok_or(Errno::EINVAL)?;
+        let Phase::Listening(handles) = &mut inner.phase else {
             return Err(Errno::EINVAL);
-        }
-
-        let local_endpoint = self.addr.ok_or(Errno::EINVAL)?;
-        if let SocketAddr::V4(local_endpoint) = local_endpoint {
-            let local_endpoint = IpListenEndpoint {
-                addr: Some(convert_addr(&local_endpoint)),
-                port: local_endpoint.port(),
-            };
-
-            loop {
-                // Polls each driver.
-                NETWORK_DRIVERS.read().iter().for_each(|driver| {
-                    driver.poll();
-                });
-
-                match LISTEN_TABLE.write().accept(local_endpoint.port, false) {
-                    Ok((socket_handle, remove_address)) => {
-                        return Ok(Box::new(Self {
-                            socket: Some(SocketWrapper(socket_handle)),
-                            addr: Some(self.addr.unwrap()),
-                            peer: Some(remove_address),
-                            state: TcpState::Alive,
-                            options: BTreeMap::new(),
-                            // Assign later.
-                            fd: None,
-                        }));
-                    }
-
-                    Err(Errno::EAGAIN) => continue,
-                    Err(errno) => {
-                        kerror!("cannot accept incoming connection.");
-                        return Err(errno);
-                    } // TODO: EWOULDBLOCK if timeout.
-                }
-            }
-        } else {
-            Err(Errno::EINVAL)
-        }
+        };
+        let h = handles[idx];
+        handles[idx] = set.add(listener(local)?);
+        let s = set.get::<Socket>(h);
+        let (local, peer) = (
+            s.local_endpoint().map(address),
+            s.remote_endpoint().map(address),
+        );
+        drop(set);
+        let child = Inner {
+            phase: Phase::Connected(h),
+            local,
+            peer,
+            rx_timeout: inner.rx_timeout,
+            tx_timeout: inner.tx_timeout,
+            options: inner.options.clone(),
+            ..Inner::default()
+        };
+        Ok(Box::new(Self {
+            inner: Arc::new(Mutex::new(child)),
+            fd: None,
+            cloexec: false,
+        }))
     }
 }
 
 impl SocketTrait for TcpStream {
     fn poll(&self) -> KResult<PollStatus> {
-        match self.state {
-            TcpState::Uninit => Ok(PollStatus {
-                read: false,
-                write: false,
-                error: false,
-            }),
-            TcpState::Dead => Ok(PollStatus {
-                read: false,
-                write: false,
-                error: true,
-            }),
-
-            _ => {
-                // Do something.
-                let mut socket_set = SOCKET_SET.lock();
-
-                if let Some(ref socket_handle) = self.socket {
-                    NETWORK_DRIVERS.read().iter().for_each(|driver| {
-                        driver.poll();
-                    });
-
-                    let socket = socket_set.get_mut::<Socket>(socket_handle.0);
-                    if !socket.is_open() || !socket.is_active() {
-                        return Ok(PollStatus {
-                            read: false,
-                            write: false,
-                            error: true,
-                        });
-                    }
-
-                    // Check the status of the socket.
-                    let write = socket.can_send();
-                    let read = if socket.may_recv() {
-                        socket.recv_queue() != 0
-                    } else {
-                        false
-                    };
-
-                    Ok(PollStatus {
-                        read,
-                        write,
-                        error: false,
-                    })
-                } else {
-                    // A listening socket does not own a real socket. So we need to poll the listening table instead.
-                    let mut table = LISTEN_TABLE.write();
-                    match table.accept(self.addr.ok_or(Errno::ENOMEDIUM)?.port(), true) {
-                        Ok(socket) => Ok(PollStatus {
-                            read: true,
-                            write: false,
-                            error: false,
-                        }),
-                        // Not available yet.
-                        Err(Errno::EAGAIN) => Ok(PollStatus::default()),
-                        Err(errno) => Err(errno),
-                    }
+        let mut inner = self.inner.lock();
+        let mut set = SOCKET_SET.lock();
+        let mut status = PollStatus {
+            read: false,
+            write: false,
+            error: false,
+        };
+        if matches!(inner.phase, Phase::Listening(_)) {
+            status.read = inner.ready(&mut set)?.is_some();
+        } else {
+            match inner.connected(&mut set) {
+                Ok(h) => {
+                    let s = set.get::<Socket>(h);
+                    status.read = inner.read_closed || s.can_recv() || !s.may_recv();
+                    status.write = !inner.write_closed && s.can_send();
+                }
+                Err(Errno::EAGAIN) => {}
+                Err(_) => {
+                    status.error = inner.error.is_some();
+                    status.read = true;
+                    status.write = true;
                 }
             }
+        }
+        Ok(status)
+    }
+
+    fn hangup(&self) -> bool {
+        let inner = self.inner.lock();
+        match inner.phase {
+            Phase::Connected(h) => {
+                let set = SOCKET_SET.lock();
+                let s = set.get::<Socket>(h);
+                !s.may_send() && !s.may_recv()
+            }
+            Phase::Failed(_) | Phase::New => true,
+            _ => false,
         }
     }
 
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
-        // Check the status.
-        if self.state != TcpState::Alive {
-            return Err(Errno::ECONNREFUSED);
+        let mut inner = self.inner.lock();
+        if buf.is_empty() || inner.read_closed {
+            return Ok((0, inner.peer));
         }
-        loop {
-            NETWORK_DRIVERS.read().iter().for_each(|driver| {
-                driver.poll();
-            });
-            // Receive from the socket handle.
-            let mut socket_set = SOCKET_SET.lock();
-            let socket = socket_set.get_mut::<Socket>(self.socket.as_ref().unwrap().0);
-
-            // Check the socket status again.
-            if !socket.is_active() {
-                return Err(Errno::ECONNREFUSED);
-            }
-            if !socket.may_recv() {
-                return Ok((0, None));
-            }
-
-            let res = socket.recv_slice(buf);
-            drop(socket);
-            drop(socket_set);
-
-            match res {
-                Ok(len) => {
-                    if len != 0 {
-                        kdebug!("{:x?}", &buf[..len]);
-                        return Ok((len, None));
-                    }
-                }
-                Err(RecvError::Finished) => return Ok((0, None)),
-                Err(err) => {
-                    kerror!("smoltcp encountered read error {:?}", err);
-                    return Err(Errno::ECONNREFUSED);
-                }
-            }
+        let mut set = SOCKET_SET.lock();
+        let h = inner.connected(&mut set)?;
+        let s = set.get_mut::<Socket>(h);
+        if !s.can_recv() {
+            return if s.may_recv() {
+                Err(Errno::EAGAIN)
+            } else {
+                Ok((0, inner.peer))
+            };
         }
+        let n = s.recv_slice(buf).map_err(|_| Errno::ECONNRESET)?;
+        Ok((n, inner.peer))
     }
 
-    // destination is explicitly ignored even if syscall gives us this input.
-    fn write(&self, buf: &[u8], _dst: Option<SocketAddr>) -> KResult<usize> {
-        if self.state != TcpState::Alive {
-            return Err(Errno::ECONNREFUSED);
+    fn write(&self, buf: &[u8], _: Option<SocketAddr>) -> KResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
         }
-
-        let mut socket_set = SOCKET_SET.lock();
-        let socket = socket_set.get_mut::<Socket>(self.socket.as_ref().unwrap().0);
-
-        if !socket.is_active() {
-            return Err(Errno::ECONNREFUSED);
+        let mut inner = self.inner.lock();
+        let mut set = SOCKET_SET.lock();
+        let h = inner.connected(&mut set)?;
+        let s = set.get_mut::<Socket>(h);
+        if inner.write_closed || !s.may_send() {
+            return Err(Errno::EPIPE);
         }
-
-        kdebug!("sending {:x?}", buf);
-
-        let res = socket.send_slice(buf).map_err(|_| Errno::ECONNREFUSED)?;
-        NETWORK_DRIVERS.read().iter().for_each(|driver| {
-            driver.poll();
-        });
-        Ok(res)
-    }
-
-    fn set_fd(&mut self, fd: u64) {
-        self.fd.replace(fd);
+        if !s.can_send() {
+            return Err(Errno::EAGAIN);
+        }
+        s.send_slice(buf).map_err(|_| Errno::EPIPE)
     }
 
     fn bind(&mut self, addr: SocketAddr) -> KResult<()> {
-        if let SocketAddr::V4(addr) = addr {
-            if addr.port() == 0 {
-                kerror!("no port provided.");
-                return Err(Errno::EINVAL);
-            }
-
-            self.addr.replace(SocketAddr::V4(addr));
-            self.state = TcpState::Uninit;
-
-            Ok(())
-        } else {
-            Err(Errno::EINVAL)
-        }
+        self.inner.lock().bind(addr)
     }
 
-    fn listen(&mut self) -> KResult<()> {
-        match self.state {
-            TcpState::Dead | TcpState::Closing(_) => {
-                kerror!("invalid socket state.");
-                Err(Errno::EINVAL)
-            }
-
-            TcpState::Alive | TcpState::Listening => Ok(()),
-            TcpState::Uninit => {
-                if let Some(SocketAddr::V4(addr)) = self.addr {
-                    if self.socket.is_none() {
-                        return Ok(());
-                    }
-
-                    LISTEN_TABLE.write().listen(addr.port())?;
-                    // Moves this socket handle.
-                    let handle = self.socket.take();
-                    SOCKET_SET.lock().remove(handle.unwrap().0);
-                    self.state = TcpState::Listening;
-
-                    Ok(())
-                } else {
-                    Err(Errno::EINVAL)
-                }
-            }
+    fn listen(&mut self, backlog: usize) -> KResult<()> {
+        let mut inner = self.inner.lock();
+        let local = inner.local()?;
+        if matches!(inner.phase, Phase::New) {
+            inner.phase = Phase::Listening(Vec::new());
         }
+        let Phase::Listening(handles) = &mut inner.phase else {
+            return Err(Errno::EINVAL);
+        };
+        let mut set = SOCKET_SET.lock();
+        while handles.len() < backlog.clamp(1, MAX_BACKLOG) {
+            handles.push(set.add(listener(local)?));
+        }
+        Ok(())
     }
 
     fn connect(&mut self, addr: SocketAddr) -> KResult<()> {
-        let lock = NETWORK_DRIVERS.read();
-        let driver = lock.first().ok_or(Errno::ENODEV)?;
+        let mut inner = self.inner.lock();
+        match inner.phase {
+            Phase::Connecting(..) => {
+                return match inner.connected(&mut SOCKET_SET.lock()) {
+                    Err(Errno::EAGAIN) => Err(Errno::EALREADY),
+                    result => result.map(|_| ()),
+                }
+            }
+            Phase::New | Phase::Failed(_) => {}
+            _ => return Err(Errno::EISCONN),
+        }
+        let SocketAddr::V4(remote) = addr else {
+            return Err(Errno::EINVAL);
+        };
+        let driver = NETWORK_DRIVERS
+            .read()
+            .first()
+            .cloned()
+            .ok_or(Errno::ENETUNREACH)?;
+        let local = endpoint(inner.local()?)?;
+        let h = SOCKET_SET.lock().add(socket());
+        let dst = IpEndpoint::new(convert_addr(&remote), remote.port());
+        if let Err(e) = driver.connect(dst, local, h) {
+            SOCKET_SET.lock().remove(h);
+            return Err(e);
+        }
+        let timeout = inner
+            .tx_timeout
+            .unwrap_or(HANDSHAKE_TIMEOUT)
+            .min(HANDSHAKE_TIMEOUT);
+        inner.phase = Phase::Connecting(h, tick_microsecond() + timeout);
+        inner.error = None;
+        Err(Errno::EINPROGRESS)
+    }
 
-        driver.connect(addr, self.socket.as_ref().unwrap().0)?;
-        self.state = TcpState::Alive;
-        kinfo!("connecting to {:?}", addr);
+    fn shutdown(&mut self, how: Shutdown) -> KResult<()> {
+        let mut inner = self.inner.lock();
+        let mut set = SOCKET_SET.lock();
+        let h = inner.connected(&mut set)?;
+        if how != Shutdown::Write {
+            inner.read_closed = true;
+        }
+        if how != Shutdown::Read {
+            inner.write_closed = true;
+            set.get_mut::<Socket>(h).close();
+        }
         Ok(())
     }
 
     fn setsockopt(&mut self, key: SocketOptions, value: Vec<u8>) -> KResult<()> {
-        self.options
-            .entry(key)
-            .and_modify(|v| {
-                *v = value;
-            })
-            .or_default();
+        let mut inner = self.inner.lock();
+        if matches!(key, SocketOptions::SoRcvTimeo | SocketOptions::SoSndTimeo) {
+            if value.len() != 16 {
+                return Err(Errno::EINVAL);
+            }
+            let sec = i64::from_ne_bytes(value[..8].try_into().unwrap());
+            let us = i64::from_ne_bytes(value[8..].try_into().unwrap());
+            if sec < 0 || !(0..1_000_000).contains(&us) {
+                return Err(Errno::EINVAL);
+            }
+            let t = Duration::new(sec as u64, us as u32 * 1000);
+            let t = (!t.is_zero()).then_some(t);
+            if key == SocketOptions::SoRcvTimeo {
+                inner.rx_timeout = t;
+            } else {
+                inner.tx_timeout = t;
+            }
+        }
+        inner.options.insert(key, value);
         Ok(())
     }
 
     fn getsockopt(&self, key: SocketOptions) -> KResult<Vec<u8>> {
-        self.options.get(&key).cloned().ok_or(Errno::ENOENT)
-    }
-
-    fn timeout(&self) -> Option<Duration> {
-        SOCKET_SET
-            .lock()
-            .get::<Socket>(self.socket.as_ref().unwrap().0)
-            .timeout()
-            .map(|timeout| timeout.into())
-    }
-
-    fn peer_addr(&self) -> Option<SocketAddr> {
-        self.peer
-    }
-
-    fn addr(&self) -> Option<SocketAddr> {
-        self.addr
-    }
-
-    fn set_timeout(&mut self, timeout: Duration) {
-        let mut socket_set = SOCKET_SET.lock();
-        let socket = socket_set.get_mut::<Socket>(self.socket.as_ref().unwrap().0);
-        socket.set_timeout(Some(timeout.into()));
-    }
-
-    fn shutdown(&mut self, how: Shutdown) -> KResult<()> {
-        if self.state == TcpState::Dead {
-            // Allow this operation.
-            return Ok(());
+        let mut inner = self.inner.lock();
+        if key == SocketOptions::SoError {
+            let _ = inner.connected(&mut SOCKET_SET.lock());
+            return Ok(inner
+                .error
+                .take()
+                .map_or(0, |e| e as i32)
+                .to_ne_bytes()
+                .to_vec());
         }
-
-        let mut socket_set = SOCKET_SET.lock();
-        let socket = socket_set.get_mut::<Socket>(self.socket.as_ref().unwrap().0);
-        if !socket.is_active() {
-            return Ok(());
-        }
-
-        // Elegant way?
-        match how {
-            Shutdown::Both => socket.abort(),
-            Shutdown::Read => unimplemented!(),
-            // This only closes the transimission half.
-            Shutdown::Write => socket.close(),
-        }
-
-        Ok(())
+        let len = if matches!(key, SocketOptions::SoRcvTimeo | SocketOptions::SoSndTimeo) {
+            16
+        } else {
+            4
+        };
+        Ok(inner
+            .options
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| vec![0; len]))
     }
 
+    fn cloexec(&self) -> bool {
+        self.cloexec
+    }
+    fn set_cloexec(&mut self, enabled: bool) {
+        self.cloexec = enabled;
+    }
+    fn set_fd(&mut self, fd: u64) {
+        self.fd = Some(fd);
+    }
     fn as_raw_fd(&self) -> KResult<u64> {
         self.fd.ok_or(Errno::EBADF)
     }
-
-    fn set_nonblocking(&mut self, non_blocking: bool) -> KResult<()> {
-        todo!()
+    fn addr(&self) -> Option<SocketAddr> {
+        self.inner.lock().local
     }
-
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        self.inner.lock().peer
+    }
+    fn timeout(&self) -> Option<Duration> {
+        self.inner.lock().rx_timeout
+    }
+    fn write_timeout(&self) -> Option<Duration> {
+        self.inner.lock().tx_timeout
+    }
+    fn set_timeout(&mut self, timeout: Duration) {
+        self.inner.lock().rx_timeout = Some(timeout);
+    }
+    fn nonblocking(&self) -> bool {
+        self.inner.lock().nonblocking
+    }
+    fn set_nonblocking(&mut self, enabled: bool) -> KResult<()> {
+        self.inner.lock().nonblocking = enabled;
+        Ok(())
+    }
     fn as_any_ref(&self) -> &dyn Any {
         self
     }
-
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
-
     fn ty(&self) -> SocketType {
         SocketType::Tcp
     }
-
     fn clone_as_box(&self) -> Box<dyn SocketTrait> {
         Box::new(self.clone())
     }
 }
-
-// Of course fd can be sent across threads safely.
-unsafe impl Send for TcpStream {}
-unsafe impl Sync for TcpStream {}

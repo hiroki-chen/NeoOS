@@ -103,7 +103,7 @@ where
     };
 
     match target {
-        Some(target) => unsafe {
+        Some(target) => {
             let finished_cloned = finished.clone();
 
             if ipi_type == IpiType::Others {
@@ -119,19 +119,13 @@ where
 
             // Send IPI via icr. Note that the offset for X2Apic is 32.
             lapic.send_ipi(target, ipi_type as _);
-        },
+        }
         None => {
-            // Invoke all!
-            for cpu in unsafe {
-                CPUS.iter().filter(|cpu| {
-                    if let Some(cpu) = cpu.get() {
-                        cpu.cpu_id != this_cpu
-                    } else {
-                        false
-                    }
-                })
-            } {
-                let cpu = cpu.get().unwrap();
+            for cpu in CPUS
+                .iter()
+                .filter_map(|slot| slot.get())
+                .filter(|cpu| cpu.cpu_id != this_cpu)
+            {
                 let cb_cloned = cb.clone();
                 let finished_cloned = finished.clone();
 

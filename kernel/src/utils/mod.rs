@@ -4,40 +4,15 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use rcore_fs::vfs::{INode, Timespec};
 
 use crate::{
-    error::{Errno, KResult},
+    error::KResult,
     fs::InodeOpType,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub mod ptr;
 
-/// Calculate the fletcher 64's checksum for a given byte array.
-pub fn calc_fletcher64(src: &[u8]) -> KResult<u64> {
-    let initial_value = 0u64;
-
-    if src.len() % 4 != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let mut lower_32bit = initial_value & 0xffffffff;
-    let mut upper_32bit = (initial_value >> 32) & 0xffffffff;
-
-    for buffer_offset in (0..src.len()).step_by(4) {
-        let value_32bit = ((src[buffer_offset + 0] as u64) << 0)
-            | ((src[buffer_offset + 1] as u64) << 8)
-            | ((src[buffer_offset + 2] as u64) << 16)
-            | ((src[buffer_offset + 3] as u64) << 24);
-
-        lower_32bit += value_32bit;
-        upper_32bit += lower_32bit;
-    }
-    lower_32bit %= 0xffffffff;
-    upper_32bit %= 0xffffffff;
-
-    let value_32bit = 0xffffffff - ((lower_32bit + upper_32bit) % 0xffffffff);
-    upper_32bit = 0xffffffff - ((lower_32bit + value_32bit) % 0xffffffff);
-
-    Ok((upper_32bit << 32) | value_32bit)
-}
+mod checksum;
+pub use checksum::calc_fletcher64;
 
 /// Get the path and filename from a fully qualified path.
 ///
@@ -59,28 +34,27 @@ pub fn split_path(path: &str) -> KResult<(&str, &str)> {
 
 /// Updates the time of the inode.
 pub fn update_inode_time(inode: &Arc<dyn INode>, ty: InodeOpType) {
-    if let Ok(mut metadata) = inode.metadata() {
-        if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            if ty.contains(InodeOpType::ACCESS) {
-                metadata.atime = Timespec {
-                    sec: now.as_secs() as _,
-                    nsec: now.as_nanos() as _,
-                };
-            }
-            if ty.contains(InodeOpType::MODIFY) {
-                metadata.mtime = Timespec {
-                    sec: now.as_secs() as _,
-                    nsec: now.as_nanos() as _,
-                };
-            }
-            if ty.contains(InodeOpType::CREATE) {
-                metadata.ctime = Timespec {
-                    sec: now.as_secs() as _,
-                    nsec: now.as_nanos() as _,
-                };
-            }
-        }
+    let Ok(mut metadata) = inode.metadata() else {
+        return;
+    };
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let ts = Timespec {
+        sec: now.as_secs() as _,
+        nsec: now.subsec_nanos() as _,
+    };
+    if ty.contains(InodeOpType::ACCESS) {
+        metadata.atime = ts;
     }
+    if ty.contains(InodeOpType::MODIFY) {
+        metadata.mtime = ts;
+    }
+    if ty.intersects(InodeOpType::CREATE | InodeOpType::MODIFY) {
+        metadata.ctime = ts;
+    }
+    // Some device inodes have no timestamps. Data already transferred still counts.
+    let _ = inode.set_metadata(&metadata);
 }
 
 pub fn realpath(pathname: &str) -> String {

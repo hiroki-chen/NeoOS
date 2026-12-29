@@ -1,5 +1,17 @@
 # 关于NeoOS的一个README
 NeoOS是一个主要使用rust进行编写的操作系统，主要用于改写为操作系统实验。现在将对本系统进行一些简要的介绍。
+## 快速构建
+
+安装 Rustup 和 NASM 后，在仓库根目录执行以下命令。Rustup 会读取 `rust-toolchain.toml`。
+
+```sh
+cargo xtask --help
+cargo kcheck
+cargo kbuild
+```
+
+`cargo kbuild` 会把 UEFI 引导程序、内核和 `boot.cfg` 放入 `test/esp/efi/boot`。
+`cargo x` 是 `cargo xtask` 的简写。安装依赖、制作镜像和调试的详细说明见[构建流程](#building-and-running)。
 ## 一些文档
 ### 参赛文档
 [NeoOS-设计说明文档](NeoOS-初赛文档.pdf)
@@ -176,7 +188,31 @@ cargo doc --no-deps --target-dir-doc
 
 ![fig](./screenshots/preview.png)
 
-This kernel is built with Rust (nightly channel); you must install the corresponding toolchain first. Also, the emulator QEMU must be installed, and KVM support should be enabled (you may also need to add yourself into KVM group and then do `su - $USER`).
+Run `rustc --version` from the repository root. Rustup installs the nightly compiler and components pinned in `rust-toolchain.toml`. The loader uses `x86_64-unknown-uefi`. The kernel and Rust sample use the built-in `x86_64-unknown-none` target with precompiled `core` and `alloc`. Run `rustup override unset` in this directory if a previous setup script pinned an older compiler here. The host-side `xtask` package has its own workspace so setup and help can run before Cargo fetches kernel dependencies.
+
+## Building and running
+
+Run these commands from the repository root. Rustup and NASM are enough to build the loader and kernel on a host with a working native compiler and linker.
+
+```sh
+cargo xtask --help
+cargo x setup --check      # report missing host tools without installing them
+cargo x setup --dry-run    # preview apt/Homebrew and cargo install commands
+cargo x setup              # install missing tools for the selected filesystem
+cargo kcheck               # cargo xtask check
+cargo kbuild               # cargo xtask build
+cargo x samples            # C and Rust examples plus BusyBox
+cargo krun --release       # create test/disk.img on first boot, reuse it thereafter
+```
+
+* `cargo kbuild --release` stages optimized binaries. Set `--work-dir PATH` to change the output directory from `test`.
+* Use `BUSYBOX=/path/to/static-x86_64-busybox cargo x samples` for offline builds. Otherwise the first build downloads BusyBox from busybox.net. Set `MUSL_CC` or `MUSL_LIBC` for a custom Linux musl installation.
+* `cargo krun` and `cargo kdebug` rebuild the kernel and reuse the QCOW2 disk in the work directory. Both create a disk if it is missing. Use `--reuse-disk` to fail if the disk is missing. `cargo x clean` retains disk images.
+* **`cargo x image` replaces the selected disk and its guest changes.** To try new samples while keeping your current disk, boot with a new name such as `cargo krun --release --disk samples-v2.img`. Use the same name on subsequent boots. For SFS, use a separate disk such as `--fs sfs --disk sfs.img`.
+* On Linux, install `apfsprogs` for `mkapfs` or `mkfs.apfs`. The default image stores a ustar boot archive after the empty APFS container. NeoOS imports it until the first successful native checkpoint. Set `NEOOS_APFS_MOUNT=1` to use a writable host APFS driver and `sudo mount` to populate the base volume. `disk.img.backup` contains only the initial raw image. Back up the QCOW2 file with QEMU stopped to preserve changes.
+* Linux uses KVM with four virtual CPUs and QEMU user networking by default. Use `--tcg` for single-CPU software emulation, `--tap` for a preconfigured `tap0`, or `--no-net` to disable networking. With `--forward 18080:8080`, localhost port 18080 reaches guest TCP port 8080. See [TCP tests](doc/zh/tcp-review.md). Set `UEFI` to override the firmware. Add `--dry-run` to preview commands.
+* The old `make kernel`, `make run`, `make sample_program`, `make hard_disk` and `python3 x.py` commands delegate to xtask. Existing `WORK_DIR`, `FILE_SYSTEM`, `DISK`, `DEBUG`, `MONITOR`, `BACKTRACE` and `OS_LOG_LEVEL` settings still apply.
+* Run `cargo test --manifest-path xtask/Cargo.toml` to test the host tool itself.
 
 ## Build Rust Documentations
 
@@ -198,27 +234,48 @@ Eventually, the kernel flushes the `CR3` register by writing the new page table 
 
 Similar to Linux kernel, the NeoOS kernel uses the bit allocator (a.k.a., the buddy system allocator) to manage the kernel-level memory allocation, too. However, the heap allocator (beneath the buddy system allocator) is implemented by an external crate and is enabled as global allocator in `kernel/src/lib.rs` by `#[global_allocator]` configuration. The initial heap is a static mutable array (for the ease of use), so it is `unsafe`.
 
+## Memory and filesystem counters
+
+Use `free -h` to inspect memory managed by the physical frame allocator.
+The total excludes firmware and boot reservations. `MemAvailable` counts
+immediately free frames. Swap and reclaimable cache are currently zero.
+
+Use `df -h /` for the root volume and `df -a` to include virtual filesystems.
+On a default APFS image, available space is limited by the size of one
+checkpoint region. The space reserved for the next copy explains the gap
+between total, used and available. Pending writes count toward used space.
+Metadata sizes reflect the latest checkpoint. APFS has no fixed inode table,
+so `df -i` estimates remaining inodes at one per available block.
+
 ## Logging and Panic
 
-The kernel implements logging system by redirecting all the relevant macros (i.e., `println!, print!, log::info!`, etc.) to the serial port 0x3f8 whose outputs will be captured by the QEMU emulator. We also support Rust's builtin panic handlers `panic!, unimplemented!(), todo!(), assert*!`. If unrecoverable errors occur, the kernel will print the stack trace to enable debugging with gdb.
+QEMU uses COM1 for the interactive console and COM2 for kernel messages and
+panic traces. Run `tail -f test/kernel.log` on the host, adapting the path
+for `--work-dir`. On Unix, xtask also sends terminal size changes to the
+guest. Run `stty size` in the guest to check the dimensions.
+
+QEMU records device diagnostics in `qemu.log` in the same directory. OVMF
+may probe the TPM at `0xFED40000` before the bootloader starts, even when
+no TPM is configured. QEMU startup errors still go to the terminal.
+
+Use Home, End, Delete or Ctrl+A/E to edit commands in ash. Ctrl+U clears
+the line, Ctrl+W removes a word and Ctrl+L redraws the screen. Ctrl+C
+interrupts the foreground job. Ctrl+Z suspends it. Use `jobs`, `bg` and
+`fg` to manage suspended jobs. Ctrl+D on an empty line sends EOF.
+Press **Ctrl+] then x** to exit QEMU or **Ctrl+] then c** for its monitor.
 
 ## Debugging with GDB
 
-We support debugging with GDB. To do so, make sure you build the kernel by
+To start QEMU paused with a GDB server on the loopback interface, run
 
 ```sh
-$ su - $USER
-$ make run DEBUG=1 OS_LOG_LEVEL=DEBUG
-Formatting 'disk.img', fmt=qcow2 size=10737418240 cluster_size=65536 lazy_refcounts=off refcount_bits=16
+cargo kdebug --reuse-disk --log-level debug
 ```
 
-One then launches another shell session and attach the kernel to the GDB debugger.
+In a second terminal, connect GDB to QEMU and load the kernel symbols.
 
 ```sh
-$ sudo gdb target/x86_64/debug/kernel # Load debug information
->>> GDB outputs
-
-target remote :1234
+gdb target/x86_64-unknown-none/debug/kernel -ex 'target remote :1234'
 ```
 
 ## Some TODOs
@@ -245,55 +302,59 @@ LAPIC, in fact, handles all interrupts including the interrupt issues by the cur
 
 ## Apple Filesystem Support for Linux
 
-Additionally, you can install `mkfs.apfs` via this link: <https://github.com/linux-apfs/linux-apfs-rw.git>. This allows one to create an APFS filesystem image on Linux platforms. For example, you can create an image `apfs.img` by
+NeoOS reads APFS volumes with 4096-byte blocks. The default `apfs_write`
+feature uses a 1 GiB redo log after the Linux xtask boot archive. It accepts
+the current `NEOLOG01` label and older `NEOTAR01` images with a ustar
+archive followed by exactly 1 GiB of space. Plain volumes without a
+reservation keep changes in memory and report unsupported sync after edits.
+
+NeoOS flushes each record before publishing a checksummed log header.
+On the default Linux image, `sync`, `fsync` and `fdatasync` also commit a
+native APFS checkpoint when there are pending changes. At 75% log usage
+the next mutation attempts a checkpoint automatically. NeoOS writes a
+complete copy of the files and trees to a separate region, flushes it,
+publishes the new container superblock in the checkpoint ring, then
+flushes it before reusing log space. The layout follows the
+[Apple File System Reference](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf).
+On restart, NeoOS loads the latest valid checkpoint and replays only
+records for that transaction. Native APFS tools see the last checkpoint.
+Log reuse does not shrink the QCOW2 file.
+
+Native commits currently support the default 400 MiB Linux `mkapfs`
+single-volume layout, starting from an empty volume or a previous NeoOS
+checkpoint. The two alternating regions each hold about 159 MiB including
+metadata. Sparse files count at full size. Oversized trees, unsupported
+layouts and incompatible filename folding keep their changes in the log.
+An unlinked file held open defers reclamation until a subsequent sync after
+close. A full log returns `ENOSPC`. Check `kernel.log` for replay, commit
+and deferral messages. Back up the stopped VM's QCOW2 disk before upgrading.
+Older kernels cannot replay the new log format after a native commit.
+
+Try `echo saved > /note` and `sync` in the guest, then exit QEMU and repeat
+the same `cargo krun` command. Run `cat /note` to verify the saved data.
+
+To mount APFS read-only, disable the default features and select
+`multiprocessor,sfs,mount_apfs,raw_socket` along with the platform features.
+Run the APFS data and B-tree tests on the host from the repository root.
 
 ```sh
-$ dd if=/dev/zero bs=1M count=400 > apfs.img
-400+0 records in
-400+0 records out
-419430400 bytes (419 MB, 400 MiB) copied, 0.355215 s, 1.2 GB/s
-$ mkfs.apfs apfs.img
-$ file apfs.img
-apfs.img: Apple File System (APFS), blocksize 4096
+cargo test --manifest-path tools/Cargo.toml -p apfs-tests
 ```
 
-Then you can convert it to QCOW2 file format:
+To include mount, replay and checkpoint fault tests on Linux, create a disposable raw
+image with `mkapfs` from `apfsprogs`. The tests open the image read-only.
 
 ```sh
-$ qemu-img convert -f raw apfs.img -O qcow2 apfs.img.qcow2
-$ qemu-img resize apfs.img.qcow2 +1G
-Image resized.
+export NEOOS_APFS_IMAGE="$(mktemp)"
+truncate -s 128M "$NEOOS_APFS_IMAGE"
+mkapfs -L untitled "$NEOOS_APFS_IMAGE"
+cargo test --manifest-path tools/Cargo.toml -p apfs-tests -- --include-ignored
+cargo test --manifest-path tools/Cargo.toml -p apfs-tests --no-default-features -- --include-ignored
+apfsck "$NEOOS_APFS_IMAGE"
 ```
-
-I have checked the correctness of the this tool using my own Rust library for APFS parsing.
 
 ## Running NeoOS on macOS
 
-Yes, this kernel can be run on macOS! So one can easily use MacBook to do some tests. The following steps illustrate how to prepare necessary build and execution environment for you Mac. Note however, that compatibility on M1/M2 Macs is not tested.
-
-* Install homwbrew if you do not have it.
-* Install qemu on Mac via homwbrew.
-* Install musl-gcc-cross for macOS:
-
-```sh
-brew install filosottile/musl-cross/musl-cross
-```
-
-* Execute the shell script to install musl micro runtime:
-
-```sh
-chmod +x ./prepare_darwin.sh
-./prepare_darwin.sh
-```
-
-* Install `nasm` via homebrew.
-* Install rust toolchain if you do not have it. This is done by:
-
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-echo 'source $HOME/.cargo/env' >> ~/.zshrc # or ~/.bashrc
-rustup -V
-rustup component add rust-src llvm-tools-preview --toolchain `cat rust-toolchain`-x86_64-apple-darwin
-```
-
-That's it.
+Install Rustup and Homebrew before running `cargo xtask setup`. It installs NASM,
+QEMU and the musl cross compiler. Use `cargo krun` to build the image with
+`hdiutil` and launch the emulator. Apple Silicon support is untested.

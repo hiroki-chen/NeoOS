@@ -6,7 +6,7 @@ use bitflags::bitflags;
 use num_enum::{FromPrimitive, TryFromPrimitive};
 use rcore_fs::vfs::{FileType, Metadata};
 
-use crate::{arch::io::IoVec, fs::apfs::meta::get_timestamp};
+use crate::arch::io::IoVec;
 
 pub const AT_EMPTY_PATH: u64 = 0x1000;
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -364,6 +364,10 @@ pub enum EpollOp {
 pub enum SocketOptions {
     /* Setsockoptions(2) level. Thanks to BSD these must match IPPROTO_xxx */
     SolIp = 0,
+    SoReuseAddr = 2,
+    SoError = 4,
+    SoRcvTimeo = 20,
+    SoSndTimeo = 21,
     /// This option is used to allow an application to provide its own IP header instead of relying
     /// on the kernel to generate it.
     IpHdrincl = 3,
@@ -418,7 +422,7 @@ pub enum Itimer {
     /// This timer counts down against the user-mode CPU time consumed by the process.
     ItimerVirtual = 1,
     /// This timer counts down against the total (i.e., both user and system) CPU time consumed by the process.
-    /// (The measurement includes CPU time consumed by all threads in the process.) 
+    /// (The measurement includes CPU time consumed by all threads in the process.)
     ItimerProf = 2,
     #[num_enum(default)]
     ItimerUnknown,
@@ -430,13 +434,32 @@ pub enum Itimer {
 #[repr(C)]
 pub struct MsgHdr {
     pub msg_name: *mut SockAddr,
-    pub msg_namelen: u64,
+    pub msg_namelen: u32,
     pub msg_iov: *mut IoVec,
     pub msg_iovlen: u64,
     pub msg_control: u64,
     pub msg_controllen: u64,
-    pub msg_flags: u64,
+    pub msg_flags: u32,
 }
+
+/// Linux x86-64 statfs(2) and fstatfs(2) ABI, including the reserved words.
+#[repr(C)]
+pub struct StatFs {
+    pub f_type: u64,
+    pub f_bsize: u64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [u32; 2],
+    pub f_namelen: u64,
+    pub f_frsize: u64,
+    pub f_flags: u64,
+    pub f_spare: [u64; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<StatFs>() == 120);
 
 #[derive(Debug, Clone)]
 /// Struct representing file status information, as returned by the `newfstatat()` system call.
@@ -501,7 +524,7 @@ pub enum FcntlCommand {
 #[repr(C)]
 pub struct Pollfd {
     /// file descriptor
-    pub fd: i64,
+    pub fd: i32,
     /// requested events
     pub events: u16,
     /// returned events
@@ -526,6 +549,9 @@ pub fn to_stat_mode(metadata: &Metadata) -> u32 {
 
 impl From<Metadata> for Stat {
     fn from(metadata: Metadata) -> Self {
+        let nanos = |time: rcore_fs::vfs::Timespec| {
+            core::time::Duration::new(time.sec as u64, time.nsec as u32).as_nanos() as u64
+        };
         Self {
             st_dev: metadata.dev as _,
             st_ino: metadata.inode as _,
@@ -550,9 +576,9 @@ impl From<Metadata> for Stat {
                 tv_sec: metadata.ctime.sec as _,
                 tv_nsec: metadata.ctime.nsec as _,
             },
-            st_atime: get_timestamp(metadata.atime).as_nanos() as _,
-            st_mtime: get_timestamp(metadata.mtime).as_nanos() as _,
-            st_ctime: get_timestamp(metadata.ctime).as_nanos() as _,
+            st_atime: nanos(metadata.atime),
+            st_mtime: nanos(metadata.mtime),
+            st_ctime: nanos(metadata.ctime),
         }
     }
 }
@@ -569,6 +595,33 @@ pub struct Dirent {
     /// The type.
     pub d_type: u8,
 }
+
+/// Linux x86_64 sysinfo. Include all padding so no uninitialized bytes
+/// are copied to user space.
+#[derive(Default)]
+#[repr(C)]
+pub struct SysInfo {
+    pub uptime: i64,
+    pub loads: [u64; 3],
+    pub totalram: u64,
+    pub freeram: u64,
+    pub sharedram: u64,
+    pub bufferram: u64,
+    pub totalswap: u64,
+    pub freeswap: u64,
+    pub procs: u16,
+    pub padding: [u8; 6],
+    pub totalhigh: u64,
+    pub freehigh: u64,
+    pub mem_unit: u32,
+    pub reserved: [u8; 4],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SysInfo>() == 112);
+    assert!(core::mem::offset_of!(SysInfo, totalram) == 32);
+    assert!(core::mem::offset_of!(SysInfo, mem_unit) == 104);
+};
 
 #[derive(Clone, Debug)]
 #[repr(C)]
@@ -625,3 +678,19 @@ impl Utsname {
         }
     }
 }
+
+pub fn poll_mask(requested: u16, status: rcore_fs::vfs::PollStatus, hung_up: bool) -> u16 {
+    let mut result = PollEvents::empty();
+    result.set(
+        PollEvents::IN,
+        status.read && requested & PollEvents::IN.bits() != 0,
+    );
+    result.set(
+        PollEvents::OUT,
+        status.write && requested & PollEvents::OUT.bits() != 0,
+    );
+    result.set(PollEvents::ERR, status.error);
+    result.set(PollEvents::HUP, hung_up);
+    result.bits()
+}
+const _: () = assert!(core::mem::size_of::<Pollfd>() == 8);

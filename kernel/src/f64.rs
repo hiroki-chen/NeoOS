@@ -19,7 +19,7 @@ pub use core::f64::{
     MIN_EXP, MIN_POSITIVE, NAN, NEG_INFINITY, RADIX,
 };
 
-impl f64 {
+impl crate::float::FloatExt for f64 {
     /// Returns the largest integer less than or equal to `self`.
     ///
     /// # Examples
@@ -33,10 +33,8 @@ impl f64 {
     /// assert_eq!(g.floor(), 3.0);
     /// assert_eq!(h.floor(), -4.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn floor(self) -> f64 {
+    fn floor(self) -> f64 {
         libm::floor(self)
     }
 
@@ -51,10 +49,8 @@ impl f64 {
     /// assert_eq!(f.ceil(), 4.0);
     /// assert_eq!(g.ceil(), 4.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn ceil(self) -> f64 {
+    fn ceil(self) -> f64 {
         libm::ceil(self)
     }
 
@@ -70,10 +66,8 @@ impl f64 {
     /// assert_eq!(f.round(), 3.0);
     /// assert_eq!(g.round(), -3.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn round(self) -> f64 {
+    fn round(self) -> f64 {
         libm::round(self)
     }
 
@@ -91,10 +85,8 @@ impl f64 {
     /// assert_eq!(g.trunc(), 3.0);
     /// assert_eq!(h.trunc(), -3.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn trunc(self) -> f64 {
+    fn trunc(self) -> f64 {
         libm::trunc(self)
     }
 
@@ -111,89 +103,9 @@ impl f64 {
     /// assert!(abs_difference_x < 1e-10);
     /// assert!(abs_difference_y < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn fract(self) -> f64 {
+    fn fract(self) -> f64 {
         self - self.trunc()
-    }
-
-    /// Computes the absolute value of `self`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let x = 3.5_f64;
-    /// let y = -3.5_f64;
-    ///
-    /// let abs_difference_x = (x.abs() - x).abs();
-    /// let abs_difference_y = (y.abs() - (-y)).abs();
-    ///
-    /// assert!(abs_difference_x < 1e-10);
-    /// assert!(abs_difference_y < 1e-10);
-    ///
-    /// assert!(f64::NAN.abs().is_nan());
-    /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
-    #[inline]
-    pub fn abs(self) -> f64 {
-        libm::fabs(self)
-    }
-
-    /// Returns a number that represents the sign of `self`.
-    ///
-    /// - `1.0` if the number is positive, `+0.0` or `INFINITY`
-    /// - `-1.0` if the number is negative, `-0.0` or `NEG_INFINITY`
-    /// - NaN if the number is NaN
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let f = 3.5_f64;
-    ///
-    /// assert_eq!(f.signum(), 1.0);
-    /// assert_eq!(f64::NEG_INFINITY.signum(), -1.0);
-    ///
-    /// assert!(f64::NAN.signum().is_nan());
-    /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
-    #[inline]
-    pub fn signum(self) -> f64 {
-        if self.is_nan() {
-            Self::NAN
-        } else {
-            1.0_f64.copysign(self)
-        }
-    }
-
-    /// Returns a number composed of the magnitude of `self` and the sign of
-    /// `sign`.
-    ///
-    /// Equal to `self` if the sign of `self` and `sign` are the same, otherwise
-    /// equal to `-self`. If `self` is a NaN, then a NaN with the sign bit of
-    /// `sign` is returned. Note, however, that conserving the sign bit on NaN
-    /// across arithmetical operations is not generally guaranteed.
-    /// See [explanation of NaN as a special value](primitive@f32) for more info.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let f = 3.5_f64;
-    ///
-    /// assert_eq!(f.copysign(0.42), 3.5_f64);
-    /// assert_eq!(f.copysign(-0.42), -3.5_f64);
-    /// assert_eq!((-f).copysign(0.42), 3.5_f64);
-    /// assert_eq!((-f).copysign(-0.42), -3.5_f64);
-    ///
-    /// assert!(f64::NAN.copysign(1.0).is_nan());
-    /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
-    #[inline]
-    pub fn copysign(self, sign: f64) -> f64 {
-        libm::copysign(self, sign)
     }
 
     /// Fused multiply-add. Computes `(self * a) + b` with only one rounding
@@ -216,10 +128,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn mul_add(self, a: f64, b: f64) -> f64 {
+    fn mul_add(self, a: f64, b: f64) -> f64 {
         libm::fma(self, a, b)
     }
 
@@ -240,10 +150,8 @@ impl f64 {
     /// assert_eq!(a.div_euclid(-b), -1.0); // 7.0 >= -4.0 * -1.0
     /// assert_eq!((-a).div_euclid(-b), 2.0); // -7.0 >= -4.0 * 2.0
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn div_euclid(self, rhs: f64) -> f64 {
+    fn div_euclid(self, rhs: f64) -> f64 {
         let q = (self / rhs).trunc();
         if self % rhs < 0.0 {
             return if rhs > 0.0 { q - 1.0 } else { q + 1.0 };
@@ -274,10 +182,8 @@ impl f64 {
     /// // limitation due to round-off error
     /// assert!((-f64::EPSILON).rem_euclid(3.0) != 0.0);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn rem_euclid(self, rhs: f64) -> f64 {
+    fn rem_euclid(self, rhs: f64) -> f64 {
         let r = self % rhs;
         if r < 0.0 {
             r + rhs.abs()
@@ -300,10 +206,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn powi(self, n: i32) -> f64 {
+    fn powi(self, n: i32) -> f64 {
         {
             libm::pow(self, n as f64)
         }
@@ -319,10 +223,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn powf(self, n: f64) -> f64 {
+    fn powf(self, n: f64) -> f64 {
         libm::pow(self, n)
     }
 
@@ -343,10 +245,8 @@ impl f64 {
     /// assert!(negative.sqrt().is_nan());
     /// assert!(negative_zero.sqrt() == negative_zero);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn sqrt(self) -> f64 {
+    fn sqrt(self) -> f64 {
         libm::sqrt(self)
     }
 
@@ -364,10 +264,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn exp(self) -> f64 {
+    fn exp(self) -> f64 {
         libm::exp(self)
     }
 
@@ -383,10 +281,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn exp2(self) -> f64 {
+    fn exp2(self) -> f64 {
         libm::exp2(self)
     }
 
@@ -404,11 +300,9 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn ln(self) -> f64 {
-        self.log_wrapper(libm::log)
+    fn ln(self) -> f64 {
+        libm::log(self)
     }
 
     /// Returns the logarithm of the number with respect to an arbitrary base.
@@ -427,10 +321,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn log(self, base: f64) -> f64 {
+    fn log(self, base: f64) -> f64 {
         self.ln() / base.ln()
     }
 
@@ -446,16 +338,9 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn log2(self) -> f64 {
-        self.log_wrapper(|n| {
-            #[cfg(target_os = "android")]
-            return crate::sys::android::log2f64(n);
-            #[cfg(not(target_os = "android"))]
-            return libm::log2(n);
-        })
+    fn log2(self) -> f64 {
+        libm::log2(self)
     }
 
     /// Returns the base 10 logarithm of the number.
@@ -470,11 +355,9 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn log10(self) -> f64 {
-        self.log_wrapper(libm::log10)
+    fn log10(self) -> f64 {
+        libm::log10(self)
     }
 
     /// The positive difference of two numbers.
@@ -494,10 +377,8 @@ impl f64 {
     /// assert!(abs_difference_x < 1e-10);
     /// assert!(abs_difference_y < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn abs_sub(self, other: f64) -> f64 {
+    fn abs_sub(self, other: f64) -> f64 {
         libm::fdim(self, other)
     }
 
@@ -513,10 +394,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn cbrt(self) -> f64 {
+    fn cbrt(self) -> f64 {
         libm::cbrt(self)
     }
 
@@ -534,10 +413,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn hypot(self, other: f64) -> f64 {
+    fn hypot(self, other: f64) -> f64 {
         libm::hypot(self, other)
     }
 
@@ -552,10 +429,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn sin(self) -> f64 {
+    fn sin(self) -> f64 {
         {
             libm::sin(self)
         }
@@ -572,10 +447,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn cos(self) -> f64 {
+    fn cos(self) -> f64 {
         libm::cos(self)
     }
 
@@ -589,10 +462,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-14);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn tan(self) -> f64 {
+    fn tan(self) -> f64 {
         libm::tan(self)
     }
 
@@ -610,10 +481,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn asin(self) -> f64 {
+    fn asin(self) -> f64 {
         libm::asin(self)
     }
 
@@ -631,10 +500,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn acos(self) -> f64 {
+    fn acos(self) -> f64 {
         libm::acos(self)
     }
 
@@ -651,10 +518,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn atan(self) -> f64 {
+    fn atan(self) -> f64 {
         libm::atan(self)
     }
 
@@ -684,10 +549,8 @@ impl f64 {
     /// assert!(abs_difference_1 < 1e-10);
     /// assert!(abs_difference_2 < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn atan2(self, other: f64) -> f64 {
+    fn atan2(self, other: f64) -> f64 {
         libm::atan2(self, other)
     }
 
@@ -706,9 +569,8 @@ impl f64 {
     /// assert!(abs_difference_0 < 1e-10);
     /// assert!(abs_difference_1 < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
     #[inline]
-    pub fn sin_cos(self) -> (f64, f64) {
+    fn sin_cos(self) -> (f64, f64) {
         (self.sin(), self.cos())
     }
 
@@ -726,10 +588,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-20);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn exp_m1(self) -> f64 {
+    fn exp_m1(self) -> f64 {
         libm::expm1(self)
     }
 
@@ -747,10 +607,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-20);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn ln_1p(self) -> f64 {
+    fn ln_1p(self) -> f64 {
         libm::log1p(self)
     }
 
@@ -769,10 +627,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn sinh(self) -> f64 {
+    fn sinh(self) -> f64 {
         libm::sinh(self)
     }
 
@@ -791,10 +647,8 @@ impl f64 {
     /// // Same result
     /// assert!(abs_difference < 1.0e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn cosh(self) -> f64 {
+    fn cosh(self) -> f64 {
         libm::cosh(self)
     }
 
@@ -813,10 +667,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1.0e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn tanh(self) -> f64 {
+    fn tanh(self) -> f64 {
         libm::tanh(self)
     }
 
@@ -832,10 +684,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1.0e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn asinh(self) -> f64 {
+    fn asinh(self) -> f64 {
         (self.abs() + ((self * self) + 1.0).sqrt())
             .ln()
             .copysign(self)
@@ -853,10 +703,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1.0e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn acosh(self) -> f64 {
+    fn acosh(self) -> f64 {
         if self < 1.0 {
             Self::NAN
         } else {
@@ -876,35 +724,8 @@ impl f64 {
     ///
     /// assert!(abs_difference < 1.0e-10);
     /// ```
-    #[rustc_allow_incoherent_impl]
-    #[must_use = "method returns a new number and does not mutate the original value"]
     #[inline]
-    pub fn atanh(self) -> f64 {
+    fn atanh(self) -> f64 {
         0.5 * ((2.0 * self) / (1.0 - self)).ln_1p()
-    }
-
-    // Solaris/Illumos requires a wrapper around log, log2, and log10 functions
-    // because of their non-standard behavior (e.g., log(-n) returns -Inf instead
-    // of expected NaN).
-    #[allow(clippy::if_same_then_else)]
-    #[rustc_allow_incoherent_impl]
-    fn log_wrapper<F: Fn(f64) -> f64>(self, log_fn: F) -> f64 {
-        if !cfg!(any(target_os = "solaris", target_os = "illumos")) {
-            log_fn(self)
-        } else if self.is_finite() {
-            if self > 0.0 {
-                log_fn(self)
-            } else if self == 0.0 {
-                Self::NEG_INFINITY // log(0) = -Inf
-            } else {
-                Self::NAN // log(-n) = NaN
-            }
-        } else if self.is_nan() {
-            self // log(NaN) = NaN
-        } else if self > 0.0 {
-            self // log(Inf) = Inf
-        } else {
-            Self::NAN // log(-Inf) = NaN
-        }
     }
 }

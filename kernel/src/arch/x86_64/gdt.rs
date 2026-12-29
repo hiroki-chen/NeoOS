@@ -11,7 +11,10 @@
 //! action.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicU16, AtomicU32, Ordering},
+};
 use x86_64::{
     registers::model_specific::{GsBase, Star},
     structures::{
@@ -81,15 +84,13 @@ pub unsafe fn init_ap_gdt(gdt_addr: u64) {
     kinfo!("gdtr addr = {:#x}", gdtr_addr);
     kinfo!("gdt addr = {:#x}", gdt_addr);
     kinfo!("gdt size = {:#x}", gdt_size);
-    core::intrinsics::atomic_store_seqcst(gdtr_addr as *mut u32, gdt_size as u32 - 1);
-    core::intrinsics::atomic_store_seqcst(
-        (gdtr_addr as *mut u32).add(1) as *mut u16,
-        virt_to_phys(gdt_addr) as u16,
-    );
+    AtomicU32::from_ptr(gdtr_addr as *mut u32).store(gdt_size as u32 - 1, Ordering::SeqCst);
+    AtomicU16::from_ptr((gdtr_addr as *mut u32).add(1).cast())
+        .store(virt_to_phys(gdt_addr) as u16, Ordering::SeqCst);
 
     // Copy the GDT entries.
     AP_TRAMPOLINE_GDT.iter().enumerate().for_each(|(idx, d)| {
-        core::intrinsics::atomic_store_seqcst((gdt_addr as *mut u16).add(idx), *d);
+        AtomicU16::from_ptr((gdt_addr as *mut u16).add(idx)).store(*d, Ordering::SeqCst);
     });
 }
 

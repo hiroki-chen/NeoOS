@@ -40,6 +40,7 @@ pub fn tick_microsecond() -> Duration {
 
 pub fn handle_timer() {
     if cpu_id() == *BSP_ID.get().unwrap_or(&0) as usize {
+        TICK_WALL.fetch_add(1, Ordering::Relaxed);
         MONOTONIC_TICK.fetch_add(0x1, Ordering::Relaxed);
         // Only the primary core can do tick.
         let prev = TICK.fetch_add(0x1, Ordering::Release);
@@ -55,8 +56,6 @@ pub fn handle_timer() {
             send_ipi(|| {}, None, false, IpiType::WakeUp);
         }
     }
-    // Do tick.
-    TICK_WALL.fetch_add(0x1, Ordering::Relaxed);
 
     if APIC_UP.load(Ordering::Relaxed) {
         TRIGGER.lock().expire(rdtsc_timer());

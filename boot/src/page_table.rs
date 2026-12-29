@@ -58,7 +58,6 @@ pub struct OsFrameAllocator<M>
 where
     M: ExactSizeIterator<Item = &'static MemoryDescriptor> + Clone,
 {
-    #[allow(unused)]
     original: M,
     memory_map: M,
     current_descriptor: Option<&'static MemoryDescriptor>,
@@ -71,12 +70,10 @@ where
 {
     /// Creates a new frame allocator based on the given legacy memory regions.
     ///
-    /// Skips the frame at physical address zero to avoid potential problems. For example
-    /// identity-mapping the frame at address zero is not valid in Rust, because Rust's `core`
-    /// library assumes that references can never point to virtual address `0`.  
+    /// Reserve low memory for the real-mode AP trampoline at 0xf000.
+    /// Neither the loader nor the kernel may reuse it for page tables.
     pub fn new(memory_map: M) -> Self {
-        // skip frame 0 because the rust core library does not see 0 as a valid address
-        let start_frame = PhysFrame::containing_address(PhysAddr::new(PAGE_SIZE));
+        let start_frame = PhysFrame::containing_address(PhysAddr::new(0x10_0000));
         Self::new_starting_at(start_frame, memory_map)
     }
 
@@ -93,8 +90,7 @@ where
     fn allocate(&mut self, d: &MemoryDescriptor) -> Option<PhysFrame<Size4KiB>> {
         let start_addr = PhysAddr::new(d.phys_start);
         let start_frame = PhysFrame::containing_address(start_addr);
-        let end_addr = start_addr + d.page_count * PAGE_SIZE;
-        let end_frame = PhysFrame::containing_address(end_addr - 1u64);
+        let end_frame = start_frame + d.page_count;
 
         // increase self.next_frame to start_frame if smaller
         if self.next_frame < start_frame {
@@ -110,17 +106,16 @@ where
         }
     }
 
-    pub fn refactor_mmap_storage(&self, mmap_ptr: *mut u8, entry_size: usize) {
-        // Refactor mmap.
-        for (index, descriptor) in self.memory_map.clone().enumerate() {
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    descriptor as *const MemoryDescriptor as *const u8,
-                    mmap_ptr.add(index * entry_size),
-                    entry_size,
-                );
-            }
-        }
+    /// The iterator has already advanced past the descriptor being allocated
+    /// from. Its unused tail can account for almost all of the machine's RAM.
+    pub fn remaining_map(self) -> impl Iterator<Item = MemoryDescriptor> {
+        let tail = self.current_descriptor.copied().and_then(|mut d| {
+            let next = self.next_frame.start_address().as_u64();
+            d.page_count -= (next - d.phys_start) / PAGE_SIZE;
+            d.phys_start = next;
+            (d.page_count > 0).then_some(d)
+        });
+        tail.into_iter().chain(self.memory_map.copied())
     }
 }
 
@@ -130,7 +125,7 @@ where
     S: PageSize,
 {
     fn max_phys_addr(&self) -> u64 {
-        self.memory_map
+        self.original
             .clone()
             .map(|d| d.phys_start + d.page_count * S::SIZE)
             .max()
@@ -548,18 +543,20 @@ fn handle_bss_section(
 }
 
 /// Performs a jump into the entry of the kernel so that bootloader no long works.
+// map_context_switch identity-maps this function's address. An inlined copy
+// in the caller would fault on the first instruction after the CR3 write.
+#[inline(never)]
 pub unsafe fn context_switch(
     page_tables: &PageTables,
     entry: u64,
     header_address: u64,
     stack_top: u64,
 ) -> ! {
-    asm!("mov cr3, {}; mov rsp, {}; push 0x0; call {}",
+    // The kernel uses the System V ABI. Keep RSP 16-byte aligned before CALL.
+    asm!("mov cr3, {}; mov rsp, {}; call {}",
         in(reg) page_tables.kernel_level_4_frame.start_address().as_u64(),
         in(reg) stack_top,
         in(reg) entry,
-        in("rdi") header_address);
-    loop {
-        asm!("nop");
-    }
+        in("rdi") header_address,
+        options(noreturn));
 }

@@ -7,6 +7,7 @@ use alloc::{
     format,
     string::String,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use lazy_static::lazy_static;
 use rcore_fs::vfs::{
@@ -20,42 +21,86 @@ use self::{maps::Maps, selfdir::SelfDir};
 
 use super::INODE_COUNT;
 
+pub(crate) const PROC_ID: usize = 2;
+pub(crate) const SYS_ID: usize = 3;
+
+fn mounts() -> String {
+    super::MOUNTS.get().cloned().unwrap_or_default()
+}
+
 pub mod maps;
+mod meminfo;
 pub mod selfdir;
 
 lazy_static! {
+    // Both pseudo-filesystems use the same read-only directory implementation.
+    pub static ref SYS_FS: Arc<ProcFileSystem> = ProcFileSystem::sysfs();
     pub static ref PROC_FS: Arc<ProcFileSystem> = ProcFileSystem::new();
 }
 
 pub struct ProcFileSystem {
-    /// The mount point directory. Should be /proc.
+    dev: usize,
+    /// The root of a synthetic directory tree.
     mount_point: Arc<ProcInode>,
 }
 
 impl ProcFileSystem {
-    pub fn new() -> Arc<Self> {
+    fn empty(dev: usize) -> Arc<Self> {
         let fs = Arc::new(Self {
-            mount_point: ProcInode::new(None),
+            dev,
+            mount_point: ProcInode::new(None, None),
         });
-        // Add `self`.
-        fs.mount_point
-            .children
-            .write()
-            .insert("self".into(), SelfDir::new(Arc::downgrade(&fs.mount_point)));
         *fs.mount_point.fs.write() = Arc::downgrade(&fs);
+        fs
+    }
+
+    fn sysfs() -> Arc<Self> {
+        let fs = Self::empty(SYS_ID);
+        let cpus = crate::arch::cpu::CPU_NUM.get().copied().unwrap_or(1);
+        let cpu = fs
+            .mount_point
+            .child("devices", None)
+            .child("system", None)
+            .child("cpu", None);
+        for id in 0..cpus {
+            cpu.child(&format!("cpu{id}"), None);
+        }
+        let range = if cpus == 1 {
+            String::from("0\n")
+        } else {
+            format!("0-{}\n", cpus - 1)
+        };
+        for name in ["online", "present", "possible"] {
+            cpu.child(name, Some(range.clone()));
+        }
+        fs
+    }
+
+    pub fn new() -> Arc<Self> {
+        let fs = Self::empty(PROC_ID);
+        fs.mount_point.generated_file("mounts", mounts);
+        fs.mount_point.generated_file("meminfo", meminfo::render);
+        // Add the self directory.
+        fs.mount_point.children.write().insert(
+            "self".into(),
+            Entry::Node(SelfDir::new(Arc::downgrade(&fs.mount_point))),
+        );
         fs
     }
 
     /// Inserts a new device inode. Should be called when a new process is created.
     pub fn add_new(&self, pid: u64) {
-        let inode_id = INODE_COUNT.fetch_add(0x1, Ordering::SeqCst);
-        let pid_dir = ProcInode::new(Some(Arc::downgrade(&self.mount_point)));
+        let pid_dir = ProcInode::new(Some(&self.mount_point), None);
+        pid_dir.generated_file("mounts", mounts);
 
         // Create some files.
         let mut children = pid_dir.children.write();
         children.insert(
             "maps".into(),
-            Arc::new(Maps::new(pid, INODE_COUNT.fetch_add(0x1, Ordering::SeqCst))),
+            Entry::Node(Arc::new(Maps::new(
+                pid,
+                INODE_COUNT.fetch_add(0x1, Ordering::SeqCst),
+            ))),
         );
         drop(children);
 
@@ -63,7 +108,7 @@ impl ProcFileSystem {
         self.mount_point
             .children
             .write()
-            .insert(format!("{pid}"), pid_dir);
+            .insert(format!("{pid}"), Entry::Node(pid_dir));
         kdebug!("added {pid} into the /proc filesystem");
     }
 }
@@ -79,43 +124,90 @@ impl FileSystem for ProcFileSystem {
 
     fn info(&self) -> FsInfo {
         FsInfo {
-            bsize: 0,
-            frsize: 0,
+            bsize: crate::arch::PAGE_SIZE,
+            frsize: crate::arch::PAGE_SIZE,
             blocks: 0,
             bfree: 0,
             bavail: 0,
             files: 0,
             ffree: 0,
-            namemax: 0,
+            namemax: 255,
         }
     }
+}
+
+#[derive(Clone)]
+enum Entry {
+    Node(Arc<dyn INode>),
+    Generated { id: u64, render: fn() -> String },
 }
 
 pub struct ProcInode {
     id: u64,
     parent_ptr: Weak<Self>,
+    self_ptr: Weak<Self>,
+    contents: Option<String>,
     fs: RwLock<Weak<ProcFileSystem>>,
-    /// String looks like "pid/filename".
-    children: RwLock<BTreeMap<String, Arc<dyn INode>>>,
+    children: RwLock<BTreeMap<String, Entry>>,
 }
 
 impl ProcInode {
-    pub fn new(parent: Option<Weak<Self>>) -> Arc<Self> {
-        let id = INODE_COUNT.fetch_add(1, Ordering::SeqCst);
-        let parent_ptr = parent.unwrap_or_default();
+    fn new(parent: Option<&Arc<Self>>, contents: Option<String>) -> Arc<Self> {
+        Self::with_id(parent, contents, INODE_COUNT.fetch_add(1, Ordering::SeqCst))
+    }
 
-        Arc::new(Self {
+    fn with_id(parent: Option<&Arc<Self>>, contents: Option<String>, id: u64) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
             id,
-            parent_ptr,
-            fs: RwLock::new(Weak::default()),
+            parent_ptr: parent.map(Arc::downgrade).unwrap_or_else(|| this.clone()),
+            self_ptr: this.clone(),
+            contents,
+            fs: RwLock::new(parent.map(|p| p.fs.read().clone()).unwrap_or_default()),
             children: RwLock::new(BTreeMap::new()),
         })
+    }
+
+    fn child(self: &Arc<Self>, name: &str, contents: Option<String>) -> Arc<Self> {
+        let child = Self::new(Some(self), contents);
+        self.children
+            .write()
+            .insert(name.into(), Entry::Node(child.clone()));
+        child
+    }
+
+    fn generated_file(&self, name: &str, render: fn() -> String) {
+        let id = INODE_COUNT.fetch_add(1, Ordering::SeqCst);
+        self.children
+            .write()
+            .insert(name.into(), Entry::Generated { id, render });
     }
 }
 
 impl INode for ProcInode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        Err(FsError::IsDir)
+        let data = self.contents.as_ref().ok_or(FsError::IsDir)?.as_bytes();
+        let n = buf.len().min(data.len().saturating_sub(offset));
+        if n > 0 {
+            buf[..n].copy_from_slice(&data[offset..offset + n]);
+        }
+        Ok(n)
+    }
+
+    fn list(&self) -> Result<Vec<(usize, String)>> {
+        if self.contents.is_some() {
+            return Err(FsError::NotDir);
+        }
+        self.children
+            .read()
+            .iter()
+            .map(|(name, child)| {
+                let ino = match child {
+                    Entry::Node(node) => node.metadata()?.inode,
+                    Entry::Generated { id, .. } => *id as usize,
+                };
+                Ok((ino, name.clone()))
+            })
+            .collect()
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
@@ -144,30 +236,53 @@ impl INode for ProcInode {
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         Ok(match name {
-            ".." => self.parent_ptr.upgrade().unwrap(),
-            "." => unsafe { Arc::from_raw(self) },
-            name => self
-                .children
-                .read()
-                .get(name)
-                .cloned()
-                .ok_or(FsError::NoDevice)?,
+            ".." => self.parent_ptr.upgrade().ok_or(FsError::EntryNotFound)?,
+            "." => self.self_ptr.upgrade().ok_or(FsError::EntryNotFound)?,
+            name => {
+                let entry = self
+                    .children
+                    .read()
+                    .get(name)
+                    .cloned()
+                    .ok_or(FsError::EntryNotFound)?;
+                match entry {
+                    Entry::Node(node) => node,
+                    // Keep a consistent snapshot for short reads on one fd.
+                    // Another lookup gets fresh contents with the same inode id.
+                    Entry::Generated { id, render } => {
+                        let parent = self.self_ptr.upgrade().ok_or(FsError::EntryNotFound)?;
+                        Self::with_id(Some(&parent), Some(render()), id)
+                    }
+                }
+            }
         })
     }
 
     fn metadata(&self) -> Result<Metadata> {
         Ok(Metadata {
-            dev: 0,
+            dev: self.fs.read().upgrade().ok_or(FsError::NoDevice)?.dev,
             inode: self.id as _,
-            size: self.children.read().len(),
+            size: self
+                .contents
+                .as_ref()
+                .map(|s| s.len())
+                .unwrap_or_else(|| self.children.read().len()),
             blk_size: 0,
             blocks: 0,
             atime: Timespec { sec: 0, nsec: 0 },
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
-            type_: FileType::Dir,
-            mode: 0o755,
-            nlinks: 2,
+            type_: if self.contents.is_some() {
+                FileType::File
+            } else {
+                FileType::Dir
+            },
+            mode: if self.contents.is_some() {
+                0o444
+            } else {
+                0o555
+            },
+            nlinks: if self.contents.is_some() { 1 } else { 2 },
             uid: 0,
             gid: 0,
             rdev: 0,

@@ -1,13 +1,18 @@
 //! Syscalls that cannot be categorized.
 
+use crate::{
+    arch::interrupt::timer::tick_microsecond, process::scheduler::wait_for_interrupt,
+    signal::pending_action,
+};
 use alloc::sync::Arc;
+use core::time::Duration;
 
 use crate::{
     arch::interrupt::SYSCALL_REGS_NUM,
     dummy_impl,
     error::{Errno, KResult},
     process::thread::{Thread, ThreadContext},
-    sys::{Time, Timespec, Timeval, Timezone, Utsname},
+    sys::{SysInfo, Time, Timespec, Timeval, Timezone, Utsname},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -79,6 +84,33 @@ pub fn sys_uname(
     Ok(0)
 }
 
+/// BusyBox reads RAM and swap from sysinfo and supplements them with
+/// MemAvailable and the cache counters from /proc/meminfo.
+pub fn sys_sysinfo(thread: &Arc<Thread>, addr: u64) -> KResult<usize> {
+    let size = core::mem::size_of::<SysInfo>();
+    if addr == 0 || addr.checked_add(size as u64).is_none() {
+        return Err(Errno::EFAULT);
+    }
+    let (total, free) = crate::memory::physical_memory_bytes();
+    let procs = crate::process::thread::THREAD_TABLE.read().len();
+    let info = SysInfo {
+        uptime: tick_microsecond().as_secs() as i64,
+        totalram: total as u64,
+        freeram: free as u64,
+        procs: procs.min(u16::MAX as usize) as u16,
+        mem_unit: 1,
+        ..SysInfo::default()
+    };
+    let dst = thread
+        .vm
+        .lock()
+        .get_mut_slice::<u8>(addr, size)
+        .map_err(|_| Errno::EFAULT)?;
+    // The caller may provide an unaligned buffer.
+    unsafe { dst.as_mut_ptr().cast::<SysInfo>().write_unaligned(info) };
+    Ok(0)
+}
+
 /// The functions gettimeofday() and settimeofday() can get and set the time as well as a timezone.
 pub fn sys_gettimeofday(
     thread: &Arc<Thread>,
@@ -93,20 +125,23 @@ pub fn sys_gettimeofday(
         .map_err(|_| Errno::EINVAL)?;
 
     let vm = thread.vm.lock();
-    let p_tv = vm.get_mut_ptr(tv)?;
-    // The use of the timezone structure is obsolete; the tz argument should normally be specified as NULL.
-    let p_tz = vm.get_mut_ptr::<Timezone>(tz)?;
-    if !p_tz.is_null() {
-        return Err(Errno::EINVAL);
+    if tz != 0 {
+        unsafe {
+            vm.get_mut_ptr(tz)?.write(Timezone {
+                tz_minuteswest: 0,
+                tz_dsttime: 0,
+            })?;
+        }
     }
-
-    unsafe {
-        p_tv.write(Timeval {
-            tv_sec: time.as_secs() as _,
-            tv_usec: time.as_micros() as _,
-        })
-        .map(|_| 0)
+    if tv != 0 {
+        unsafe {
+            vm.get_mut_ptr(tv)?.write(Timeval {
+                tv_sec: time.as_secs() as _,
+                tv_usec: time.subsec_micros() as _,
+            })?;
+        }
     }
+    Ok(0)
 }
 
 /// time() returns the time as the number of seconds since the Epoch, 1970-01-01 00:00:00 +0000 (UTC).
@@ -122,11 +157,13 @@ pub fn sys_time(
         .map_err(|_| Errno::EINVAL)?;
 
     let tloc = syscall_registers[0];
-    let p_tloc = thread.vm.lock().get_mut_ptr(tloc)?;
-    unsafe {
-        p_tloc.write(Time {
-            time: time.as_secs() as _,
-        })?;
+    if tloc != 0 {
+        let p_tloc = thread.vm.lock().get_mut_ptr(tloc)?;
+        unsafe {
+            p_tloc.write(Time {
+                time: time.as_secs() as _,
+            })?;
+        }
     }
 
     Ok(time.as_secs() as _)
@@ -142,10 +179,11 @@ pub fn sys_getgroups(
     let size = syscall_registers[0];
     let list = syscall_registers[1];
 
-    let list = unsafe { core::slice::from_raw_parts_mut(list as *mut u64, size as _) };
+    if size == 0 {
+        return Ok(1);
+    }
     let gid = thread.parent.lock().process_group_id;
-
-    list[0] = gid;
+    thread.vm.lock().get_mut_slice::<u32>(list, 1)?[0] = gid as u32;
     Ok(1)
 }
 
@@ -154,21 +192,77 @@ pub fn sys_clock_gettime(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    // We do not have clock id and always retrieve global clock.
-    let _clock_id = syscall_registers[0];
-    let tp = syscall_registers[1];
-
-    let p_tp = thread.vm.lock().get_mut_ptr(tp)?;
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Errno::EINVAL)?;
-
+    let time = clock_now(syscall_registers[0])?;
     unsafe {
-        p_tp.write(Timespec {
-            tv_sec: time.as_secs(),
-            tv_nsec: time.as_nanos() as _,
-        })
-        .map(|_| 0)
+        thread
+            .vm
+            .lock()
+            .get_mut_ptr(syscall_registers[1])?
+            .write(timespec(time))?;
+    }
+    Ok(0)
+}
+
+fn timespec(time: Duration) -> Timespec {
+    Timespec {
+        tv_sec: time.as_secs(),
+        tv_nsec: time.subsec_nanos() as u64,
+    }
+}
+
+fn clock_now(id: u64) -> KResult<Duration> {
+    match id {
+        0 | 5 => SystemTime::now().duration_since(UNIX_EPOCH),
+        1 | 4 | 6 | 7 => Ok(tick_microsecond()),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// Relative sleeps use the monotonic scheduler clock even for CLOCK_REALTIME.
+pub async fn sys_nanosleep(
+    thread: &Arc<Thread>,
+    clock: u64,
+    flags: u64,
+    request: u64,
+    remaining: u64,
+) -> KResult<usize> {
+    if !matches!(clock, 0 | 1 | 7) || flags > 1 {
+        return Err(Errno::EINVAL);
+    }
+    if request == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let ts = unsafe { thread.vm.lock().get_ptr::<Timespec>(request)?.read()? };
+    if ts.tv_sec > i64::MAX as u64 || ts.tv_nsec >= 1_000_000_000 {
+        return Err(Errno::EINVAL);
+    }
+    let duration = Duration::new(ts.tv_sec, ts.tv_nsec as u32);
+    let absolute = flags == 1;
+    let now = tick_microsecond();
+    let delay = if absolute {
+        duration.saturating_sub(clock_now(clock)?)
+    } else {
+        duration
+    };
+    let deadline = now.saturating_add(delay);
+    loop {
+        let left = deadline.saturating_sub(tick_microsecond());
+        if left.is_zero() {
+            return Ok(0);
+        }
+        if pending_action(thread).is_some() {
+            if !absolute && remaining != 0 {
+                unsafe {
+                    thread
+                        .vm
+                        .lock()
+                        .get_mut_ptr(remaining)?
+                        .write(timespec(left))?;
+                }
+            }
+            return Err(Errno::EINTR);
+        }
+        wait_for_interrupt().await;
     }
 }
 

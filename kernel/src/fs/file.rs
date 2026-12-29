@@ -8,7 +8,6 @@ use alloc::{
     boxed::Box,
     string::{String, ToString},
     sync::Arc,
-    vec::Vec,
 };
 use bitflags::bitflags;
 use rcore_fs::vfs::{INode, MMapArea, Metadata, PollStatus, Result};
@@ -25,10 +24,11 @@ use crate::{
     net::Socket,
     process::thread::{current, Thread},
     sys::FcntlCommand,
-    time::{SystemTime, UNIX_EPOCH},
+    syscall::Oflags,
+    utils::update_inode_time,
 };
 
-use super::{apfs::meta::get_timespec, epoll::EpollInstance};
+use super::{epoll::EpollInstance, InodeOpType};
 
 bitflags! {
         #[derive(Default)]
@@ -81,9 +81,9 @@ pub struct FileOption {
 /// Seek direction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Seek {
-    Start(usize),
-    Cur(usize),
-    End(usize),
+    Start(i64),
+    Cur(i64),
+    End(i64),
 }
 
 /// A handle to the file object.
@@ -109,7 +109,7 @@ pub struct File {
     /// The file type.
     pub ty: FileType,
     /// A pre-loaded array of entries if this File is a directory.
-    pub entries: Option<Vec<(usize, String)>>,
+    pub entries: Option<Arc<[(usize, String)]>>,
 }
 
 impl File {
@@ -121,9 +121,10 @@ impl File {
         ty: FileType,
     ) -> Self {
         Self {
-            entries: if inode.metadata().unwrap().type_ == rcore_fs::vfs::FileType::Dir {
+            entries: if matches!(inode.metadata(), Ok(meta) if meta.type_ == rcore_fs::vfs::FileType::Dir)
+            {
                 match inode.list() {
-                    Ok(entries) => Some(entries),
+                    Ok(entries) => Some(entries.into()),
                     Err(_) => None,
                 }
             } else {
@@ -184,152 +185,134 @@ impl File {
     }
 
     pub fn set_option(&self, option: FileOpenOption) {
-        let mut cur_option = self.file_option.write();
-        let non_blocking = option.contains(FileOpenOption::NON_BLOCKING)
-            & cur_option
-                .open_option
-                .contains(FileOpenOption::NON_BLOCKING);
-        cur_option
-            .open_option
-            .set(FileOpenOption::NON_BLOCKING, non_blocking);
+        let mut current = self.file_option.write();
+        let mutable = FileOpenOption::NON_BLOCKING | FileOpenOption::APPEND;
+        current.open_option.remove(mutable);
+        current.open_option.insert(option & mutable);
     }
 
-    /// Reads the file from `self.file_option.offset`.
     pub async fn read_buf(&self, buf: &mut [u8]) -> KResult<usize> {
-        let offset = self.file_option.read().offset as usize;
-        let len = self.read_at(offset, buf).await?;
-        self.file_option.write().offset += len as u64;
-
-        Ok(len)
+        self.read_inner(None, buf).await
     }
 
-    /// Reads the file from `offset + self.file_option.offset`.
+    /// A positioned read never uses or moves the shared file offset.
     pub async fn read_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
-        let file_option = self.file_option.read();
-        // Check file option.
-        if !file_option.open_option.contains(FileOpenOption::READ) {
-            return Err(Errno::EBADF);
-        }
-        let file_offset = file_option.offset as usize + offset;
-        // Get the timestamp.
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        let mut metadata = self.inode.metadata().map_err(fserror_to_kerror)?;
-        metadata.atime = get_timespec(timestamp.as_nanos() as _);
-        self.inode
-            .set_metadata(&metadata)
-            .map_err(fserror_to_kerror)?;
+        self.read_inner(Some(offset), buf).await
+    }
 
-        if !file_option
-            .open_option
-            .contains(FileOpenOption::NON_BLOCKING)
+    async fn read_inner(&self, position: Option<usize>, buf: &mut [u8]) -> KResult<usize> {
+        if let Some(tty) = self
+            .inode
+            .as_any_ref()
+            .downcast_ref::<crate::fs::devfs::tty::TtyInode>()
         {
-            // Block.
-            loop {
-                match self.inode.read_at(file_offset, buf) {
-                    Ok(len) => return Ok(len),
-                    Err(errno) => {
-                        let errno = fserror_to_kerror(errno);
-                        match errno {
-                            // Read again as inode is not ready.
-                            Errno::EAGAIN => {
-                                self.inode.async_poll().await.map_err(fserror_to_kerror)?;
-                            }
-
-                            _ => return Err(errno),
+            let flags = self.file_option.read().open_option;
+            if !flags.contains(FileOpenOption::READ) {
+                return Err(Errno::EBADF);
+            }
+            return tty
+                .read(buf, flags.contains(FileOpenOption::NON_BLOCKING))
+                .await;
+        }
+        loop {
+            // Duplicated descriptors share the cursor. Drop its guard before waiting.
+            {
+                let mut options = self.file_option.write();
+                if !options.open_option.contains(FileOpenOption::READ) {
+                    return Err(Errno::EBADF);
+                }
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let offset = position.unwrap_or(options.offset as usize);
+                match self.inode.read_at(offset, buf).map_err(fserror_to_kerror) {
+                    Ok(len) => {
+                        if position.is_none() {
+                            options.offset += len as u64;
                         }
+                        drop(options);
+                        update_inode_time(&self.inode, InodeOpType::ACCESS);
+                        return Ok(len);
                     }
+                    Err(Errno::EAGAIN)
+                        if !options.open_option.contains(FileOpenOption::NON_BLOCKING) => {}
+                    Err(errno) => return Err(errno),
                 }
             }
-        } else {
-            self.inode
-                .read_at(file_offset, buf)
-                .map_err(fserror_to_kerror)
+            self.inode.async_poll().await.map_err(fserror_to_kerror)?;
         }
     }
 
-    /// Sync write operations guarantee that the data has been written to the storage device before the write
-    /// operation returns, which can be important for ensuring the integrity of the data in the event of a power
-    /// failure or other interruption.
     pub fn write_buf(&self, buf: &[u8]) -> KResult<usize> {
-        let offset = if self
-            .file_option
-            .read()
-            .open_option
-            .contains(FileOpenOption::APPEND)
-        {
-            // Jump to end.
-            self.inode.metadata().map_err(fserror_to_kerror)?.size
-        } else {
-            self.file_option.read().offset as usize
-        };
-
-        let len = self.write_at(offset, buf)?;
-        self.file_option.write().offset += len as u64;
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // self.inode.(timestamp)?;
-        Ok(len)
+        self.write_inner(None, buf)
     }
 
     pub fn write_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
-        // First check if we have permissions to write this file.
-        if !self
-            .file_option
-            .read()
-            .open_option
-            .contains(FileOpenOption::WRITE)
-        {
+        self.write_inner(Some(offset), buf)
+    }
+
+    fn write_inner(&self, position: Option<usize>, buf: &[u8]) -> KResult<usize> {
+        let mut options = self.file_option.write();
+        if !options.open_option.contains(FileOpenOption::WRITE) {
             return Err(Errno::EBADF);
         }
-
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let offset = match position {
+            Some(offset) => offset,
+            None if options.open_option.contains(FileOpenOption::APPEND) => {
+                self.inode.metadata().map_err(fserror_to_kerror)?.size
+            }
+            None => options.offset as usize,
+        };
+        if offset.checked_add(buf.len()).ok_or(Errno::EFBIG)? > i64::MAX as usize {
+            return Err(Errno::EFBIG);
+        }
         let len = self
             .inode
             .write_at(offset, buf)
             .map_err(fserror_to_kerror)?;
-
-        // Modify the time.
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        let mut metadata = self.inode.metadata().map_err(fserror_to_kerror)?;
-        metadata.mtime = get_timespec(timestamp.as_nanos() as _);
-
-        self.inode
-            .set_metadata(&metadata)
-            .map_err(fserror_to_kerror)?;
-
+        if position.is_none() && len != 0 {
+            options.offset = (offset + len) as u64;
+        }
+        drop(options);
+        if len != 0 {
+            update_inode_time(&self.inode, InodeOpType::MODIFY);
+        }
         Ok(len)
     }
 
     pub fn seek(&mut self, seek: Seek) -> KResult<usize> {
-        let mut file_option = self.file_option.write();
-        file_option.offset = match seek {
-            Seek::Start(offset) => offset,
-            Seek::Cur(offset) => (file_option.offset as usize).saturating_add(offset),
-            Seek::End(offset) => self
-                .inode
-                .metadata()
-                .map_err(fserror_to_kerror)?
-                .size
-                .checked_add(offset)
-                .unwrap_or(0),
-        } as u64;
-
-        Ok(file_option.offset as usize)
+        let mut options = self.file_option.write();
+        let (base, delta) = match seek {
+            Seek::Start(offset) => (0, offset),
+            Seek::Cur(offset) => (options.offset, offset),
+            Seek::End(offset) => (
+                self.inode.metadata().map_err(fserror_to_kerror)?.size as u64,
+                offset,
+            ),
+        };
+        let new_offset = base.checked_add_signed(delta).ok_or(Errno::EINVAL)?;
+        if new_offset > i64::MAX as u64 {
+            return Err(Errno::EOVERFLOW);
+        }
+        options.offset = new_offset;
+        Ok(new_offset as usize)
     }
 
     pub fn resize(&self, size: usize) -> KResult<()> {
-        // Check permissions.
         if !self
             .file_option
             .read()
             .open_option
             .contains(FileOpenOption::WRITE)
         {
-            Err(Errno::EPERM)
-        } else {
-            self.inode.resize(size).map_err(fserror_to_kerror)
+            return Err(Errno::EBADF);
         }
+        self.inode.resize(size).map_err(fserror_to_kerror)?;
+        update_inode_time(&self.inode, InodeOpType::MODIFY);
+        Ok(())
     }
 
     pub fn metadata(&self) -> Result<Metadata> {
@@ -363,27 +346,7 @@ impl File {
     }
 
     pub async fn async_poll(&self) -> KResult<PollStatus> {
-        Ok(self.inode.async_poll().await.unwrap())
-    }
-
-    pub fn entry_with_offset(&mut self) -> KResult<(usize, String)> {
-        let mut file_option = self.file_option.write();
-        if !file_option.open_option.contains(FileOpenOption::READ) {
-            return Err(Errno::EBADF);
-        }
-
-        // Must be directory!
-        let offset = &mut file_option.offset;
-        match self.entries {
-            None => Err(Errno::ENOENT),
-            Some(ref v) => match v.get(*offset as usize) {
-                Some(entry) => {
-                    *offset += 1;
-                    Ok(entry.clone())
-                }
-                None => Err(Errno::ENOENT),
-            },
-        }
+        self.inode.async_poll().await.map_err(fserror_to_kerror)
     }
 
     pub fn io_control(&self, cmd: u64, arg: u64) -> KResult<usize> {
@@ -399,35 +362,33 @@ impl File {
         raw_cmd: u64,
         arg: u64,
     ) -> KResult<usize> {
-        let cmd = FcntlCommand::try_from(raw_cmd).unwrap();
+        let cmd = FcntlCommand::from(raw_cmd);
 
         match cmd {
-            FcntlCommand::FDupfd => {
-                let proc = thread.parent.lock();
-                let new_fd = (arg..)
-                    .find(|fd| !proc.opened_files.contains_key(&fd))
-                    .unwrap();
-                drop(proc);
-                do_dup(thread, fd, new_fd, None)
-            }
             FcntlCommand::FSetfd => {
                 self.fd_cloexec = arg & 0x1 != 0;
                 Ok(0)
             }
             FcntlCommand::FGetfd => Ok(self.fd_cloexec as _),
-            FcntlCommand::FGetfl => Ok(self.file_option.read().open_option.bits as _),
-            FcntlCommand::FSetfl => {
-                self.file_option.write().open_option =
-                    FileOpenOption::from_bits_truncate(arg as u8);
-                Ok(0)
+            FcntlCommand::FGetfl => {
+                let options = self.file_option.read().open_option;
+                let mut flags = if options.contains(FileOpenOption::READ | FileOpenOption::WRITE) {
+                    Oflags::O_RDWR
+                } else if options.contains(FileOpenOption::WRITE) {
+                    Oflags::O_WRONLY
+                } else {
+                    Oflags::O_RDONLY
+                };
+                flags.set(Oflags::APPEND, options.contains(FileOpenOption::APPEND));
+                flags.set(
+                    Oflags::NONBLOCK,
+                    options.contains(FileOpenOption::NON_BLOCKING),
+                );
+                Ok(flags.bits() as usize)
             }
-            FcntlCommand::FDupfdCloexec => {
-                let proc = thread.parent.lock();
-                let new_fd = (arg..)
-                    .find(|fd| !proc.opened_files.contains_key(&fd))
-                    .unwrap();
-                drop(proc);
-                do_dup(thread, fd, new_fd, Some(1))
+            FcntlCommand::FSetfl => {
+                self.set_option(Oflags::from_bits_truncate(arg).to_open_options());
+                Ok(0)
             }
             _ => {
                 kwarn!("{raw_cmd} is not implemented and is simply ignored.");
@@ -479,23 +440,48 @@ impl FileObject {
     pub fn fcntl(&mut self, thread: &Arc<Thread>, fd: u64, cmd: u64, arg: u64) -> KResult<usize> {
         match self {
             FileObject::File(file) => file.fcntl(fd, thread, cmd, arg),
-            FileObject::Socket(_) | FileObject::Epoll(_) => Ok(0),
+            FileObject::Socket(socket) => match FcntlCommand::from(cmd) {
+                FcntlCommand::FGetfd => Ok(socket.cloexec() as usize),
+                FcntlCommand::FSetfd => {
+                    socket.set_cloexec(arg & 1 != 0);
+                    Ok(0)
+                }
+                FcntlCommand::FSetfl => socket.set_nonblocking(arg & 0x800 != 0).map(|_| 0),
+                FcntlCommand::FGetfl => Ok(2 | if socket.nonblocking() { 0x800 } else { 0 }),
+                _ => Ok(0),
+            },
+            FileObject::Epoll(_) => Ok(0),
         }
     }
 
-    pub fn write(&self, buf: &[u8]) -> KResult<usize> {
+    pub async fn write(&self, buf: &[u8]) -> KResult<usize> {
         match self {
-            FileObject::File(file) => file.write_buf(buf),
-            FileObject::Socket(socket) => socket.write(buf, None),
+            FileObject::File(file) => {
+                if let Some(tty) = file
+                    .inode
+                    .as_any_ref()
+                    .downcast_ref::<crate::fs::devfs::tty::TtyInode>()
+                {
+                    tty.check_job(false, None).await?;
+                }
+                file.write_buf(buf)
+            }
+            FileObject::Socket(socket) => {
+                crate::net::retry(&**socket, 0, true, || socket.write(buf, None)).await
+            }
 
-            _ => unimplemented!(),
+            _ => Err(Errno::EBADF),
         }
     }
 
     pub async fn read(&self, buf: &mut [u8]) -> KResult<usize> {
         match self {
             FileObject::File(file) => file.read_buf(buf).await,
-            FileObject::Socket(socket) => socket.read(buf).map(|(len, _)| len),
+            FileObject::Socket(socket) => {
+                crate::net::retry(&**socket, 0, false, || socket.read(buf))
+                    .await
+                    .map(|(len, _)| len)
+            }
             FileObject::Epoll(_) => Err(Errno::EBADF),
         }
     }
@@ -504,7 +490,11 @@ impl FileObject {
         match self {
             FileObject::File(file) => file.read_at(offset, buf).await,
             // Ignored.
-            FileObject::Socket(socket) => socket.read(buf).map(|(len, _)| len),
+            FileObject::Socket(socket) => {
+                crate::net::retry(&**socket, 0, false, || socket.read(buf))
+                    .await
+                    .map(|(len, _)| len)
+            }
             FileObject::Epoll(_) => Err(Errno::EBADF),
         }
     }
@@ -520,7 +510,11 @@ impl FileObject {
                 ty: file.ty.clone(),
                 entries: file.entries.clone(),
             })),
-            // Do not duplicate other file descriptors.
+            Self::Socket(s) => {
+                let mut copy = s.clone();
+                copy.set_cloexec(o_cloexec != 0);
+                Ok(Self::Socket(copy))
+            }
             _ => Err(Errno::EBADF),
         }
     }
@@ -529,11 +523,17 @@ impl FileObject {
 /// Duplicates the file descriptor and assigns a new fd to the new file.
 pub fn do_dup(thread: &Arc<Thread>, oldfd: u64, newfd: u64, flags: Option<u64>) -> KResult<usize> {
     let mut proc = thread.parent.lock();
-    if proc.fd_exists(newfd) {
-        proc.remove_file(newfd).unwrap();
+    let source = proc.get_fd_ref(oldfd)?;
+    if oldfd == newfd {
+        return Ok(oldfd as _);
     }
-
-    let file_clone = proc.get_fd_ref(oldfd)?.dup(flags.unwrap_or_default())?;
+    let mut file_clone = source.dup(flags.unwrap_or_default())?;
+    if let FileObject::Socket(s) = &mut file_clone {
+        s.set_fd(newfd);
+    }
+    if proc.fd_exists(newfd) {
+        proc.remove_file(newfd)?;
+    }
     proc.opened_files.insert(newfd, file_clone);
 
     Ok(newfd as _)
