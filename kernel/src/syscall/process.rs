@@ -8,15 +8,13 @@ use crate::{
     fs::file::FileObject,
     process::{
         event::{wait_for_event, Event},
-        remove_by_id, search_by_id,
+        exit_process, remove_by_id, search_by_id,
         thread::{spawn, Thread, ThreadContext, THREAD_TABLE},
     },
     signal::{SigAction, SIG_IGN},
     sync::futex::Futex,
     utils::{ptr::Ptr, split_path},
 };
-
-use super::PROC_EXITED;
 
 /// fork() creates a new process by duplicating the calling process. The new process is referred to as the child process. The
 /// calling process is referred to as the parent process. The return value is the pid of the forked process.
@@ -128,12 +126,10 @@ pub fn sys_exit(
 
     // Exit the current thread.
     let mut proc = thread.parent.lock();
-    proc.threads.retain(|&t| t != thread.id);
-    // exit_with_status only unregisters the remaining threads.
-    THREAD_TABLE.write().remove(&thread.id);
-
-    if proc.threads.is_empty() {
-        proc.exit(error_code as _);
+    let last = proc.threads.len() == 1;
+    if !last {
+        proc.threads.retain(|&t| t != thread.id);
+        THREAD_TABLE.write().remove(&thread.id);
     }
 
     // When a thread whose clear_child_tid is not NULL terminates, then,
@@ -159,7 +155,9 @@ pub fn sys_exit(
     }
 
     drop(proc);
-    *PROC_EXITED.write().entry(thread.id).or_insert(true) = true;
+    if last {
+        exit_process(&thread.parent, i32::from(error_code as u8) << 8);
+    }
 
     Ok(0)
 }
@@ -172,8 +170,7 @@ pub fn sys_exit_group(
 ) -> KResult<usize> {
     let error_code = syscall_registers[0];
 
-    thread.parent.lock().exit(error_code as _);
-    *PROC_EXITED.write().entry(thread.id).or_insert(true) = true;
+    exit_process(&thread.parent, i32::from(error_code as u8) << 8);
 
     Ok(0)
 }

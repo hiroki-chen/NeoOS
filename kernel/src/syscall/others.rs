@@ -266,6 +266,65 @@ pub async fn sys_nanosleep(
     }
 }
 
+/// Only PID 1 may perform the final machine transition. BusyBox requests
+/// it by signaling init, which remains alive to handle a failed sync.
+pub async fn sys_reboot(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    use crate::{
+        process::{INIT_PID, KERNEL_PROCESS_LIST},
+        signal::{send_signal, SigInfo, Signal},
+    };
+    use alloc::vec::Vec;
+    if thread.parent.lock().process_id != INIT_PID {
+        return Err(Errno::EPERM);
+    }
+    if args[0] as u32 != 0xfee1dead
+        || !matches!(
+            args[1] as u32,
+            0x28121969 | 0x05121996 | 0x16041998 | 0x20112000
+        )
+    {
+        return Err(Errno::EINVAL);
+    }
+    let restart = match args[2] as u32 {
+        0x01234567 => true,
+        0x4321fedc | 0xcdef0123 => false,
+        _ => return Err(Errno::EINVAL),
+    };
+    let others = || {
+        let mut processes = KERNEL_PROCESS_LIST
+            .read()
+            .range((INIT_PID + 1)..)
+            .map(|(_, p)| p.clone())
+            .collect::<Vec<_>>();
+        processes.retain(|p| !p.lock().exited());
+        processes
+    };
+    for sig in [Signal::SIGTERM, Signal::SIGKILL] {
+        for p in others() {
+            send_signal(p, -1, SigInfo::new(sig as i32, 128));
+        }
+        let deadline = tick_microsecond() + Duration::from_millis(500);
+        while tick_microsecond() < deadline && !others().is_empty() {
+            wait_for_interrupt().await;
+        }
+    }
+    if !others().is_empty() {
+        return Err(Errno::EBUSY);
+    }
+    crate::fs::ROOT_INODE
+        .fs()
+        .sync()
+        .map_err(crate::error::fserror_to_kerror)?;
+    crate::kinfo!("init: filesystem synced, restart={restart}");
+    crate::arch::acpi::power_control(restart)?;
+    // Hardware can take a moment to complete the request.
+    let deadline = tick_microsecond() + Duration::from_secs(1);
+    while tick_microsecond() < deadline {
+        wait_for_interrupt().await;
+    }
+    Err(Errno::EIO)
+}
+
 /// The Linux-specific prlimit() system call combines and extends the functionality of setrlimit() and getrlimit().
 /// It can be used to both set and get the resource limits of an arbitrary process.
 pub fn sys_prlimit64(

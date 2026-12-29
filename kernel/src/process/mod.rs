@@ -24,6 +24,7 @@ use event::EventBus;
 use self::thread::THREAD_TABLE;
 
 pub mod event;
+mod init;
 pub mod ld;
 pub mod scheduler;
 pub mod thread;
@@ -77,6 +78,8 @@ pub struct Process {
     pub exec_path: String,
     /// Working directory.
     pub cwd: String,
+    /// Permission bits masked off when creating files or directories.
+    pub umask: u32,
     /// The name.
     pub name: String,
     /// Opened files.
@@ -168,33 +171,13 @@ impl Process {
         send_signal(parent, -1, info);
     }
 
-    pub fn exit(&mut self, exit_code: u8) {
-        self.exit_with_status(i32::from(exit_code) << 8);
-    }
-
-    pub fn exit_with_status(&mut self, status: i32) {
-        self.wait_status = status;
-        let all_fd = self.opened_files.keys().copied().collect::<Vec<u64>>();
-        for fd in all_fd.iter() {
-            let file = self.opened_files.remove(fd).unwrap();
-            drop(file);
-        }
-
-        self.event_bus.lock().set(Event::PROCESS_QUIT);
+    fn notify_exit(&self) {
+        let status = self.wait_status;
         let killed = status & 0x7f != 0;
         self.notify_parent(
             if killed { 2 } else { 1 },
             if killed { status & 0x7f } else { status >> 8 },
         );
-
-        let mut table = THREAD_TABLE.write();
-        for thread in self.threads.iter() {
-            table.remove(thread);
-        }
-        self.threads.clear();
-
-        kdebug!("process {} exit with {}", self.process_id, self.wait_status);
-        kdebug!("mmap is\n{}", self.vm.lock().get_maps().unwrap());
     }
 
     /// The process has a base working directory and we can invoke this function to lookup a certain inode at a given
@@ -250,6 +233,51 @@ impl Process {
     }
 }
 
+pub const INIT_PID: u64 = 1;
+
+/// Transfer both living children and zombies before the old parent becomes
+/// waitable. A child may be exiting and notifying its parent concurrently,
+/// so never take a child lock while holding its parent's lock.
+fn adopt_children(process: &Arc<Mutex<Process>>) {
+    let children = {
+        let mut p = process.lock();
+        if p.children.is_empty() || p.process_id == INIT_PID {
+            return;
+        }
+        core::mem::take(&mut p.children)
+    };
+    let Ok(init) = search_by_id(INIT_PID) else {
+        return;
+    };
+    for (id, weak) in children {
+        let Some(child) = weak.upgrade() else {
+            continue;
+        };
+        let mut child = child.lock();
+        child.parent = (INIT_PID, Arc::downgrade(&init));
+        init.lock().children.push((id, weak));
+        if child.exited() {
+            child.notify_exit();
+        }
+    }
+}
+
+pub fn exit_process(process: &Arc<Mutex<Process>>, status: i32) {
+    adopt_children(process);
+    let mut p = process.lock();
+    p.wait_status = status;
+    p.opened_files.clear();
+    {
+        let mut table = THREAD_TABLE.write();
+        for id in p.threads.drain(..) {
+            table.remove(&id);
+        }
+    }
+    p.event_bus.lock().set(Event::PROCESS_QUIT);
+    p.notify_exit();
+    kdebug!("process {} exit with {}", p.process_id, p.wait_status);
+}
+
 pub fn register(process: &Arc<Mutex<Process>>, id: u64) {
     let mut table = KERNEL_PROCESS_LIST.write();
     process.lock().process_id = id;
@@ -268,7 +296,10 @@ pub fn search_by_id(id: u64) -> KResult<Arc<Mutex<Process>>> {
 }
 
 pub fn remove_by_id(id: u64) {
-    KERNEL_PROCESS_LIST.write().remove(&id);
+    // Remove procfs state before the ID becomes available for reuse.
+    PROC_FS.remove_pid(id);
+    let removed = KERNEL_PROCESS_LIST.write().remove(&id);
+    drop(removed);
 }
 
 pub fn search_by_group_id(id: u64) -> Vec<Arc<Mutex<Process>>> {

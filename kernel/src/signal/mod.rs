@@ -306,6 +306,14 @@ pub fn send_signal(target: Arc<Mutex<Process>>, dest: i64, info: SigInfo) {
     if !(1..=64).contains(&signo) || process.exited() {
         return;
     }
+    // Keep the console supervisor alive against unhandled user signals.
+    // Explicit handlers (including BusyBox power requests) still run.
+    if process.process_id == crate::process::INIT_PID
+        && (info.sifields.pid != 0 || info.code == 128)
+        && process.actions[signo].sa_handler == SIG_DFL
+    {
+        return;
+    }
     let mut resumed = false;
     if signo == Signal::SIGCONT as usize {
         process.sig_queue.retain(|(s, _)| !is_stop(s.signo));
@@ -366,14 +374,16 @@ pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
             process.stop(info.signo);
             return false;
         }
-        process.exit_with_status(info.signo);
+        drop(process);
+        crate::process::exit_process(&thread.parent, info.signo);
         return true;
     }
     if action.sa_flags.contains(SignalActionFlags::RESETHAND) {
         process.actions[signo] = SigAction::default();
     }
     if install_handler(thread, ctx, action, info).is_none() {
-        process.exit_with_status(Signal::SIGSEGV as i32);
+        drop(process);
+        crate::process::exit_process(&thread.parent, Signal::SIGSEGV as i32);
         return true;
     }
     false

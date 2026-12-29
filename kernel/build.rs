@@ -1,4 +1,28 @@
+// Build PID 1 with the same compiler and preinstalled core as the kernel.
+// Keeping it in OUT_DIR avoids a nested Cargo invocation and a disk upgrade.
+fn build_init() {
+    println!("cargo:rerun-if-changed=../init/main.rs");
+    let file = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("init");
+    let status = std::process::Command::new(std::env::var_os("RUSTC").unwrap())
+        .args([
+            "--edition=2021",
+            "--crate-name=init",
+            "--target=x86_64-unknown-none",
+            "-Cpanic=abort",
+            "-Copt-level=s",
+            "-Crelocation-model=static",
+            "-Cstrip=symbols",
+            "../init/main.rs",
+            "-o",
+        ])
+        .arg(file)
+        .status()
+        .expect("could not run rustc for init");
+    assert!(status.success(), "failed to build init");
+}
+
 fn main() {
+    build_init();
     println!("cargo:rerun-if-env-changed=OS_LOG_LEVEL");
     println!("cargo:rerun-if-env-changed=RUST_BACKTRACE");
     println!("cargo:rerun-if-changed=build.rs");

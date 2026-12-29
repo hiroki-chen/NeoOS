@@ -65,7 +65,6 @@ impl Options {
             "29", // Ctrl+] leaves Ctrl+A available to ash.
             "-smp",
             if self.tcg { "cores=1" } else { "cores=4" },
-            "-no-reboot",
             "-m",
             if self.tcg { "1G" } else { "8G" },
             "-rtc",

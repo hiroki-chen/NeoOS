@@ -88,6 +88,10 @@ impl ProcFileSystem {
         fs
     }
 
+    pub fn remove_pid(&self, pid: u64) {
+        self.mount_point.children.write().remove(&format!("{pid}"));
+    }
+
     /// Inserts a new device inode. Should be called when a new process is created.
     pub fn add_new(&self, pid: u64) {
         let pid_dir = ProcInode::new(Some(&self.mount_point), None);

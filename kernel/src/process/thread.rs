@@ -110,13 +110,26 @@ pub struct Thread {
     pub need_schedule: bool,
 }
 
-/// Finds a free tid and assigns it to the current thread by `register`.
-pub fn find_available_tid() -> KResult<u64> {
+/// Allocate distinct IDs even if multiple CPUs fork before either child
+/// reaches the process table. Skip occupied IDs when the counter wraps.
+fn find_available_tid() -> KResult<u64> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let processes = super::KERNEL_PROCESS_LIST.read();
     let threads = THREAD_TABLE.read();
-    (1u64..=i32::MAX as u64)
-        .find(|id| !threads.contains_key(id) && !processes.contains_key(id))
-        .ok_or(Errno::EBUSY)
+    for _ in 0..=processes.len() + threads.len() {
+        let id = NEXT.update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            if id == i32::MAX as u64 {
+                2
+            } else {
+                id + 1
+            }
+        });
+        if !threads.contains_key(&id) && !processes.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+    Err(Errno::EBUSY)
 }
 
 /// Put the current core into sleeping state and wake it up after `duration` time.
@@ -221,6 +234,7 @@ impl Thread {
             vm: vm.clone(),
             exec_path: lock.exec_path.clone(),
             cwd: lock.cwd.clone(),
+            umask: lock.umask,
             opened_files: lock.opened_files.clone(),
             wait_status: 0,
             stopped: false,
@@ -417,6 +431,7 @@ impl Thread {
                 vm: vm.clone(),
                 exec_path: path.into(),
                 cwd: "/".into(),
+                umask: 0o022,
                 name: name.into(),
                 opened_files: stdio,
                 wait_status: 0,
@@ -424,7 +439,7 @@ impl Thread {
                 job_status: None,
                 event_bus: EventBus::new(),
                 futexes: BTreeMap::new(),
-                parent: (0xffff_ffff, Weak::new()),
+                parent: (0, Weak::new()),
                 children: Vec::new(),
                 sig_queue: VecDeque::new(),
                 actions: [SigAction::default(); 0x41],
@@ -639,38 +654,25 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
     Ok(())
 }
 
-/// Initializes the busybox shell (ash).
-pub fn init_ash(first_proc: &str, args: &str) {
+/// Start the built-in PID 1 or an explicitly configured disk executable.
+pub fn init_process(first_proc: &str, args: &str) {
     kinfo!("loading first process {first_proc}");
-    let debug_inode = ROOT_INODE
-        .lookup(first_proc)
-        .unwrap_or_else(|err| panic!("cannot open first process {first_proc}: {err:?}"));
-    // Install the applets from this image's BusyBox. Hard links share the
-    // executable and never replace a user-provided program in /bin.
-    let mut args = if first_proc == "/busybox" && args.trim() == "ash" {
-        vec![
-            "ash".into(),
-            "-c".into(),
-            concat!(
-                "if [ ! -e /bin/.busybox-installed ]; then ",
-                "/busybox --install /bin && : > /bin/.busybox-installed; fi; ",
-                "exec /busybox ash -i"
-            )
-            .into(),
-        ]
+    let inode: Arc<dyn INode> = if first_proc == "/init" {
+        Arc::new(super::init::Init)
     } else {
-        args.split_whitespace()
-            .map(String::from)
-            .collect::<Vec<_>>()
+        ROOT_INODE
+            .lookup(first_proc)
+            .unwrap_or_else(|err| panic!("cannot open first process {first_proc}: {err:?}"))
     };
-    args.insert(0, first_proc.into());
+    let mut argv = vec![first_proc.into()];
+    argv.extend(args.split_whitespace().map(String::from));
     let envp = vec![
         "TERM=xterm-256color".into(),
         "HOME=/".into(),
         "PATH=/bin:/sbin:/usr/bin:/usr/sbin".into(),
         "LD_LIBRARY_PATH=/lib:/usr/lib".into(),
     ];
-    let thread = Thread::create(&debug_inode, "/", first_proc, args, envp).unwrap();
+    let thread = Thread::create(&inode, first_proc, first_proc, argv, envp).unwrap();
     {
         kinfo!("{}", thread.vm.lock().get_maps().unwrap());
     }

@@ -227,7 +227,7 @@ pub fn sys_openat(
                     .create(
                         filename,
                         rcore_fs::vfs::FileType::File,
-                        (mode & 0o777) as u32,
+                        (mode as u32 & 0o777) & !proc.umask,
                     )
                     .map_err(fserror_to_kerror)?;
                 update_inode_time(&new_inode, InodeOpType::all());
@@ -1361,7 +1361,11 @@ fn do_mkdir(thread: &Arc<Thread>, dirfd: u64, pathname: *const u8, mode: u64) ->
     }
 
     let inode = dir_inode
-        .create(filename, rcore_fs::vfs::FileType::Dir, mode as _)
+        .create(
+            filename,
+            rcore_fs::vfs::FileType::Dir,
+            (mode as u32 & 0o1777) & !proc.umask,
+        )
         .map_err(fserror_to_kerror)?;
     // Update time.
     update_inode_time(&inode, InodeOpType::all());

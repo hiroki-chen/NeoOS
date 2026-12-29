@@ -20,6 +20,10 @@ Run `/bin/sysinfo` to check the memory and filesystem counters used by
 BusyBox `free -h` and `df -h`. The test opens a demand-paged path, reads
 proc files in seven-byte chunks and compares `statfs` with `fstatfs`.
 
+Run `/bin/init_test` to check orphan adoption and zombie reaping by PID 1.
+Run `echo $$ $PPID` in the top-level shell, type `exit`, then repeat the
+command. The shell PID should change and its parent should remain 1.
+
 Run `/bin/pipe_test` to check anonymous pipes, descriptor flags, blocking
 writes, EOF and SIGPIPE. In the shell, `yes | head -n 3` should print three
 lines and return to the prompt.

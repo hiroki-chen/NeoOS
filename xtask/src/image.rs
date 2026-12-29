@@ -9,7 +9,7 @@ impl Options {
             "dev",
             "proc",
             "sys",
-            "etc",
+            "etc/init.d",
             "usr/local/nginx/conf",
             "usr/local/nginx/logs",
         ] {

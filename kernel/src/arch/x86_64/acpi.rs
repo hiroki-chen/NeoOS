@@ -5,8 +5,12 @@
 use core::{ptr::NonNull, sync::atomic::Ordering};
 
 use acpi::{
-    madt::Madt, platform::interrupt::Apic, sdt::Signature, AcpiHandler, AcpiTables, HpetInfo,
-    InterruptModel, PhysicalMapping, PlatformInfo,
+    fadt::Fadt,
+    madt::Madt,
+    platform::address::{AddressSpace, GenericAddress},
+    platform::interrupt::Apic,
+    sdt::Signature,
+    AcpiHandler, AcpiTables, HpetInfo, InterruptModel, PhysicalMapping, PlatformInfo,
 };
 
 use boot_header::Header;
@@ -62,6 +66,35 @@ impl AcpiHandler for AcpiHandlerImpl {
     }
 }
 
+/// QEMU PC and Q35 expose their sleep and reset ports in the FADT.
+struct PowerPorts {
+    pm1: Option<u16>,
+    reset: Option<(u16, u8)>,
+}
+
+static POWER: spin::Once<PowerPorts> = spin::Once::new();
+
+fn io_port(reg: GenericAddress) -> Option<u16> {
+    if reg.address_space != AddressSpace::SystemIo || reg.bit_offset != 0 || reg.address == 0 {
+        return None;
+    }
+    u16::try_from(reg.address).ok()
+}
+
+pub fn power_control(restart: bool) -> KResult<()> {
+    let ports = POWER.get().ok_or(Errno::ENODEV)?;
+    if restart {
+        // The QEMU i440fx machine can omit the firmware reset register.
+        let (port, value) = ports.reset.unwrap_or((0x64, 0xfe));
+        unsafe { Port::<u8>::new(port).write(value) };
+    } else {
+        let pm1 = ports.pm1.ok_or(Errno::ENODEV)?;
+        // On QEMU's PC chipsets, _S5 uses SLP_TYP=0. Set SLP_EN.
+        unsafe { Port::<u16>::new(pm1).write(1 << 13) };
+    }
+    Ok(())
+}
+
 pub fn init_acpi(header: &Header) -> KResult<()> {
     let handler = AcpiHandlerImpl {};
     let table = match unsafe { AcpiTables::from_rsdp(handler, header.acpi2_rsdp_addr as usize) } {
@@ -73,6 +106,18 @@ pub fn init_acpi(header: &Header) -> KResult<()> {
     };
 
     kdebug!("init_acpi(): revision: {:#x}", table.revision);
+
+    if let Ok(Some(fadt)) = unsafe { table.get_sdt::<Fadt>(Signature::FADT) } {
+        POWER.call_once(|| PowerPorts {
+            pm1: fadt.pm1a_control_block().ok().and_then(io_port),
+            reset: fadt
+                .reset_register()
+                .ok()
+                .and_then(io_port)
+                .filter(|_| fadt.reset_value != 0)
+                .map(|port| (port, fadt.reset_value)),
+        });
+    }
 
     // Check IoAPIC information.
     if let Ok(platform_info) = PlatformInfo::new(&table) {

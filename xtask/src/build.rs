@@ -15,6 +15,7 @@ const C_PROGRAMS: &[(&str, &str)] = &[
     ("tests/sigint.c", "sigint"),
     ("tests/sysinfo.c", "sysinfo"),
     ("tests/pipe.c", "pipe_test"),
+    ("tests/init.c", "init_test"),
     ("tests/tty.c", "tty_test"),
     ("tests/malloc.c", "malloc"),
 ];

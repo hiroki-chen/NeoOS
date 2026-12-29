@@ -1,13 +1,11 @@
 //! Implements system call interfaces and handling routines.
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::sync::Arc;
 use core::{
     future::{poll_fn, Future},
     pin::pin,
     task::Poll,
 };
-use lazy_static::lazy_static;
-use spin::RwLock;
 
 use crate::{
     arch::interrupt::{SYSCALL, SYSCALL_REGS_NUM},
@@ -362,20 +360,11 @@ pub const SYS_EXECVEAT: u64 = 322;
 #[no_mangle]
 extern "C" fn syscall_hook() {}
 
-lazy_static! {
-    /// Records if the process is exited after syscall.
-    pub(crate) static ref PROC_EXITED: RwLock<BTreeMap<u64, bool>> = RwLock::new(BTreeMap::new());
-}
-
 /// Handles the system calls issued by the thread upon the kernel's capture of the running context. Because syscalls can
 /// be interrupted, we do it asynchronously.
 ///
 /// Returns `true` if the system call is correctly handled.
 pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
-    {
-        // If `handle_syscall` is invoked, we can ensure that this thread must be active.
-        PROC_EXITED.write().insert(thread.id, false);
-    }
     // First, we perform a sanity check.
     assert_eq!(
         ctx.get_trapno(),
@@ -474,18 +463,9 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
         ctx.get_user_context().regs.rax = ret as _;
     }
 
-    // If not found, we asusme this process is corrupted and should be exited.
-    let mut map = PROC_EXITED.write();
-    let exited = match map.get(&thread.id).copied().unwrap_or(true) {
-        false => false,
-        true => {
-            // remove this thread.
-            map.remove(&thread.id);
-            true
-        }
-    };
-
-    exited
+    // An exited thread's numeric PID may already have been reaped and
+    // reassigned on another CPU. Use this call's result, not a PID map.
+    matches!(syscall_number, SYS_EXIT | SYS_EXIT_GROUP) && result.is_ok()
 }
 
 async fn do_handle_syscall(
@@ -516,8 +496,11 @@ async fn do_handle_syscall(
         SYS_WRITEV => sys_writev(thread, written, syscall_registers).await,
         SYS_LSEEK => sys_lseek(thread, ctx, syscall_registers),
         SYS_CHDIR => sys_chdir(thread, ctx, syscall_registers),
+        SYS_REBOOT => sys_reboot(thread, syscall_registers).await,
+        // Flush filesystem-wide allocation metadata as well as the root inode.
         SYS_SYNC => crate::fs::ROOT_INODE
-            .sync_all()
+            .fs()
+            .sync()
             .map(|_| 0)
             .map_err(crate::error::fserror_to_kerror),
         SYS_UNLINK | SYS_RMDIR => sys_unlinkat(
@@ -580,6 +563,10 @@ async fn do_handle_syscall(
         ),
         SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_LCHOWN | SYS_FCHOWN => {
             sys_setattr(thread, syscall_number, syscall_registers)
+        }
+        SYS_UMASK => {
+            let mode = syscall_registers[0] as u32 & 0o777;
+            Ok(core::mem::replace(&mut thread.parent.lock().umask, mode) as usize)
         }
         SYS_MKDIR => sys_mkdir(thread, ctx, syscall_registers),
         SYS_MKDIRAT => sys_mkdirat(thread, ctx, syscall_registers),
