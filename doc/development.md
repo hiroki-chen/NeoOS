@@ -180,6 +180,22 @@ counters other than CPU time are returned as zero.
 The scheduler delivers `SIGALRM` on expiry and coalesces missed periods.
 The virtual and profiling interval timers are unsupported.
 
+## Mapped file writeback
+
+Call `msync` before unmapping a modified `MAP_SHARED` file range. The
+start address must be page aligned. NeoOS rounds the length up to a page
+and writes only resident dirty pages, stopping at the end of the file.
+Closing the descriptor leaves the mapping usable. `MAP_PRIVATE` changes
+stay private.
+
+`MS_SYNC` waits for the file's data sync. `MS_ASYNC` and zero flags submit
+the changes to the filesystem without requesting a storage barrier. The
+filesystem may still block while accepting writes. `MS_INVALIDATE` drops
+clean shared pages at overlapping offsets in the caller's address space
+so the next access reads the file again. Other processes have independent
+page copies. NeoOS does not yet maintain a coherent system-wide page cache
+or perform implicit writeback on unmap or exit.
+
 ## Process resource limits
 
 `getrlimit`, `setrlimit` and `prlimit64` share 16 soft/hard pairs per

@@ -116,6 +116,37 @@ pub fn sys_mmap(
     }
 }
 
+pub fn sys_msync(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    const MS_ASYNC: u32 = 1;
+    const MS_INVALIDATE: u32 = 2;
+    const MS_SYNC: u32 = 4;
+    let [start, len, flags, ..] = args;
+    let flags = flags as u32;
+    let wait = flags & MS_SYNC != 0;
+    if !is_page_aligned(start)
+        || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+        || (wait && flags & MS_ASYNC != 0)
+    {
+        return Err(Errno::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let len = len
+        .checked_next_multiple_of(PAGE_SIZE as u64)
+        .ok_or(Errno::ENOMEM)?;
+    if !crate::memory::check_within_user(start, len as usize) {
+        return Err(Errno::ENOMEM);
+    }
+    crate::mm::writeback::sync(
+        &thread.vm(),
+        start..start + len,
+        wait,
+        flags & MS_INVALIDATE != 0,
+    )?;
+    Ok(0)
+}
+
 /// The reverse of `mmap` syscall.
 pub fn sys_munmap(
     thread: &Arc<Thread>,

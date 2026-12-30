@@ -6,6 +6,7 @@
 //! to split larger memory regions across non-continuous physical frames.
 
 pub mod callback;
+pub(crate) mod writeback;
 
 use alloc::{
     boxed::Box,

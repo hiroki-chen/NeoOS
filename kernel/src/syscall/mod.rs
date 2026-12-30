@@ -640,6 +640,7 @@ async fn do_handle_syscall(
 
         SYS_MMAP => sys_mmap(thread, ctx, syscall_registers),
         SYS_MUNMAP => sys_munmap(thread, ctx, syscall_registers),
+        SYS_MSYNC => sys_msync(thread, syscall_registers),
         SYS_MPROTECT => sys_mprotect(thread, ctx, syscall_registers),
         SYS_BRK => sys_brk(thread, ctx, syscall_registers),
         SYS_MADVISE => sys_madvice(thread, ctx, syscall_registers),

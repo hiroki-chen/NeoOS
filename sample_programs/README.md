@@ -19,7 +19,8 @@ in the first boot's `kernel.log`.
 
 Run `/bin/sysinfo` to check the memory and filesystem counters used by
 BusyBox `free -h` and `df -h`. The test opens a demand-paged path, reads
-proc files in seven-byte chunks and compares `statfs` with `fstatfs`.
+proc files in seven-byte chunks and compares `statfs` with `fstatfs`. It
+also checks `/proc/self/fd` links across close and descriptor reuse.
 
 Run `/bin/security_test` in the guest to check I/O privileges, fault delivery,
 `getrandom`, the random character devices and ELF `AT_RANDOM`. The test
@@ -38,21 +39,36 @@ and repeat the command. The shell PID should change and its parent should
 remain 1. Ctrl+D on an empty line should also log out.
 
 Run `/bin/pipe_test` to check anonymous pipes, descriptor flags, blocking
-writes, EOF and SIGPIPE. In the shell, `yes | head -n 3` should print three
+writes, EOF and SIGPIPE. The spawn test waits for EOF on a close-on-exec
+pipe while the new program is still alive, then checks failed exec recovery.
+In the shell, `yes | head -n 3` should print three
 lines and return to the prompt.
 
 Run `/bin/pty_test` to create independent pseudoterminals, attach a session,
 and start an interactive BusyBox ash using `forkpty`. It checks canonical
 and raw input, Ctrl+C, window changes, hangup and cleanup of devpts nodes.
 
-Run `/bin/ipc_test` for UNIX socket pairs, descriptor duplication, half-close,
+Run `/bin/ipc_test` for thread creation and join, thread-local storage,
+futex timeouts, `eventfd` counters and semaphore wakeups across fork,
+UNIX socket pairs, descriptor duplication, half-close,
 `select`, `pselect` and `ppoll`. It also checks that signal masks are restored
 when a pending signal interrupts a wait.
 
+Run `/bin/exec_test` to check long compiler argument lists, inherited
+environment variables, and the exact size limits for exec and posix_spawn.
+
+Run `/bin/rlimit_test` in a fresh login shell with the default limits.
+It checks all 16 resource numbers, unaligned buffers, inheritance, and
+descriptor allocation after lowering the soft limit in the test process.
+
+Run `/bin/msync_test` from a writable directory to check dirty page
+writeback, invalidation through a second mapping, private mappings, and
+range validation across protection changes and holes.
+
 Run `time /bin/usage_test` to check CPU time across sleep, fork, wait and
 reaping. Running `time` alone should print BusyBox usage and return status 1.
-The test also checks sub-tick monotonic time and touches the tail of a
-partially requested mmap page.
+The test also checks sub-tick monotonic time, first access to a partial
+page, stack and mapping isolation after fork, and partial unmapping.
 
 Run `/bin/alarm_test` to check that real-time interval timers survive exec,
 start disarmed in forked children, interrupt blocked UDP receives, and stop
