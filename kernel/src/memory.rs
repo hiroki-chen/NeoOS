@@ -439,6 +439,7 @@ pub fn init_heap() -> usize {
     let start = &raw mut HEAP as usize;
     unsafe {
         super::ALLOCATOR
+            .heap
             .lock()
             .init(start, HEAP_BLOCK * MACHINE_ALIGN);
     }
@@ -467,6 +468,8 @@ pub fn grow_heap_on_oom(mem: &mut Heap<32>, layout: &Layout) {
         unsafe {
             mem.init(phys_to_virt(frame.as_u64()) as usize, size);
         }
+    } else {
+        super::ALLOCATOR.reclaim(|ptr, layout| mem.dealloc(ptr, layout));
     }
 }
 

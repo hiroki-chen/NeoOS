@@ -50,16 +50,16 @@ pub mod f64;
 pub mod float;
 
 use alloc::string::String;
+use buddy_system_allocator::LockedHeapWithRescue;
 use core::panic::PanicInfo;
 use lazy_static::lazy_static;
 use process::scheduler::FIFO_SCHEDULER;
-// We do not want OOM to cause kernel crash.
-use buddy_system_allocator::LockedHeapWithRescue;
 
 use crate::{
     arch::cpu::{cpu_id, BSP_ID},
     debug::{Frame, UNWIND_DEPTH},
     logging::print_banner,
+    sync::irq_alloc::IrqSafeAllocator,
 };
 
 lazy_static! {
@@ -117,13 +117,9 @@ pub fn cpu_idle() -> ! {
     }
 }
 
-/// The global allocator for the heap memory.
-///
-/// Note that we use the on-the-shelf implementation for the heap allocator with kernel-level.
-/// spin lock [`mutex::SpinLockNoInterrupt`] and a heap grow utility function to rescue us from OOM.
-/// Before oom, the allocator will try to call rescue function and try for one more time.
 #[global_allocator]
-static ALLOCATOR: LockedHeapWithRescue<32> = LockedHeapWithRescue::new(memory::grow_heap_on_oom);
+static ALLOCATOR: IrqSafeAllocator<LockedHeapWithRescue<32>> =
+    IrqSafeAllocator::new(LockedHeapWithRescue::new(memory::grow_heap_on_oom));
 
 /// The kernel aborts on panic after logging a stack trace.
 #[panic_handler]

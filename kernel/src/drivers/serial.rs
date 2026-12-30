@@ -21,8 +21,8 @@ pub fn init_all_serial_ports() {
     SERIAL_DRIVERS.write().push(com0.clone());
     SERIAL_DRIVERS.write().push(com1.clone());
     // Push to the IRQ.
-    IRQ_MANAGER.write().register_irq(0x4, com0, false);
-    IRQ_MANAGER.write().register_irq(0x3, com1, false);
+    IRQ_MANAGER.register_irq(0x4, com0, false);
+    IRQ_MANAGER.register_irq(0x3, com1, false);
 }
 
 /// Driver for the serial ports. We use it to mainly print logs.

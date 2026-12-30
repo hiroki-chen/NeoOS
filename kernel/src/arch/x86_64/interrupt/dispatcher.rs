@@ -150,7 +150,7 @@ fn handle_irq(trapno: u8, user: bool, should_yield: Option<&mut bool>) -> bool {
         true
     } else {
         // Dispatch.
-        if let Err(errno) = IRQ_MANAGER.read().dispatch_irq(irq as u64) {
+        if let Err(errno) = IRQ_MANAGER.dispatch_irq(irq as u64) {
             kerror!("IRQ manager returned {:?} for IRQ {:#x}", errno, irq);
             false
         } else {

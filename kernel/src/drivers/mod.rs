@@ -7,7 +7,7 @@ pub mod serial;
 
 mod isomorphic_drivers;
 
-use crate::sync::mutex::SpinLock as Mutex;
+use crate::sync::{mutex::SpinLock as Mutex, RcuLock};
 
 use alloc::vec::Vec;
 use alloc::{collections::BTreeMap, sync::Arc};
@@ -53,11 +53,11 @@ lazy_static! {
     pub static ref SERIAL_DRIVERS: RwLock<Vec<Arc<dyn SerialDriver>>> = RwLock::new(Vec::new());
     pub static ref RTC_DRIVERS: RwLock<Vec<Arc<dyn ClockDriver>>> = RwLock::new(Vec::new());
     /// IRQ manager.
-    pub static ref IRQ_MANAGER: RwLock<IrqManager> = RwLock::new(IrqManager::new(true));
+    pub static ref IRQ_MANAGER: IrqManager = IrqManager::new(true);
     /// PCI
     pub static ref PCI_DRIVERS: Mutex<BTreeMap<pci::Location, Arc<dyn Driver>>> = Mutex::new(BTreeMap::new());
     /// Block driver.
     pub static ref BLOCK_DRIVERS: RwLock<Vec<Arc<dyn BlockDriver>>> = RwLock::new(Vec::new());
-    /// Network driver.
-    pub static ref NETWORK_DRIVERS: RwLock<Vec<Arc<dyn NetworkDriver>>> = RwLock::new(Vec::new());
+    /// Each network poll sees one complete list, even during registration.
+    pub static ref NETWORK_DRIVERS: RcuLock<Vec<Arc<dyn NetworkDriver>>> = RcuLock::new(Vec::new());
 }

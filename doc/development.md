@@ -174,6 +174,31 @@ counters other than CPU time are returned as zero.
 The scheduler delivers `SIGALRM` on expiry and coalesces missed periods.
 The virtual and profiling interval timers are unsupported.
 
+## Read-copy-update
+
+Use `crate::sync::RcuLock<T>` for small tables that change infrequently.
+Each `read()` guard pins a snapshot. A handler can nest reads without
+allocating, disabling interrupts or taking the writer lock. Keep the guard
+short and drop it before sleeping, awaiting a future or waiting on a writer.
+
+In boot or task context, `replace(value)` publishes a complete replacement.
+Use `update(|current| ...)` when concurrent writers must preserve one
+another's changes. The closure runs under the writer lock and returns the
+new value. Keep it nonblocking and avoid recursive updates.
+
+Each write attempts to reclaim retired snapshots. A long-lived reader
+can delay reclamation until a later write or an explicit `try_collect()`.
+Call `synchronize()` in task context to wait for pre-existing readers of
+that lock. Release any lock or resource those readers need first.
+
+The IRQ manager publishes the handler table before unmasking the line.
+Dispatch holds one guard across both device-specific and fallback handlers.
+Removal waits for in-flight handlers, so a handler must defer its own
+removal to task context.
+
+The network driver list uses the same publication scheme. A poll sees a
+consistent set of devices.
+
 ## Networking
 
 Linux defaults to QEMU user networking. The guest uses `192.168.179.233`

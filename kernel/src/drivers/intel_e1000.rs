@@ -353,13 +353,15 @@ pub fn init_network(
     name: String,
 ) -> KResult<Arc<IntelEthernetController>> {
     let driver = Arc::new(IntelEthernetController::new(irq, header, size, name));
-    NETWORK_DRIVERS.write().push(driver.clone());
+    NETWORK_DRIVERS.update(|current| {
+        let mut next = current.clone();
+        next.push(driver.clone());
+        next
+    });
     DRIVERS.write().push(driver.clone());
 
     if let Some(irq) = irq {
-        IRQ_MANAGER
-            .write()
-            .register_irq(irq as _, driver.clone(), false);
+        IRQ_MANAGER.register_irq(irq as _, driver.clone(), false);
         kinfo!("irq {:#x} registerd for e1000", irq);
     } else {
         kwarn!("There is no MSI assigned for this network card");

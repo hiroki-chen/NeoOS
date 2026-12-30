@@ -11,16 +11,23 @@ macro_rules! kwarn {
 
 #[path = "../../kernel/src/error.rs"]
 mod error;
+#[path = "../../kernel/src/sync/irq_alloc.rs"]
+mod irq_alloc;
+mod irq_tests;
 #[path = "../../kernel/src/sync/mutex.rs"]
 pub mod mutex;
 #[path = "../../kernel/src/fs/pipe.rs"]
 mod pipe;
 mod pipe_tests;
+#[path = "../../kernel/src/sync/rcu.rs"]
+mod rcu;
+mod rcu_tests;
 #[path = "../../kernel/src/sys/mod.rs"]
 mod sys;
 mod unix_tests;
 mod sync {
     pub use crate::mutex;
+    pub use crate::rcu::RcuLock;
 }
 #[path = "../../kernel/src/process/scheduler.rs"]
 pub mod scheduler;
@@ -104,8 +111,10 @@ mod e1000 {
 
 mod arch {
     pub mod cpu {
+        pub const MAX_CPU_NUM: usize = 2;
+        thread_local! {pub static CPU: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
         pub fn cpu_id() -> usize {
-            0
+            CPU.get()
         }
         pub static CPU_NUM: spin::Once<usize> = spin::Once::new();
     }
@@ -156,8 +165,10 @@ mod drivers {
         }
     }
     pub struct Driver(pub std::sync::Mutex<smoltcp::iface::Interface>);
-    pub static NETWORK_DRIVERS: spin::RwLock<Vec<std::sync::Arc<Driver>>> =
-        spin::RwLock::new(Vec::new());
+    lazy_static::lazy_static! {
+        pub static ref NETWORK_DRIVERS: crate::sync::RcuLock<Vec<std::sync::Arc<Driver>>> =
+            crate::sync::RcuLock::new(Vec::new());
+    }
     impl Driver {
         pub fn ipv4_addr(&self) -> Option<smoltcp::wire::Ipv4Address> {
             self.0.lock().unwrap().ipv4_addr()
@@ -180,6 +191,139 @@ mod drivers {
                 .map_err(|_| crate::error::Errno::EINVAL)
         }
     }
+}
+
+#[test]
+fn heap_masks_irqs_for_both_operations_and_restores_the_caller() {
+    use arch::interrupt::IRQ;
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    struct Checked;
+    unsafe impl GlobalAlloc for Checked {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            assert_eq!(IRQ.get(), 0);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            assert_eq!(IRQ.get(), 0);
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    let heap = irq_alloc::IrqSafeAllocator::new(Checked);
+    let layout = Layout::new::<[u8; 16384]>();
+    for enabled in [0, 1] {
+        IRQ.set(enabled);
+        let ptr = unsafe { heap.alloc(layout) };
+        assert!(!ptr.is_null());
+        assert_eq!(IRQ.get(), enabled);
+        unsafe { heap.dealloc(ptr, layout) };
+        assert_eq!(IRQ.get(), enabled);
+    }
+}
+
+#[test]
+fn small_heap_blocks_preserve_alignment_and_can_be_reclaimed() {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    let heap = irq_alloc::IrqSafeAllocator::new(System);
+    let small = Layout::from_size_align(97, 1).unwrap();
+    let aligned = Layout::from_size_align(8, 128).unwrap();
+    let first = unsafe { heap.alloc(small) };
+    assert!(!first.is_null());
+    unsafe { heap.dealloc(first, small) };
+    let reused = unsafe { heap.alloc(aligned) };
+    assert_eq!(first, reused);
+    assert_eq!(reused as usize % 128, 0);
+    unsafe { heap.dealloc(reused, aligned) };
+    let mut returned = 0;
+    heap.reclaim(|ptr, layout| {
+        // The backing allocator owns the entire slab, never a slot.
+        assert_eq!(layout, Layout::from_size_align(8192, 8192).unwrap());
+        unsafe { System.dealloc(ptr.as_ptr(), layout) };
+        returned += 1;
+    });
+    assert_eq!(returned, 1);
+    heap.reclaim(|_, _| panic!("double free"));
+}
+
+#[test]
+fn fragmented_slabs_return_only_when_empty() {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::collections::HashSet;
+    let heap = irq_alloc::IrqSafeAllocator::new(System);
+    for order in 3..=10 {
+        let n = 1 << order;
+        let layout = Layout::from_size_align(n, n).unwrap();
+        let mut slabs = HashSet::new();
+        let mut keep = Vec::new();
+        let mut other = Vec::new();
+        for i in 0..4096 {
+            let ptr = unsafe { heap.alloc(layout) };
+            assert!(!ptr.is_null());
+            assert_eq!(ptr as usize % n, 0);
+            unsafe { ptr.write_bytes(i as u8, n) };
+            if slabs.insert(ptr as usize / 8192) {
+                keep.push((ptr, i as u8));
+            } else {
+                other.push((ptr, i as u8));
+            }
+        }
+        let release = |(ptr, byte): (*mut u8, u8)| unsafe {
+            assert!(std::slice::from_raw_parts(ptr, n)
+                .iter()
+                .all(|&b| b == byte));
+            heap.dealloc(ptr, layout);
+        };
+        other.into_iter().rev().for_each(release);
+        heap.reclaim(|_, _| panic!("reclaimed a live slab"));
+        while !keep.is_empty() {
+            release(keep.swap_remove(keep.len() / 2));
+        }
+        let cached = 64.min(slabs.len());
+        let mut returned = 0;
+        heap.reclaim(|ptr, layout| {
+            returned += 1;
+            assert!(slabs.remove(&(ptr.as_ptr() as usize / 8192)));
+            unsafe { System.dealloc(ptr.as_ptr(), layout) };
+        });
+        assert_eq!(returned, cached);
+    }
+}
+
+#[test]
+fn slab_allocations_can_be_freed_by_other_cpus() {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::Barrier;
+    let heap = irq_alloc::IrqSafeAllocator::new(System);
+    let barrier = Barrier::new(4);
+    let layout = Layout::from_size_align(257, 8).unwrap();
+    let queues = [const { std::sync::Mutex::new(Vec::<usize>::new()) }; 4];
+    std::thread::scope(|scope| {
+        for cpu in 0..4 {
+            let (heap, queues, barrier) = (&heap, &queues, &barrier);
+            scope.spawn(move || {
+                for _ in 0..12 {
+                    for _ in 0..512 {
+                        let p = unsafe { heap.alloc(layout) };
+                        assert!(!p.is_null());
+                        unsafe { p.write_bytes(cpu as u8, layout.size()) };
+                        queues[cpu].lock().unwrap().push(p.expose_provenance());
+                    }
+                    barrier.wait();
+                    let from = (cpu + 1) % 4;
+                    for addr in queues[from].lock().unwrap().drain(..) {
+                        let p = std::ptr::with_exposed_provenance_mut::<u8>(addr);
+                        unsafe {
+                            assert_eq!(p.read(), from as u8);
+                            heap.dealloc(p, layout);
+                        }
+                    }
+                    barrier.wait();
+                }
+            });
+        }
+    });
+    heap.reclaim(|p, layout| unsafe { System.dealloc(p.as_ptr(), layout) });
 }
 
 #[test]
@@ -300,8 +444,33 @@ fn loopback() -> (smoltcp::phy::Loopback, std::sync::Arc<drivers::Driver>) {
     let ip = IpAddress::v4(192, 168, 179, 233);
     interface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(ip, 24)).unwrap());
     let driver = std::sync::Arc::new(drivers::Driver(std::sync::Mutex::new(interface)));
-    drivers::NETWORK_DRIVERS.write().push(driver.clone());
+    drivers::NETWORK_DRIVERS.replace(vec![driver.clone()]);
     (dev, driver)
+}
+
+#[test]
+fn network_table_removal_preserves_an_in_flight_snapshot() {
+    use crate::{
+        drivers::NETWORK_DRIVERS,
+        net::{Socket, UdpStream},
+    };
+    use std::sync::Arc;
+
+    let _guard = NETWORK.lock().unwrap();
+    let (_, driver) = loopback();
+    let weak = Arc::downgrade(&driver);
+    drop(driver);
+    let poll = NETWORK_DRIVERS.read();
+    NETWORK_DRIVERS.replace(Vec::new());
+    assert_eq!(poll[0].ipv4_addr().unwrap().0, [192, 168, 179, 233]);
+    let client = UdpStream::new();
+    assert_eq!(
+        client.write(b"query", Some(([192, 168, 179, 233], 53).into())),
+        Err(error::Errno::ENETUNREACH)
+    );
+    drop(poll);
+    NETWORK_DRIVERS.synchronize();
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]
@@ -383,7 +552,7 @@ fn cold_dns_and_gateway_do_not_serialize_arp_discovery() {
         iface.poll(Instant::from_millis(start + 5), &mut dev, &mut sockets);
         assert!(sockets.get::<Socket>(handle).can_send());
     }
-    drivers::NETWORK_DRIVERS.write().clear();
+    drivers::NETWORK_DRIVERS.replace(Vec::new());
 }
 
 #[test]
@@ -451,7 +620,7 @@ fn tcp_backlog_skips_closed_slots_and_preserves_accepted_streams() {
     assert_eq!(clients[1].read(&mut data).unwrap().0, 0);
     child.shutdown(Shutdown::Read).unwrap();
     assert_eq!(child.read(&mut [0]).unwrap().0, 0);
-    drivers::NETWORK_DRIVERS.write().clear();
+    drivers::NETWORK_DRIVERS.replace(Vec::new());
 }
 
 #[test]
@@ -511,7 +680,7 @@ fn udp_autobind_poll_and_connected_peer_filter() {
     assert_eq!(copy.write(&[0; 1473], None), Err(Errno::EMSGSIZE));
     drop(server);
     UdpStream::new().bind(server_addr).unwrap();
-    drivers::NETWORK_DRIVERS.write().clear();
+    drivers::NETWORK_DRIVERS.replace(Vec::new());
 }
 
 #[test]
@@ -577,5 +746,5 @@ fn echo_limits_transmit_and_isolates_sockets_with_the_same_user_id() {
     let reply = Icmpv4Packet::new_checked(&buf[..n]).unwrap();
     assert_eq!(reply.echo_ident(), dgram.addr().unwrap().port());
     assert!(reply.verify_checksum());
-    drivers::NETWORK_DRIVERS.write().clear();
+    drivers::NETWORK_DRIVERS.replace(Vec::new());
 }

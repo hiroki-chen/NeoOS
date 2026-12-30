@@ -96,5 +96,5 @@ impl Driver for SystemKeyboard {
 pub fn init_keyboard() {
     let keyboard = Arc::new(SystemKeyboard::new());
     DRIVERS.write().push(keyboard.clone());
-    IRQ_MANAGER.write().register_irq(0x1, keyboard, false);
+    IRQ_MANAGER.register_irq(0x1, keyboard, false);
 }
