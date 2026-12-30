@@ -376,7 +376,8 @@ impl Scheduler {
         // TODO: add me.
     }
 
-    pub fn start_schedule(&self) {
+    /// Poll one ready task. Only an empty local run queue permits HLT.
+    pub fn start_schedule(&self) -> bool {
         // Pick only one thread/process/task (anyway, in the view of the kernel, they are the same) at once.
         if let Some((task, task_info)) = self.algorithm.first_ready() {
             task.set_running();
@@ -398,7 +399,9 @@ impl Scheduler {
             } else {
                 RUNNABLE.fetch_sub(1, Ordering::Relaxed);
             }
+            return true;
         }
+        false
     }
 
     pub fn init(&self) {

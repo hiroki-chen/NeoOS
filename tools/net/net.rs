@@ -68,6 +68,65 @@ mod e1000 {
         }
     }
 
+    fn receive_batch(nic: &mut E1000<Dma>, mut budget: usize, frames: &mut Vec<Vec<u8>>) -> bool {
+        let tail = nic.registers[E1000_RDT].read();
+        while let Some((frame, _)) = nic.receive(&mut budget) {
+            frames.push(frame.to_vec());
+        }
+        assert_eq!(nic.registers[E1000_RDT].read(), tail);
+        nic.finish_rx()
+    }
+
+    #[test]
+    fn borrowed_rx_keeps_dma_until_poll_end_and_respects_tx_backpressure() {
+        let mmio = vec![0u32; 0x20000 / 4].leak();
+        let mut nic = E1000::<Dma>::new(
+            mmio.as_mut_ptr() as usize,
+            0x20000,
+            EthernetAddress::default(),
+        );
+        let ptr = nic.recv_buffers[0] as *mut u8;
+        unsafe {
+            core::ptr::write_bytes(ptr, 0xab, 64);
+        }
+        nic.recv_queue[0].len = 64;
+        nic.recv_queue[0].status = 3;
+        let mut budget = 1;
+        nic.send_queue[0].status = 0;
+        assert!(nic.receive(&mut budget).is_none());
+        assert_eq!(budget, 1);
+        assert!(nic.finish_rx());
+        assert_eq!(nic.recv_queue[0].status, 3);
+        nic.send_queue[0].status = 1;
+        let (page, mut tx) = nic.receive(&mut budget).unwrap();
+        assert_eq!(page.as_mut_ptr(), ptr);
+        assert!(tx.send(page));
+        assert_eq!(page, &[0xab; 64]);
+        assert_eq!(budget, 0);
+        assert_eq!(
+            nic.registers[E1000_RDT].read(),
+            nic.recv_queue.len() as u32 - 1
+        );
+        assert_eq!(nic.recv_queue[0].status, 0);
+        nic.recv_queue[1].status = 1;
+        assert!(nic.receive(&mut budget).is_none());
+        assert!(nic.finish_rx());
+        assert_eq!(nic.registers[E1000_RDT].read(), 0);
+        // The final fragment of a discarded packet can arrive in a later poll.
+        assert!(nic.receive(&mut 1).is_none());
+        assert!(!nic.finish_rx());
+        nic.recv_queue[2].status = 3;
+        nic.recv_queue[2].len = 64;
+        unsafe {
+            core::ptr::write_bytes(nic.recv_buffers[2] as *mut u8, 1, 64);
+        }
+        assert!(nic.receive(&mut 1).is_none());
+        assert!(!nic.finish_rx());
+        assert_eq!(nic.stats.rx_dropped, 1);
+        assert_eq!(nic.stats.rx_packets, 1);
+        assert_eq!(nic.registers[E1000_RDT].read(), 2);
+    }
+
     #[test]
     fn frames_and_ring_wrap() {
         let mmio = vec![0u32; 0x20000 / 4].leak();
@@ -86,20 +145,27 @@ mod e1000 {
         nic.recv_queue[3].error = 1;
         nic.recv_queue[4].len = 4097;
         nic.recv_queue[5].status = 1; // incomplete frame
-        assert_eq!(nic.receive(), Some(vec![1; 64]));
-        assert_eq!(nic.receive(), Some(vec![2; 64]));
-        assert_eq!(nic.receive(), None);
+        let mut frames = Vec::new();
+        assert!(receive_batch(&mut nic, 2, &mut frames));
+        assert_eq!(nic.registers[E1000_RDT].read(), 1);
+        assert!(!receive_batch(&mut nic, 64, &mut frames));
+        assert_eq!(frames, [vec![1; 64], vec![2; 64]]);
         assert_eq!(nic.registers[E1000_RDT].read(), 6);
-        nic.registers[E1000_RDT].write(nic.recv_queue.len() as u32 - 2);
+        nic.rx_next = nic.recv_queue.len() - 1;
         nic.recv_queue.last_mut().unwrap().status = 3;
         nic.recv_queue[0].status = 3;
         unsafe {
             *(nic.recv_buffers[0] as *mut u8) = 7;
         }
-        assert_eq!(nic.receive().unwrap()[0], 7);
+        assert!(!receive_batch(&mut nic, 64, &mut frames));
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[2][0], 7);
         assert_eq!(nic.registers[E1000_RDT].read(), 0);
         assert!(nic.send(&[1; 64]));
         assert_eq!(nic.send_queue[0].len, 64);
+        nic.send_queue[2].status = 0;
+        assert!(!nic.can_send());
+        nic.send_queue[2].status = 1;
         nic.send_queue[1].status = 0;
         assert!(!nic.send(&[1; 64]));
         assert_eq!((nic.stats.rx_packets, nic.stats.rx_bytes), (3, 192));
@@ -384,6 +450,13 @@ fn scheduler_skips_sleepers_and_preserves_wake_during_poll() {
         },
         None,
     );
+    // A poll that wakes itself stays runnable without another interrupt.
+    assert!(sched.start_schedule());
+    assert!(sched.start_schedule());
+    assert!(sched.start_schedule());
+    assert!(!sched.start_schedule());
+    assert_eq!(polls.load(SeqCst), 2);
+    assert_eq!(other.load(SeqCst), 1);
     for _ in 0..16 {
         scheduler::notify_waiters();
         sched.start_schedule();
@@ -590,7 +663,17 @@ fn tcp_backlog_skips_closed_slots_and_preserves_accepted_streams() {
     }
     {
         let mut set = SOCKET_SET.lock();
-        let first = set.iter().next().unwrap().0;
+        // Other tests can leave sockets in TIME-WAIT in the shared set.
+        let first = set
+            .iter()
+            .find_map(|(handle, socket)| {
+                let smoltcp::socket::Socket::Tcp(tcp) = socket else {
+                    return None;
+                };
+                (tcp.local_endpoint()?.port == 8080 && tcp.remote_endpoint()?.port == 40001)
+                    .then_some(handle)
+            })
+            .unwrap();
         set.get_mut::<Tcp>(first).abort();
     }
     assert!(server.poll().unwrap().read);
@@ -610,10 +693,25 @@ fn tcp_backlog_skips_closed_slots_and_preserves_accepted_streams() {
     other.bind(([0, 0, 0, 0], 8080).into()).unwrap();
     assert_eq!(child.read(&mut []).unwrap().0, 0);
     assert_eq!(child.read(&mut [0]), Err(Errno::EAGAIN));
+    // Allow a full TLS record to arrive before the receiver is scheduled.
+    let burst = vec![0x42; 16 * 1024];
+    net::service_io();
+    assert!(!net::poll_pending());
+    assert_eq!(clients[1].write(&burst, None), Ok(burst.len()));
+    assert!(net::poll_pending());
+    net::service_io();
+    advance(20);
+    let mut received = vec![0; burst.len()];
+    assert_eq!(child.read(&mut received).unwrap().0, burst.len());
+    assert_eq!(received, burst);
+    assert!(
+        net::poll_pending(),
+        "a reader can reopen the receive window"
+    );
     assert_eq!(child.write(b"test", None), Ok(4));
     child.shutdown(Shutdown::Write).unwrap();
     assert_eq!(child.write(b"x", None), Err(Errno::EPIPE));
-    advance(20);
+    advance(40);
     let mut data = [0; 4];
     assert_eq!(clients[1].read(&mut data).unwrap().0, 4);
     assert_eq!(&data, b"test");
@@ -621,6 +719,59 @@ fn tcp_backlog_skips_closed_slots_and_preserves_accepted_streams() {
     child.shutdown(Shutdown::Read).unwrap();
     assert_eq!(child.read(&mut [0]).unwrap().0, 0);
     drivers::NETWORK_DRIVERS.replace(Vec::new());
+}
+
+#[test]
+fn active_download_buffers_a_second_window_and_wraps_on_small_reads() {
+    use crate::net::{Socket, TcpStream, SOCKET_SET};
+    use error::Errno;
+    use smoltcp::time::Instant;
+    let _guard = NETWORK.lock().unwrap();
+    let (mut dev, driver) = loopback();
+    let mut server = TcpStream::new();
+    server.bind(([0, 0, 0, 0], 8099).into()).unwrap();
+    server.listen(1).unwrap();
+    let mut client = TcpStream::new();
+    assert_eq!(
+        client.connect(([192, 168, 179, 233], 8099).into()),
+        Err(Errno::EINPROGRESS)
+    );
+    let mut now = 0;
+    let mut deliver = || {
+        let mut iface = driver.0.lock().unwrap();
+        let mut set = SOCKET_SET.lock();
+        for _ in 0..32 {
+            iface.poll(Instant::from_millis(now), &mut dev, &mut set);
+            now += 1;
+        }
+    };
+    deliver();
+    client.finish_connect().unwrap();
+    let mut sender = server.accept().unwrap();
+    // Queue 96 KiB before reading, then repeat across the receive-ring end.
+    for round in 0..3 {
+        let mut expected = Vec::new();
+        for i in 0..3 {
+            let payload = vec![round * 3 + i + 1; 32768];
+            assert_eq!(sender.write(&payload, None), Ok(payload.len()));
+            expected.extend_from_slice(&payload);
+            deliver();
+        }
+        let mut actual = vec![0u8; expected.len()];
+        for part in actual.chunks_mut(4093) {
+            assert_eq!(client.read(part).unwrap().0, part.len());
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(client.read(&mut [0]), Err(Errno::EAGAIN));
+        deliver();
+    }
+    client.shutdown(net::Shutdown::Write).unwrap();
+    deliver();
+    sender.shutdown(net::Shutdown::Write).unwrap();
+    deliver();
+    drop((client, sender, server));
+    drivers::NETWORK_DRIVERS.replace(Vec::new());
+    net::service_io();
 }
 
 #[test]

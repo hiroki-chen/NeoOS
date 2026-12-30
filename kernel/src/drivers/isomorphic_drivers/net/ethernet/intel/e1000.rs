@@ -35,6 +35,10 @@ pub struct E1000<P: Provider> {
     send_buffers: Vec<usize>,
     recv_queue: &'static mut [E1000RecvDesc],
     recv_buffers: Vec<usize>,
+    // Software owns both tails. MMIO reads on every frame force VM exits.
+    rx_next: usize,
+    rx_tail: Option<usize>,
+    tx_next: usize,
     discard_rx: bool,
 }
 
@@ -209,6 +213,9 @@ impl<P: Provider> E1000<P> {
             send_buffers,
             recv_queue,
             recv_buffers,
+            rx_next: 0,
+            rx_tail: None,
+            tx_next: 0,
             discard_rx: false,
         }
     }
@@ -228,57 +235,77 @@ impl<P: Provider> E1000<P> {
         }
     }
 
-    pub fn receive(&mut self) -> Option<Vec<u8>> {
-        let count = self.recv_queue.len();
-        let mut idx = (self.registers[E1000_RDT].read() as usize + 1) % count;
-        for _ in 0..count {
+    /// Lend a completed DMA frame to the stack. The companion token can
+    /// only transmit. Neither token can recycle or free the RX descriptor.
+    pub fn receive(&mut self, budget: &mut usize) -> Option<(&mut [u8], Transmit<'_, P>)> {
+        if !self.can_send() {
+            return None;
+        }
+        while *budget != 0 {
+            let idx = self.rx_next;
             let desc = &mut self.recv_queue[idx];
             let status = unsafe { read_volatile(&desc.status) };
             if status & 1 == 0 {
                 break;
             }
+            // DD publishes the length and frame. Charge malformed and
+            // multi-descriptor packets to the same budget as valid traffic.
             fence(Ordering::Acquire);
+            *budget -= 1;
             let len = unsafe { read_volatile(&desc.len) } as usize;
             let errors = unsafe { read_volatile(&desc.error) };
-            // A standard frame fits in one page. Drop an entire oversized
-            // chain, even if the final descriptor arrives in a later poll.
             let eop = status & 2 != 0;
-            let frame =
-                if eop && !self.discard_rx && errors == 0 && (14..=P::PAGE_SIZE).contains(&len) {
-                    let bytes =
-                        unsafe { slice::from_raw_parts(self.recv_buffers[idx] as *const u8, len) };
-                    bytes.iter().any(|&b| b != 0).then(|| bytes.to_vec())
-                } else {
-                    None
-                };
-            if frame.is_some() {
-                self.stats.rx_packets += 1;
-                self.stats.rx_bytes += len as u64;
-            } else if !self.discard_rx {
-                self.stats.rx_dropped += 1;
-            }
+            let first = !self.discard_rx;
+            self.discard_rx = !eop;
+            unsafe { write_volatile(&mut desc.status, 0) };
+            self.rx_tail = Some(idx);
+            self.rx_next = (idx + 1) % self.recv_queue.len();
             if errors != 0 {
                 self.stats.rx_errors += 1;
             }
-            self.discard_rx = !eop;
-            unsafe {
-                write_volatile(&mut desc.status, 0);
+            if !first {
+                continue;
             }
-            fence(Ordering::Release);
-            self.registers[E1000_RDT].write(idx as u32);
-            if frame.is_some() {
-                return frame;
+            if eop && errors == 0 && (14..=P::PAGE_SIZE).contains(&len) {
+                // SAFETY: each descriptor owns one distinct page. The NIC
+                // cannot write this page again until RDT advances. The
+                // exclusive borrow prevents finish_rx or Drop until both
+                // tokens have expired. TX accesses only the send ring.
+                let frame =
+                    unsafe { slice::from_raw_parts_mut(self.recv_buffers[idx] as *mut u8, len) };
+                if frame.iter().any(|&b| b != 0) {
+                    self.stats.rx_packets += 1;
+                    self.stats.rx_bytes += len as u64;
+                    return Some((frame, Transmit(self)));
+                }
             }
-            idx = (idx + 1) % count;
+            self.stats.rx_dropped += 1;
         }
         None
     }
 
+    /// Return only consumed descriptors, once per interface poll. Check
+    /// DD again to catch packets arriving while the stack ran.
+    pub fn finish_rx(&mut self) -> bool {
+        if let Some(idx) = self.rx_tail.take() {
+            fence(Ordering::Release);
+            self.registers[E1000_RDT].write(idx as u32);
+        }
+        unsafe { read_volatile(&self.recv_queue[self.rx_next].status) & 1 != 0 }
+    }
+
+    pub fn transmit(&mut self) -> Option<Transmit<'_, P>> {
+        self.can_send().then_some(Transmit(self))
+    }
+
     pub fn can_send(&self) -> bool {
-        let idx = self.registers[E1000_TDT].read() as usize % self.send_queue.len();
-        let next = (idx + 1) % self.send_queue.len();
-        next != self.registers[E1000_TDH].read() as usize
-            && unsafe { read_volatile(&self.send_queue[idx].status) & 1 != 0 }
+        // Every submitted descriptor requests writeback (RS). Keep one
+        // slot free so that a full ring never looks empty to the NIC.
+        let next = (self.tx_next + 1) % self.send_queue.len();
+        unsafe {
+            read_volatile(&self.send_queue[self.tx_next].status) & 1 != 0
+                && read_volatile(&self.send_queue[next].status) & 1 != 0
+        }
     }
 
     pub fn send(&mut self, buffer: &[u8]) -> bool {
@@ -287,7 +314,7 @@ impl<P: Provider> E1000<P> {
             return false;
         }
         fence(Ordering::Acquire);
-        let idx = self.registers[E1000_TDT].read() as usize % self.send_queue.len();
+        let idx = self.tx_next;
         let target =
             unsafe { slice::from_raw_parts_mut(self.send_buffers[idx] as *mut u8, buffer.len()) };
         target.copy_from_slice(buffer);
@@ -298,10 +325,25 @@ impl<P: Provider> E1000<P> {
             write_volatile(&mut desc.status, 0);
         }
         fence(Ordering::Release);
-        self.registers[E1000_TDT].write(((idx + 1) % self.send_queue.len()) as u32);
+        self.tx_next = (idx + 1) % self.send_queue.len();
+        self.registers[E1000_TDT].write(self.tx_next as u32);
         self.stats.tx_packets += 1;
         self.stats.tx_bytes += buffer.len() as u64;
         true
+    }
+}
+
+/// Restricted view while an RX page may be borrowed by smoltcp.
+/// Keep the inner reference private so RX ownership cannot change.
+pub struct Transmit<'a, P: Provider>(&'a mut E1000<P>);
+
+impl<P: Provider> Transmit<'_, P> {
+    pub fn send(&mut self, data: &[u8]) -> bool {
+        self.0.send(data)
+    }
+
+    pub fn can_send(&self) -> bool {
+        self.0.can_send()
     }
 }
 

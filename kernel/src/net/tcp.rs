@@ -1,9 +1,6 @@
 //! TCP operations make one attempt. The syscall layer waits without owning
 //! the process, interface or socket-set lock.
-use super::{
-    convert_addr, Shutdown, Socket as SocketTrait, SocketType, PORT_IN_USE, RECVBUF_LEN,
-    SENDBUF_LEN, SOCKET_SET,
-};
+use super::{convert_addr, Shutdown, Socket as SocketTrait, SocketType, PORT_IN_USE, SOCKET_SET};
 use crate::{
     arch::interrupt::timer::tick_microsecond,
     drivers::NETWORK_DRIVERS,
@@ -27,6 +24,14 @@ use smoltcp::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BACKLOG: usize = 64;
+// A 4 KiB receive window admits only two full segments before the peer
+// has to wait for a window update. Keep room for a burst between polls.
+const LISTEN_RX_BYTES: usize = 64 * 1024;
+// An active downloader can receive another full, unscaled TCP window
+// while userspace drains the previous one. This also avoids sending a
+// separate window update for each small read on connections with slirp.
+const CONNECT_RX_BYTES: usize = 128 * 1024;
+const TCP_TX_BYTES: usize = 32 * 1024;
 
 lazy_static! {
     // Always take SOCKET_SET before CLOSING. The network stack must have
@@ -47,11 +52,16 @@ pub(super) fn reap() {
     });
 }
 
-fn socket() -> Socket<'static> {
-    Socket::new(
-        SocketBuffer::new(vec![0; RECVBUF_LEN]),
-        SocketBuffer::new(vec![0; SENDBUF_LEN]),
-    )
+fn socket(rx_bytes: usize) -> KResult<Socket<'static>> {
+    // Each pending listener also owns a pair of buffers. Report allocation
+    // failure to the caller if a large backlog exhausts available memory.
+    fn buffer(size: usize) -> KResult<SocketBuffer<'static>> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
+        bytes.resize(size, 0);
+        Ok(SocketBuffer::new(bytes))
+    }
+    Ok(Socket::new(buffer(rx_bytes)?, buffer(TCP_TX_BYTES)?))
 }
 
 fn endpoint(addr: SocketAddr) -> KResult<IpListenEndpoint> {
@@ -70,7 +80,7 @@ fn address(ep: IpEndpoint) -> SocketAddr {
 }
 
 fn listener(addr: SocketAddr) -> KResult<Socket<'static>> {
-    let mut s = socket();
+    let mut s = socket(LISTEN_RX_BYTES)?;
     s.listen(endpoint(addr)?).map_err(|_| Errno::EINVAL)?;
     s.set_timeout(Some(smoltcp::time::Duration::from_secs(
         HANDSHAKE_TIMEOUT.as_secs(),
@@ -201,6 +211,7 @@ impl Drop for Inner {
             Phase::Connected(h) => {
                 let s = set.get_mut::<Socket>(*h);
                 s.close();
+                super::request_poll();
                 if s.state() == State::Closed {
                     set.remove(*h);
                 } else {
@@ -334,6 +345,9 @@ impl SocketTrait for TcpStream {
             };
         }
         let n = s.recv_slice(buf).map_err(|_| Errno::ECONNRESET)?;
+        if n != 0 {
+            super::request_poll();
+        }
         Ok((n, inner.peer))
     }
 
@@ -351,7 +365,11 @@ impl SocketTrait for TcpStream {
         if !s.can_send() {
             return Err(Errno::EAGAIN);
         }
-        s.send_slice(buf).map_err(|_| Errno::EPIPE)
+        let n = s.send_slice(buf).map_err(|_| Errno::EPIPE)?;
+        if n != 0 {
+            super::request_poll();
+        }
+        Ok(n)
     }
 
     fn bind(&mut self, addr: SocketAddr) -> KResult<()> {
@@ -395,7 +413,7 @@ impl SocketTrait for TcpStream {
             .cloned()
             .ok_or(Errno::ENETUNREACH)?;
         let local = endpoint(inner.local()?)?;
-        let h = SOCKET_SET.lock().add(socket());
+        let h = SOCKET_SET.lock().add(socket(CONNECT_RX_BYTES)?);
         let dst = IpEndpoint::new(convert_addr(&remote), remote.port());
         if let Err(e) = driver.connect(dst, local, h) {
             SOCKET_SET.lock().remove(h);
@@ -406,6 +424,7 @@ impl SocketTrait for TcpStream {
             .unwrap_or(HANDSHAKE_TIMEOUT)
             .min(HANDSHAKE_TIMEOUT);
         inner.phase = Phase::Connecting(h, tick_microsecond() + timeout);
+        super::request_poll();
         inner.error = None;
         Err(Errno::EINPROGRESS)
     }
@@ -420,6 +439,7 @@ impl SocketTrait for TcpStream {
         if how != Shutdown::Read {
             inner.write_closed = true;
             set.get_mut::<Socket>(h).close();
+            super::request_poll();
         }
         Ok(())
     }

@@ -130,10 +130,12 @@ impl Options {
             if !self.tap && !self.tcg {
                 // With KVM a vCPU can submit a packet while QEMU's main
                 // loop is asleep. Hand guest packets to slirp on the main
-                // loop every 2 ms so new ICMP sockets get polled promptly.
+                // loop promptly for ICMP. At 500 us a TCP download spends
+                // a large fraction of a window waiting for ACKs. At 200 us
+                // we still batch small packets and wake slirp promptly.
                 cmd.args([
                     "-object",
-                    "filter-buffer,id=slirp-rx,netdev=net0,queue=rx,interval=2000",
+                    "filter-buffer,id=slirp-rx,netdev=net0,queue=rx,interval=200",
                 ]);
             }
         }
@@ -312,7 +314,9 @@ mod tests {
                 .get_args()
                 .any(|a| a.to_string_lossy().starts_with("filter-buffer,"))
         };
-        assert!(buffered(&opts));
+        assert!(cmd
+            .get_args()
+            .any(|a| { a == "filter-buffer,id=slirp-rx,netdev=net0,queue=rx,interval=200" }));
         assert!(!buffered(&offline) && !buffered(&tap) && !buffered(&tcg));
         assert!(tap
             .qemu_cmd()

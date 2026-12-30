@@ -213,6 +213,20 @@ gateway, it sends ARP requests for both. This keeps the first packet after
 a DNS lookup from waiting for smoltcp's one-second ARP rate limit. The guest
 learns both MAC addresses from replies. TAP runs skip the extra request.
 
+The e1000e driver lends up to 64 completed RX descriptors per poll to
+smoltcp. It returns consumed pages to the NIC together after the poll.
+Active TCP connections reserve 128 KiB for incoming data and each pending
+listener keeps 64 KiB. Linux KVM user networking batches outgoing guest
+packets for 200 microseconds. TAP and TCG runs skip this filter.
+
+To measure local downloads with Linux user networking, serve a file from
+a dedicated host directory with `python3 -m http.server 8080 --bind 127.0.0.1`.
+Use the same URL in both guest runs, first with
+`wget -O /dev/null http://192.168.179.1:8080/file` and then with
+`wget -O /tmp/file http://192.168.179.1:8080/file`. Time the downloads
+separately from `fsync /tmp/file` and compare `sha256sum` on both machines.
+Check the error and drop counters in `/proc/net/dev` before and after.
+
 To check the guest interface, DNS, and outbound HTTP, boot with
 `cargo krun --release` and run these commands in the guest.
 
@@ -233,12 +247,17 @@ ICMP echo sockets. Guest sudo cannot change host permissions.
 proxies ICMP. In our tests the virtual NIC received replies with TTL 255
 even when the host saw a different TTL. Use the host or a routed TAP network
 for hop counts. On Linux with KVM, xtask batches guest traffic to the user
-network backend every 2 ms to avoid long pauses before QEMU polls new
-ICMP sockets. TAP, offline and software emulation runs skip the filter.
+network backend every 0.2 ms to keep TCP acknowledgements moving and
+to poll new ICMP sockets promptly. TAP, offline and software emulation
+runs skip the filter.
 
 The guest supports IPv4. The read-only interface queries report the current
 address, mask, hardware address, link status and traffic counters. With
 `--no-net`, `/proc/net/dev` contains only the two header lines.
+
+TCP allocates a 32 KiB send buffer per socket. With 64 KiB of receive
+space per preallocated listen slot, the 64-slot backlog limit allows up
+to 6 MiB of buffers per listener.
 
 For the TCP regression test, run
 `cargo krun --release --forward 18080:8080`, start `/bin/tcp` in the guest

@@ -93,11 +93,12 @@ pub fn cpu_idle() -> ! {
     use core::sync::atomic::Ordering;
 
     let primary = cpu_id() == BSP_ID.get().copied().unwrap_or(0) as usize;
+    let mut service = true;
     #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
     let mut last_writeback = 0;
     loop {
         let tick = MONOTONIC_TICK.load(Ordering::Relaxed);
-        if primary {
+        if primary && (service || net::poll_pending()) {
             fs::devfs::tty::TTY.service();
             net::service_io();
             process::alarm::service();
@@ -112,8 +113,22 @@ pub fn cpu_idle() -> ! {
         {
             last_writeback = tick;
         }
-        FIFO_SCHEDULER.start_schedule();
-        x86_64::instructions::interrupts::enable_and_hlt();
+        if FIFO_SCHEDULER.start_schedule() {
+            // A pipe or futex can immediately hand off to a peer. Waking
+            // every interrupt waiter on each handoff would cause a busy loop.
+            service = MONOTONIC_TICK.load(Ordering::Relaxed) != tick;
+        } else {
+            // Pair the final work check with STI + HLT. An RX interrupt
+            // between polling the driver and going idle must not be lost.
+            x86_64::instructions::interrupts::disable();
+            if primary && net::poll_pending() {
+                x86_64::instructions::interrupts::enable();
+                continue;
+            }
+            crate::arch::interrupt::wait();
+            x86_64::instructions::interrupts::enable();
+            service = true;
+        }
     }
 }
 

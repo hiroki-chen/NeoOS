@@ -3,7 +3,7 @@
 
 use core::ops::DerefMut;
 
-use alloc::{collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle},
     phy::{DeviceCapabilities, RxToken, TxToken},
@@ -26,7 +26,10 @@ use crate::{
 
 use super::{
     isomorphic_drivers::{
-        net::ethernet::{intel::e1000::E1000, structs::EthernetAddress},
+        net::ethernet::{
+            intel::e1000::{Transmit, E1000},
+            structs::EthernetAddress,
+        },
         provider::Provider,
     },
     Driver, Type, DRIVERS, IRQ_MANAGER, NETWORK_DRIVERS, NETWORK_UUID,
@@ -47,9 +50,10 @@ const IP_GATEWAY: Ipv4Address = Ipv4Address([172, 16, 253, 1]);
 /// Default tap0 gateway address for Linux.
 const IP_GATEWAY_TAP: Ipv4Address = Ipv4Address([192, 168, 179, 1]);
 
-#[derive(Clone)]
-pub struct RxTokenIntel(Vec<u8>);
-pub struct TxTokenIntel(Arc<Mutex<E1000<NetProvider>>>);
+const POLL_BUDGET: usize = 64;
+const FRAME_SIZE: usize = crate::net::IP_MTU + 14;
+pub struct RxTokenIntel<'a>(&'a mut [u8]);
+pub struct TxTokenIntel<'a>(Transmit<'a, NetProvider>, &'a mut [u8]);
 
 pub trait NetworkDriver: Driver {
     /// Returns the MAC address of the physical netowrk card.
@@ -114,97 +118,72 @@ impl Provider for NetProvider {
     }
 }
 
-/// A wrapper for the driver. We need this because `Interface` accepts the trait object.
-#[derive(Clone)]
+/// The controller lock covers the poll, including consumption of borrowed
+/// RX and TX tokens. The scratch area is reused only after send copies it.
 pub struct IntelEthernetDriverWrapper {
-    pub inner: Arc<Mutex<E1000<NetProvider>>>,
-    pub receive_queue: VecDeque<RxTokenIntel>,
+    inner: E1000<NetProvider>,
+    budget: usize,
+    scratch: [u8; FRAME_SIZE],
 }
 
 impl IntelEthernetDriverWrapper {
     pub fn new(header: usize, size: usize, mac: EthernetAddress) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(E1000::new(header, size, mac))),
-            receive_queue: VecDeque::new(),
-        }
-    }
-
-    pub fn receive(&mut self) -> Option<RxTokenIntel> {
-        self.receive_queue.pop_front()
-    }
-
-    fn poll(&mut self) {
-        let mut inner = self.inner.lock();
-        while self.receive_queue.len() < 64 {
-            let Some(data) = inner.receive() else { break };
-            self.receive_queue.push_back(RxTokenIntel(data));
+            inner: E1000::new(header, size, mac),
+            budget: 0,
+            scratch: [0; FRAME_SIZE],
         }
     }
 }
 
-impl RxToken for RxTokenIntel {
-    fn consume<R, F>(mut self, f: F) -> R
+impl RxToken for RxTokenIntel<'_> {
+    fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        f(&mut self.0)
+        f(self.0)
     }
 }
 
-impl TxToken for TxTokenIntel {
+impl TxToken for TxTokenIntel<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
-        // Construct a valid packet for sending.
-        let res = f(&mut buf[..len]);
-
-        // send() copies the frame to DMA. Only reuse the scratch buffer
-        // after that copy, and never wait for space for an optional probe.
-        let mut nic = self.0.lock();
-        if nic.send(&buf) {
-            if let Some(probe) = crate::net::arp::companion_request(
-                &mut buf,
-                IP_GATEWAY_TAP,
-                option_env!("NEOOS_DNS"),
-            ) {
+        let Self(mut nic, scratch) = self;
+        let buf = &mut scratch[..len];
+        buf.fill(0);
+        let res = f(buf);
+        if nic.send(buf) {
+            if let Some(probe) =
+                crate::net::arp::companion_request(buf, IP_GATEWAY_TAP, option_env!("NEOOS_DNS"))
+            {
                 if nic.can_send() {
                     nic.send(probe);
                 }
             }
         }
-
         res
     }
 }
 
 impl smoltcp::phy::Device for IntelEthernetDriverWrapper {
-    type RxToken<'a> = RxTokenIntel;
-    type TxToken<'a> = TxTokenIntel;
+    type RxToken<'a> = RxTokenIntel<'a>;
+    type TxToken<'a> = TxTokenIntel<'a>;
 
-    fn receive(
-        &mut self,
-        timestamp: smoltcp::time::Instant,
-    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if !self.inner.lock().can_send() {
-            return None;
-        }
-        self.receive()
-            .map(|data| (data, TxTokenIntel(self.inner.clone())))
+    fn receive(&mut self, _: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let (frame, tx) = self.inner.receive(&mut self.budget)?;
+        Some((RxTokenIntel(frame), TxTokenIntel(tx, &mut self.scratch)))
     }
 
-    fn transmit(&mut self, timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
-        match self.inner.lock().can_send() {
-            true => Some(TxTokenIntel(self.inner.clone())),
-            false => None,
-        }
+    fn transmit(&mut self, _: Instant) -> Option<Self::TxToken<'_>> {
+        Some(TxTokenIntel(self.inner.transmit()?, &mut self.scratch))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut cap = DeviceCapabilities::default();
-        cap.max_burst_size = Some(64);
-        cap.max_transmission_unit = crate::net::IP_MTU + 14; // Ethernet header, without FCS
+        cap.max_burst_size = Some(POLL_BUDGET);
+        cap.max_transmission_unit = FRAME_SIZE; // Ethernet header, without FCS
         cap
     }
 }
@@ -275,7 +254,9 @@ impl Driver for IntelEthernetController {
     fn dispatch(&self, irq: Option<u64>) -> bool {
         // By default we check by matching the irq.
         if irq.map(|irq| irq as u8).unwrap_or(u8::MIN) == self.irq.unwrap_or(u8::MAX) {
-            self.driver.lock().inner.lock().handle_interrupt();
+            if self.driver.lock().inner.handle_interrupt() {
+                crate::net::request_poll();
+            }
             true
         } else {
             false
@@ -305,27 +286,31 @@ impl NetworkDriver for IntelEthernetController {
     }
 
     fn link_up(&self) -> bool {
-        self.driver.lock().inner.lock().link_up()
+        self.driver.lock().inner.link_up()
     }
 
     fn statistics(&self) -> Statistics {
-        self.driver.lock().inner.lock().stats
+        self.driver.lock().inner.stats
     }
 
     fn send(&self, buf: &[u8]) -> KResult<usize> {
-        let driver = self.driver.lock();
-        let ok = driver.inner.lock().send(buf);
+        let ok = self.driver.lock().inner.send(buf);
         ok.then_some(buf.len()).ok_or(Errno::EAGAIN)
     }
 
     fn poll(&self) {
         let mut driver = self.driver.lock();
-        driver.poll();
+        driver.budget = POLL_BUDGET;
 
         let timestamp = Instant::from_micros(tick_microsecond().as_micros() as i64);
         let mut interface = self.interface.lock();
         let mut socket_set = SOCKET_SET.lock();
         interface.poll(timestamp, driver.deref_mut(), &mut socket_set);
+        drop(socket_set);
+        drop(interface);
+        if driver.inner.finish_rx() && driver.inner.can_send() {
+            crate::net::request_poll();
+        }
     }
 
     fn connect(

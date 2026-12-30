@@ -13,6 +13,7 @@ use smoltcp::{
 use core::{
     any::Any,
     net::{SocketAddr, SocketAddrV4},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -65,8 +66,21 @@ fn socket_timeout(value: &[u8]) -> KResult<Option<Duration>> {
     Ok((!t.is_zero()).then_some(t))
 }
 
+// IRQs may arrive while a task runs. A socket read also opens the TCP
+// receive window even when the peer is waiting for us to send an update.
+static POLL_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn request_poll() {
+    POLL_PENDING.store(true, Ordering::Release);
+}
+
+pub fn poll_pending() -> bool {
+    POLL_PENDING.load(Ordering::Acquire)
+}
+
 /// Called from the scheduler, outside interrupt handlers and socket locks.
 pub fn service_io() {
+    POLL_PENDING.swap(false, Ordering::AcqRel);
     for driver in NETWORK_DRIVERS.read().iter() {
         driver.poll();
     }
