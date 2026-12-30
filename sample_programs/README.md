@@ -73,6 +73,13 @@ when a pending signal interrupts a wait.
 Run `/bin/exec_test` to check long compiler argument lists, inherited
 environment variables, and the exact size limits for exec and posix_spawn.
 
+Run `/bin/dynamic_test` on a fresh image to check dynamic linking. The PIE
+loads `/lib/libneoos_test.so` at startup, checks its constructor and TLS,
+and opens Alpine's zlib with `dlopen`. It tries invalid interpreters under
+`/tmp`, then spawns the fixed-address `/bin/dynamic_exec` with an alias for
+`argv[0]`. The child checks the ELF auxiliary vector and a `PT_INTERP` path
+that crosses a page boundary. Expect `dynamic test PASSED`.
+
 Run `/bin/rlimit_test` in a fresh login shell with the default limits.
 It checks all 16 resource numbers, unaligned buffers, inheritance, and
 descriptor allocation after lowering the soft limit in the test process.

@@ -34,7 +34,7 @@ use crate::{
         pit::countdown,
         PAGE_SIZE,
     },
-    elf::ElfFile,
+    elf::{ElfFile, ElfRole},
     error::{Errno, KResult},
     fs::{
         devfs::tty::TTY,
@@ -46,7 +46,7 @@ use crate::{
         callback::{SystemArenaCallback, UserArenaCallback},
         Arena, ArenaFlags, ArenaType, FutureWithPageTable, MemoryManager,
     },
-    process::ld::{AT_BASE, AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID},
+    process::ld::{ExecArgs, AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID},
     signal::{handle_signal, SavedSignal, SigAction, SigSet, SigStack},
     sync::{mutex::SpinLockNoInterrupt as Mutex, RcuLock},
 };
@@ -388,78 +388,35 @@ impl Thread {
         self.inner.lock().thread_context.replace(ctx);
     }
 
-    /// Creates a new user-space thread and returns the user stack top and the entry point.
-    ///
-    /// # Arguments
-    ///
-    /// - inode: the current directory where this thread is created.
-    /// - name: the name of the running program.
-    /// - args: the argument string. Same as `const char** argv`.
-    /// - envp: the environment strings.
-    ///
-    /// For our kernel, the layout of the application memory should look like this:
-    ///
-    /// ```txt
-    /// +--------------+ <----- 0x8000_0000_0000
-    /// |     env      |
-    /// +--------------+
-    /// |     argv     |
-    /// +--------------+
-    /// |     argc     |
-    /// +--------------+
-    /// |              |
-    /// |  user stack  |
-    /// |              |
-    /// +--------------+
-    /// |  ld-musl.so  |
-    /// +--------------+
-    /// |    dylib     |
-    /// +--------------+
-    /// |  user  heap  |
-    /// +--------------+ <-----   brk()
-    /// |   malloced   |
-    /// +--------------+
-    /// |     .bss     |
-    /// +--------------+
-    /// |.data/.rodata |
-    /// +--------------+
-    /// |  staticlib   |
-    /// +--------------+
-    /// |    main()    |
-    /// +--------------+
-    /// |    crt       |
-    /// +--------------+
-    /// |   reserved   |
-    /// +--------------+
-    /// ```
-    pub fn create_memory(
+    /// Prepare the main image, optional ELF interpreter and entry stack.
+    /// Resolve PT_INTERP with the same cwd and credentials as execve.
+    pub(crate) fn create_memory(
         inode: &Arc<dyn INode>,
         name: &str,
-        args: Vec<String>,
-        envp: Vec<String>,
+        args: ExecArgs,
         vm: &mut MemoryManager<KernelPageTable>,
         creds: &super::credentials::Credentials,
+        resolve: impl FnOnce(&str) -> KResult<(Arc<dyn INode>, String)>,
     ) -> KResult<(u64, u64)> {
-        creds.check_exec(&inode.metadata().map_err(crate::error::fserror_to_kerror)?)?;
-        let elf = ElfFile::load(inode)?;
-        // Resolve and authorize both files while the old image can still return an errno.
-        let base = elf.load_bias();
-        let end = base.checked_add(elf.memsize()?).ok_or(Errno::EINVAL)?;
-        let mut limit = USER_STACK_START as u64;
-        let interpreter = if let Some(path) = elf.get_interpreter()? {
-            let (ld, _, _) = super::walk(ROOT_INODE.clone(), "", path, true, creds)?;
-            creds.check_exec(&ld.metadata().map_err(crate::error::fserror_to_kerror)?)?;
-            let loader = ElfFile::load(&ld)?;
-            limit = limit.checked_sub(loader.memsize()?).ok_or(Errno::EINVAL)?;
+        let elf = ElfFile::load(inode, creds, ElfRole::Program)?;
+        let interpreter = if let Some(path) = &elf.interpreter {
+            let (ld, path) = resolve(path)?;
+            let loader = ElfFile::load(&ld, creds, ElfRole::Interpreter)?;
+            if loader.range.start < elf.range.end && elf.range.start < loader.range.end {
+                return Err(Errno::ENOMEM);
+            }
             Some((path, loader))
         } else {
             None
         };
-        if end >= limit {
-            return Err(Errno::ENOMEM);
-        }
-        let mut elf_entry = base + elf.entry_point();
-        let mut auxv = elf.get_auxv(base)?;
+
+        // The loader starts at RIP, but AT_ENTRY and AT_PHDR describe the
+        // main program so the loader can relocate it and transfer control.
+        let (entry, base) = match &interpreter {
+            Some((_, loader)) => (loader.entry, loader.bias),
+            None => (elf.entry, 0),
+        };
+        let mut auxv = elf.get_auxv(base);
         let (uid, gid) = (creds.uid, creds.gid);
         auxv.insert(AT_UID, uid.real as usize);
         auxv.insert(AT_EUID, uid.effective as usize);
@@ -470,25 +427,17 @@ impl Thread {
             usize::from(uid.real != uid.effective || gid.real != gid.effective),
         );
 
-        if interpreter.is_some() {
-            auxv.insert(AT_BASE, limit as _);
-        }
-        // A failed size check must return to the old image, including on
-        // ordinary exec where the address space will be reused.
-        let init = InitInfo::new(args, envp, auxv)?;
+        // Finish all fallible work before replacing the old address space.
+        let init = InitInfo::new(args, auxv)?;
         vm.clear();
-        elf.map(vm, name, base);
-        vm.set_heap_end(end);
+        elf.map(vm, name);
+        if let Some((path, loader)) = interpreter {
+            loader.map(vm, &path);
+        }
+        vm.set_heap_end(elf.range.end);
         vm.set_reserved();
 
-        if let Some((path, loader)) = interpreter {
-            loader.map(vm, path, limit);
-            elf_entry = limit + loader.entry_point();
-        }
-
-        let stack_top = Self::prepare_user_stack(vm, init) as u64;
-
-        Ok((stack_top, elf_entry))
+        Ok((Self::prepare_user_stack(vm, init) as u64, entry))
     }
 
     pub fn create(
@@ -500,8 +449,17 @@ impl Thread {
     ) -> KResult<Arc<Thread>> {
         let cmdline = Process::arguments(&args);
         let mut vm: MemoryManager<KernelPageTable> = MemoryManager::new(false);
+        let creds = Default::default();
+        let args = ExecArgs {
+            filename: path.into(),
+            argv: args,
+            envp,
+        };
         let (stack_top, elf_entry) =
-            Self::create_memory(inode, name, args, envp, &mut vm, &Default::default())?;
+            Self::create_memory(inode, name, args, &mut vm, &creds, |path| {
+                super::walk(ROOT_INODE.clone(), "", path, true, &creds)
+                    .map(|(inode, path, _)| (inode, path))
+            })?;
         let vm = Arc::new(Mutex::new(vm));
 
         // So we must pretend that 'interrupt' occurs here so that CPU allows to perform `IRETQ`.

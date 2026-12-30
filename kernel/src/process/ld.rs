@@ -21,6 +21,7 @@ pub const AT_GID: u8 = 13;
 pub const AT_EGID: u8 = 14;
 pub const AT_SECURE: u8 = 23;
 pub const AT_RANDOM: u8 = 25;
+pub const AT_EXECFN: u8 = 31;
 
 // Keep at least three quarters of the user stack free of argument data.
 pub const ARG_MAX: usize = USER_STACK_SIZE / 4;
@@ -29,22 +30,28 @@ const WORD: usize = core::mem::size_of::<usize>();
 const RANDOM_BYTES: usize = 16;
 const STACK_TOP: usize = USER_STACK_START + USER_STACK_SIZE;
 
+/// The original exec path is independent of argv[0] and shebang expansion.
+pub(crate) struct ExecArgs {
+    pub filename: String,
+    pub argv: Vec<String>,
+    pub envp: Vec<String>,
+}
+
 /// A checked x86-64 process entry stack. The same layout determines both
 /// the pages to map and the addresses used by the writer.
 pub(super) struct InitInfo {
-    args: Vec<String>,
-    envs: Vec<String>,
+    args: ExecArgs,
     auxv: BTreeMap<u8, usize>,
     table_words: usize,
     sp: usize,
 }
 
 impl InitInfo {
-    pub fn new(args: Vec<String>, envs: Vec<String>, auxv: BTreeMap<u8, usize>) -> KResult<Self> {
+    pub fn new(args: ExecArgs, auxv: BTreeMap<u8, usize>) -> KResult<Self> {
         // Shebang expansion can change the list after copying it from userspace.
-        let count = args.len() + envs.len();
+        let count = args.argv.len() + args.envp.len();
         let mut bytes = count * WORD;
-        for s in args.iter().chain(&envs) {
+        for s in args.argv.iter().chain(&args.envp) {
             if s.len() >= MAX_ARG_STRLEN {
                 return Err(Errno::E2BIG);
             }
@@ -54,16 +61,16 @@ impl InitInfo {
             }
         }
 
-        // argc, both NULL pointers, auxv including AT_RANDOM and AT_NULL.
-        let extra_words = 3 + 2 * (auxv.len() + 2);
+        // argc, both NULL pointers, auxv including AT_RANDOM, AT_EXECFN and AT_NULL.
+        let extra_words = 3 + 2 * (auxv.len() + 3);
         let table_words = count + extra_words;
-        let size = (bytes + extra_words * WORD + RANDOM_BYTES).next_multiple_of(16);
+        let size = (bytes + extra_words * WORD + RANDOM_BYTES + args.filename.len() + 1)
+            .next_multiple_of(16);
         if size > USER_STACK_SIZE {
             return Err(Errno::E2BIG);
         }
         Ok(Self {
             args,
-            envs,
             auxv,
             table_words,
             sp: STACK_TOP - size,
@@ -85,16 +92,16 @@ impl InitInfo {
         let table = unsafe {
             core::slice::from_raw_parts_mut(table.as_mut_ptr().cast::<usize>(), self.table_words)
         };
-        table[0] = self.args.len();
-        let (argv, rest) = table[1..].split_at_mut(self.args.len() + 1);
-        let (envp, auxv) = rest.split_at_mut(self.envs.len() + 1);
+        table[0] = self.args.argv.len();
+        let (argv, rest) = table[1..].split_at_mut(self.args.argv.len() + 1);
+        let (envp, auxv) = rest.split_at_mut(self.args.envp.len() + 1);
         let (random, strings) = data.split_at_mut(RANDOM_BYTES);
         crate::random::fill(random);
 
         // Write pointers directly into their final slots. No temporary
         // pointer vectors or extra copy of argv[0] are needed.
         let mut pos = 0;
-        for (ptrs, list) in [(argv, &self.args), (envp, &self.envs)] {
+        for (ptrs, list) in [(argv, &self.args.argv), (envp, &self.args.envp)] {
             for (ptr, value) in ptrs.iter_mut().zip(list) {
                 *ptr = strings.as_ptr() as usize + pos;
                 strings[pos..pos + value.len()].copy_from_slice(value.as_bytes());
@@ -105,11 +112,20 @@ impl InitInfo {
             ptrs[list.len()] = 0;
         }
 
+        let filename = self.args.filename.as_bytes();
+        let execfn = strings.as_ptr() as usize + pos;
+        strings[pos..pos + filename.len()].copy_from_slice(filename);
+        strings[pos + filename.len()] = 0;
+
         let entries = self
             .auxv
             .iter()
             .map(|(&key, &value)| [key as usize, value])
-            .chain([[AT_RANDOM as usize, random.as_ptr() as usize], [0, 0]]);
+            .chain([
+                [AT_RANDOM as usize, random.as_ptr() as usize],
+                [AT_EXECFN as usize, execfn],
+                [0, 0],
+            ]);
         for (pair, entry) in auxv.chunks_exact_mut(2).zip(entries) {
             pair.copy_from_slice(&entry);
         }

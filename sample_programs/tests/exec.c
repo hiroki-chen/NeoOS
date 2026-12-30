@@ -24,6 +24,10 @@ static char *flags[FLAGS + 3];
 int main(int argc, char **argv, char **envp) {
   if (argc > 1 && !strcmp(argv[1], "--cc1")) {
     CHECK(argc == FLAGS + 2 && argv[argc] == NULL);
+    errno = 0;
+    CHECK(getauxval(AT_BASE) == 0 && errno == 0);
+    const char *filename = (void *)getauxval(AT_EXECFN);
+    CHECK(filename && !strcmp(filename, argv[0]));
     for (int i = 0; i < FLAGS; ++i)
       CHECK(!strcmp(argv[i + 2], i % 2 ? "-DVALUE=42" : "-Iinclude"));
     CHECK(getenv("MAKEFLAGS") && strlen(getenv("MAKEFLAGS")) == 32768);

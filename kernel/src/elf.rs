@@ -1,105 +1,234 @@
-//! Linux ELF format parsing module.
+//! Linux x86-64 ELF images. Validate both files before replacing the old VM.
 
-use core::ffi::CStr;
+use core::{ffi::CStr, ops::Range};
 
-use alloc::{boxed::Box, collections::BTreeMap, string::ToString, sync::Arc, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use goblin::{
     container::Ctx,
-    elf::{Elf, Header, ProgramHeader},
+    elf::{
+        header::{EI_CLASS, EI_DATA, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, ET_EXEC},
+        program_header::{PT_INTERP, PT_LOAD, PT_PHDR},
+        Elf, Header, ProgramHeader,
+    },
+    elf64::{header::SIZEOF_EHDR, program_header::SIZEOF_PHDR},
 };
 use rcore_fs::vfs::INode;
 
 use crate::{
     arch::{mm::paging::KernelPageTable, PAGE_SIZE},
     error::{fserror_to_kerror, Errno, KResult},
-    function, kdebug, kerror,
-    memory::KernelFrameAllocator,
+    memory::{KernelFrameAllocator, ELF_DEFAULT_ENTRY, USER_STACK_START},
     mm::{
         callback::{FileArenaCallback, FileMapMode},
         Arena, ArenaFlags, ArenaType, MemoryManager,
     },
-    process::ld::{AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM},
+    process::{
+        credentials::Credentials,
+        ld::{AT_BASE, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM},
+    },
 };
 
+const PAGE: u64 = PAGE_SIZE as u64;
+const MAX_PHDR_BYTES: usize = 65536;
+const PATH_MAX: u64 = 4096;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ElfRole {
+    Program,
+    Interpreter,
+}
+
 pub struct ElfFile {
-    header: Header,
+    pub entry: u64,
     program_headers: Vec<ProgramHeader>,
     inode: Arc<dyn INode>,
-    raw: Vec<u8>,
+    phdr: Option<u64>,
+    pub interpreter: Option<String>,
+    pub bias: u64,
+    pub range: Range<u64>,
+}
+
+/// Read only the requested structure, even if it crosses a page or follows
+/// a large gap in the file. The caller bounds each allocation independently.
+fn read_exact(inode: &dyn INode, size: u64, mut offset: u64, mut buf: &mut [u8]) -> KResult<u64> {
+    let end = offset
+        .checked_add(buf.len() as u64)
+        .filter(|&end| end <= size)
+        .ok_or(Errno::ENOEXEC)?;
+    while !buf.is_empty() {
+        let count = inode
+            .read_at(offset as usize, buf)
+            .map_err(fserror_to_kerror)?;
+        if count == 0 {
+            return Err(Errno::ENOEXEC);
+        }
+        offset += count as u64;
+        buf = &mut buf[count..];
+    }
+    Ok(end)
+}
+
+fn read_headers(inode: &dyn INode, size: u64) -> KResult<(Header, Vec<ProgramHeader>, u64)> {
+    let mut buf = [0; SIZEOF_EHDR];
+    read_exact(inode, size, 0, &mut buf)?;
+    let header = Elf::parse_header(&buf).map_err(|_| Errno::ENOEXEC)?;
+    let count = header.e_phnum as usize;
+    let len = count * SIZEOF_PHDR;
+    if header.e_ident[EI_CLASS] != ELFCLASS64
+        || header.e_ident[EI_DATA] != ELFDATA2LSB
+        || header.e_machine != EM_X86_64
+        || !matches!(header.e_type, ET_EXEC | ET_DYN)
+        || header.e_ehsize as usize != SIZEOF_EHDR
+        || header.e_phentsize as usize != SIZEOF_PHDR
+        || len == 0
+        || len > MAX_PHDR_BYTES
+    {
+        return Err(Errno::ENOEXEC);
+    }
+    let mut bytes = vec![0; len];
+    let phend = read_exact(inode, size, header.e_phoff, &mut bytes)?;
+    let program_headers =
+        ProgramHeader::parse(&bytes, 0, count, Ctx::default()).map_err(|_| Errno::ENOEXEC)?;
+    Ok((header, program_headers, phend))
+}
+
+fn read_interpreter(
+    inode: &dyn INode,
+    size: u64,
+    headers: &[ProgramHeader],
+    role: ElfRole,
+) -> KResult<Option<String>> {
+    let mut paths = headers.iter().filter(|ph| ph.p_type == PT_INTERP);
+    let Some(ph) = paths.next() else {
+        return Ok(None);
+    };
+    if role == ElfRole::Interpreter {
+        return Err(Errno::ELIBBAD);
+    }
+    if paths.next().is_some() {
+        return Err(Errno::EINVAL);
+    }
+    if !(2..=PATH_MAX).contains(&ph.p_filesz) {
+        return Err(Errno::ENOEXEC);
+    }
+    let mut bytes = vec![0; ph.p_filesz as usize];
+    read_exact(inode, size, ph.p_offset, &mut bytes)?;
+    let path = CStr::from_bytes_with_nul(&bytes).map_err(|_| Errno::ENOEXEC)?;
+    Ok(Some(path.to_str().map_err(|_| Errno::ENOEXEC)?.to_string()))
 }
 
 impl ElfFile {
-    /// Loads the elf file from the memory. This only parses the header!
-    pub fn load(inode: &Arc<dyn INode>) -> KResult<Self> {
-        kdebug!("loading ELF header");
-
-        let mut buf = vec![0u8; PAGE_SIZE];
-        let size = inode.read_at(0, &mut buf).map_err(fserror_to_kerror)?;
-        buf.truncate(size);
-        if size < 64 {
-            return Err(Errno::ENOEXEC);
-        }
-
-        let header = Elf::parse_header(&buf).map_err(|err| {
-            kerror!("elf parsing failed. Error: {}", err.to_string());
-            Errno::ENOEXEC
-        })?;
-        let ctx = Ctx::new(
-            header.container().map_err(|_| Errno::ENOEXEC)?,
-            header.endianness().map_err(|_| Errno::ENOEXEC)?,
-        );
-
-        // Check if the type is correct.
-        let elf_type = header.e_type;
-        if !matches!(elf_type, 2 | 3) {
-            kerror!("unsupported ELF type. Should be shared object or executable. Got {elf_type}.");
-            return Err(Errno::ENOEXEC);
-        }
-
-        // Check if the target architecture is correct.
-        let arch = header.e_machine;
-        if arch != 0x3e {
-            kerror!("unsupported target architecture. Should be x86_64. Got {arch}.");
-            return Err(Errno::ENOEXEC);
-        }
-
-        // Iterate all the program headers from the header.
-        let program_headers =
-            ProgramHeader::parse(&buf, header.e_phoff as _, header.e_phnum as _, ctx).map_err(
-                |err| {
-                    kerror!("cannot parse program headers. Err: {}", err.to_string());
-                    Errno::ENOEXEC
-                },
-            )?;
-
-        Ok(Self {
-            header,
-            program_headers,
-            inode: inode.clone(),
-            raw: buf,
+    pub fn load(inode: &Arc<dyn INode>, creds: &Credentials, role: ElfRole) -> KResult<Self> {
+        let meta = inode.metadata().map_err(fserror_to_kerror)?;
+        creds.check_exec(&meta)?;
+        Self::parse(inode, meta.size as u64, role).map_err(|err| match (role, err) {
+            (ElfRole::Interpreter, Errno::ENOEXEC) => Errno::ELIBBAD,
+            _ => err,
         })
     }
 
-    /// A nonzero PIE load bias keeps the null page unmapped.
-    pub fn load_bias(&self) -> u64 {
-        if self.header.e_type == goblin::elf::header::ET_DYN {
-            0x400000
-        } else {
-            0
+    fn parse(inode: &Arc<dyn INode>, size: u64, role: ElfRole) -> KResult<Self> {
+        let (header, program_headers, phend) = read_headers(inode.as_ref(), size)?;
+        let interpreter = read_interpreter(inode.as_ref(), size, &program_headers, role)?;
+        let mut phdr = None;
+        let mut align = PAGE;
+        let mut start = u64::MAX;
+        let mut end = 0;
+        let mut executable_entry = false;
+        for ph in program_headers.iter().filter(|ph| ph.p_type == PT_LOAD) {
+            let file_end = ph.p_offset.checked_add(ph.p_filesz).ok_or(Errno::ENOEXEC)?;
+            if ph.p_filesz > ph.p_memsz
+                || (ph.p_filesz != 0 && file_end > size)
+                || ph.p_offset.checked_add(ph.p_memsz).is_none()
+            {
+                return Err(Errno::ENOEXEC);
+            }
+            if ph.p_memsz == 0 {
+                continue;
+            }
+            let segment_align = ph.p_align.max(PAGE);
+            if (ph.p_align > 1 && !ph.p_align.is_power_of_two())
+                || ph.p_offset % segment_align != ph.p_vaddr % segment_align
+                || ph.p_vaddr < end
+            {
+                return Err(Errno::ENOEXEC);
+            }
+            align = align.max(segment_align);
+            start = start.min(ph.p_vaddr & !(PAGE - 1));
+            let limit = ph.p_vaddr.checked_add(ph.p_memsz).ok_or(Errno::ENOEXEC)?;
+            end = limit.checked_next_multiple_of(PAGE).ok_or(Errno::ENOEXEC)?;
+            executable_entry |= ph.is_executable() && (ph.p_vaddr..limit).contains(&header.e_entry);
+
+            // AT_PHDR is an address in the main image. The containing LOAD
+            // need not start at file offset zero and PT_PHDR is optional.
+            if ph.p_offset <= header.e_phoff && phend <= file_end {
+                phdr = Some(ph.p_vaddr + (header.e_phoff - ph.p_offset));
+            }
         }
+        if !executable_entry || (interpreter.is_some() && phdr.is_none()) {
+            return Err(Errno::ENOEXEC);
+        }
+        if let Some(ph) = program_headers.iter().find(|h| h.p_type == PT_PHDR) {
+            if phdr != Some(ph.p_vaddr) {
+                return Err(Errno::ENOEXEC);
+            }
+        }
+
+        // Only ET_DYN images can be relocated. Place the interpreter below
+        // the stack, preserving the largest LOAD alignment for both images.
+        let top = USER_STACK_START as u64;
+        let bias = match (header.e_type, role) {
+            (ET_DYN, ElfRole::Program) => ELF_DEFAULT_ENTRY.max(align),
+            (ET_DYN, ElfRole::Interpreter) => {
+                top.checked_sub(end).ok_or(Errno::ENOMEM)? & !(align - 1)
+            }
+            _ => 0,
+        };
+        if end > top || bias > top - end || start + bias == 0 {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(Self {
+            entry: bias + header.e_entry,
+            program_headers,
+            inode: inode.clone(),
+            phdr,
+            interpreter,
+            bias,
+            range: start + bias..end + bias,
+        })
+    }
+
+    pub fn get_auxv(&self, interpreter_base: u64) -> BTreeMap<u8, usize> {
+        let mut auxv = BTreeMap::from([
+            (AT_BASE, interpreter_base as usize),
+            (AT_ENTRY, self.entry as usize),
+            (AT_PHENT, SIZEOF_PHDR),
+            (AT_PHNUM, self.program_headers.len()),
+            (AT_PAGESZ, PAGE_SIZE),
+        ]);
+        if let Some(phdr) = self.phdr {
+            auxv.insert(AT_PHDR, (self.bias + phdr) as usize);
+        }
+        auxv
     }
 
     /// Map both executables and interpreters by file offset. For musl's
     /// writable data segment the physical address differs by a page.
-    pub fn map(&self, vm: &mut MemoryManager<KernelPageTable>, name: &str, base: u64) {
+    pub fn map(&self, vm: &mut MemoryManager<KernelPageTable>, name: &str) {
         for ph in &self.program_headers {
-            if ph.p_type == goblin::elf::program_header::PT_LOAD && ph.p_memsz != 0 {
+            if ph.p_type == PT_LOAD && ph.p_memsz != 0 {
                 // A loader may use padding at either end of a mapped page.
                 // Keep file_end byte-precise so the BSS tail stays zeroed.
-                let start = base + ph.p_vaddr;
-                let page = PAGE_SIZE as u64;
+                let start = self.bias + ph.p_vaddr;
                 vm.add(Arena {
-                    range: start - start % page..(start + ph.p_memsz).next_multiple_of(page),
+                    range: start - start % PAGE..(start + ph.p_memsz).next_multiple_of(PAGE),
                     flags: ArenaFlags {
                         writable: ph.is_write(),
                         user_accessible: true,
@@ -109,7 +238,7 @@ impl ElfFile {
                     callback: Box::new(FileArenaCallback {
                         file: self.inode.clone(),
                         mode: FileMapMode::Private,
-                        mem_start: base + ph.p_vaddr,
+                        mem_start: start,
                         file_start: ph.p_offset,
                         file_end: ph.p_offset + ph.p_filesz,
                         frame_allocator: KernelFrameAllocator,
@@ -119,87 +248,5 @@ impl ElfFile {
                 });
             }
         }
-    }
-
-    /// End of all loadable segments relative to the load bias.
-    pub fn memsize(&self) -> KResult<u64> {
-        let mut end = 0;
-        for ph in self
-            .program_headers
-            .iter()
-            .filter(|h| h.p_type == 1 && h.p_memsz != 0)
-        {
-            if ph.p_filesz > ph.p_memsz
-                || ph.p_offset.checked_add(ph.p_filesz).is_none()
-                || ph.p_offset % PAGE_SIZE as u64 != ph.p_vaddr % PAGE_SIZE as u64
-                || ph.p_vaddr < end
-            {
-                return Err(Errno::EINVAL);
-            }
-            end = ph
-                .p_vaddr
-                .checked_add(ph.p_memsz)
-                .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE as u64))
-                .ok_or(Errno::EINVAL)?;
-        }
-        if end == 0 || self.entry_point() >= end {
-            return Err(Errno::EINVAL);
-        }
-        Ok(end)
-    }
-
-    pub fn get_interpreter(&self) -> KResult<Option<&str>> {
-        let Some(ph) = self.program_headers.iter().find(|h| h.p_type == 3) else {
-            return Ok(None);
-        };
-        let end = ph.p_offset.checked_add(ph.p_filesz).ok_or(Errno::EINVAL)?;
-        let bytes = self
-            .raw
-            .get(ph.p_offset as usize..end as usize)
-            .ok_or(Errno::EINVAL)?;
-        let path = CStr::from_bytes_with_nul(bytes).map_err(|_| Errno::EINVAL)?;
-        Ok(Some(path.to_str().map_err(|_| Errno::EINVAL)?))
-    }
-
-    /// Constructs the auxiliary vector map.
-    ///
-    /// The auxiliary vector (aka auxv) is some memory near the start of a running ELF program's stack. Specifically,
-    /// it's a sequence of pairs of either 64 bit or 32 bit unsigned ints. The two components of the pair form a key and
-    /// a value.
-    pub fn get_auxv(&self, base: u64) -> KResult<BTreeMap<u8, usize>> {
-        let mut auxv = BTreeMap::new();
-        let program_headers = &self.program_headers;
-
-        match program_headers
-            .iter()
-            .find(|&program_header| program_header.p_type == 0x6)
-        {
-            Some(at_phdr) => {
-                auxv.insert(AT_PHDR, (base + at_phdr.p_vaddr) as usize);
-            }
-            None => {
-                if let Some(at_phdr) = program_headers.iter().find(|&program_header| {
-                    program_header.p_type == 0x1 && program_header.p_offset == 0
-                }) {
-                    auxv.insert(
-                        AT_PHDR,
-                        (base + at_phdr.p_vaddr + self.header.e_phoff) as usize,
-                    );
-                }
-            }
-        }
-
-        auxv.insert(AT_ENTRY, (base + self.entry_point()) as usize);
-        auxv.insert(AT_PHENT, self.header.e_phentsize as usize);
-        auxv.insert(AT_PHNUM, self.header.e_phnum as usize);
-        auxv.insert(AT_PAGESZ, PAGE_SIZE);
-
-        Ok(auxv)
-    }
-
-    /// Gets the entry point.
-    #[inline]
-    pub fn entry_point(&self) -> u64 {
-        self.header.e_entry
     }
 }

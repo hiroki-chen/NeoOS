@@ -148,6 +148,35 @@ impl Options {
                     .arg(bin.join(name)),
             )?;
         }
+        self.run(
+            Command::new(musl_cc())
+                .args([
+                    "-m64",
+                    "-shared",
+                    "-fPIC",
+                    "-Wl,-soname,libneoos_test.so",
+                    "sample_programs/tests/dynamic_lib.c",
+                    "-o",
+                ])
+                .arg(lib.join("libneoos_test.so")),
+        )?;
+        // Make the fixed-address child's PT_INTERP string cross a page.
+        for (name, flags) in [
+            ("dynamic_test", ["-fPIE", "-pie"]),
+            (
+                "dynamic_exec",
+                ["-no-pie", "-Wl,--section-start=.interp=0x401ff8"],
+            ),
+        ] {
+            self.run(
+                Command::new(musl_cc())
+                    .args(flags)
+                    .args(["-m64", "sample_programs/tests/dynamic.c", "-L"])
+                    .arg(&lib)
+                    .args(["-lneoos_test", "-o"])
+                    .arg(bin.join(name)),
+            )?;
+        }
         let target = self.sample_target();
         self.run(
             self.compile("sample_programs/rust", "build", &target)
@@ -200,6 +229,9 @@ impl Options {
             .collect();
         for name in [
             "bin/hello_rust",
+            "bin/dynamic_test",
+            "bin/dynamic_exec",
+            "lib/libneoos_test.so",
             "lib/ld-musl-x86_64.so.1",
             "busybox",
             "busybox.part",

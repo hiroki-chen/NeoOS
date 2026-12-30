@@ -10,7 +10,7 @@ use crate::{
     process::{
         event::{wait_for_event, Event},
         exit_process,
-        ld::{ARG_MAX, MAX_ARG_STRLEN},
+        ld::{ExecArgs, ARG_MAX, MAX_ARG_STRLEN},
         remove_by_id, search_by_id,
         thread::{spawn, Thread, ThreadContext, THREAD_TABLE},
     },
@@ -536,7 +536,7 @@ pub fn sys_execve(
 
     // Use the original spelling of each script as the interpreter argument.
     // In particular, BusyBox selects the sh applet from argv[0].
-    let mut script = pathname;
+    let mut script = None;
     for depth in 0..=5 {
         proc.creds
             .check_exec(&inode.metadata().map_err(crate::error::fserror_to_kerror)?)?;
@@ -559,11 +559,10 @@ pub fn sys_execve(
             ..1,
             core::iter::once(interpreter.clone())
                 .chain(option)
-                .chain(core::iter::once(script)),
+                .chain(core::iter::once(script.unwrap_or_else(|| pathname.clone()))),
         );
-        script = interpreter;
+        script = Some(interpreter);
     }
-    let pathname = executable;
 
     // Only this immutable inode can start the authentication program
     // with effective UID 0. A disk copy, name or mode bit never suffices.
@@ -580,10 +579,17 @@ pub fn sys_execve(
     }
     let space = thread.exec_space();
     let mut vm = space.lock();
-    let name = split_path(&pathname)?.1;
+    let name = split_path(&executable)?.1;
     let cmdline = crate::process::Process::arguments(&args);
+    let args = ExecArgs {
+        filename: pathname,
+        argv: args,
+        envp,
+    };
     let (stack_top, elf_entry) =
-        Thread::create_memory(&inode, &pathname, args, envp, &mut vm, &creds)?;
+        Thread::create_memory(&inode, &executable, args, &mut vm, &creds, |path| {
+            proc.resolve_at(crate::fs::AT_FDCWD as _, path, true, &creds)
+        })?;
     creds.uid.saved = creds.uid.effective;
     creds.gid.saved = creds.gid.effective;
     proc.creds = creds;
@@ -609,7 +615,7 @@ pub fn sys_execve(
     proc.execed = true;
     proc.cmdline = cmdline;
     proc.name = name.into();
-    proc.exec_path = pathname;
+    proc.exec_path = executable;
     crate::fs::proc::PROC_FS.refresh(&proc);
     let should_close = proc
         .opened_files
@@ -636,9 +642,13 @@ pub fn sys_execve(
     drop(vm);
     drop(proc);
 
-    ctx.get_user_context().set_rip(elf_entry);
-    ctx.get_user_context().set_rsp(stack_top);
-    ctx.get_user_context().regs.rflags = Context::USER_RFLAGS;
+    // Drop the old TLS bases and register contents, including the envp
+    // pointer in RDX where the startup ABI expects a finalizer or NULL.
+    let user = ctx.get_user_context();
+    user.regs = Default::default();
+    user.set_rip(elf_entry);
+    user.set_rsp(stack_top);
+    user.regs.rflags = Context::USER_RFLAGS;
 
     Ok(0)
 }
