@@ -70,6 +70,14 @@ pub enum FileType {
     CONVENTIONAL = 0,
     PIPE = 1,
     SOCKET = 2,
+    EVENTFD = 3,
+}
+
+impl FileType {
+    /// Anonymous handles with no file offset or backing file.
+    pub fn is_stream(&self) -> bool {
+        matches!(self, Self::PIPE | Self::EVENTFD)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +180,10 @@ impl File {
         }
     }
 
+    fn eventfd(&self) -> Option<&super::eventfd::EventFd> {
+        self.inode.as_any_ref().downcast_ref()
+    }
+
     pub fn pipe(&self) -> Option<&pipe::PipeEnd> {
         self.inode.as_any_ref().downcast_ref()
     }
@@ -185,7 +197,7 @@ impl File {
 
     /// Performs a memory mapping.
     pub fn mmap(&self, area: &MMapArea) -> KResult<()> {
-        if self.ty == FileType::PIPE {
+        if self.ty.is_stream() {
             return Err(Errno::ENODEV);
         }
         let options = self.file_option.read().open_option;
@@ -238,6 +250,12 @@ impl File {
     }
 
     async fn read_inner(&self, position: Option<usize>, buf: &mut [u8]) -> KResult<usize> {
+        if let Some(event) = self.eventfd() {
+            if position.is_some() {
+                return Err(Errno::ESPIPE);
+            }
+            return event.read(buf, self.nonblocking()).await;
+        }
         if let Some(pipe) = self.pipe() {
             if position.is_some() {
                 return Err(Errno::ESPIPE);
@@ -336,7 +354,7 @@ impl File {
     }
 
     fn write_inner(&self, position: Option<usize>, buf: &[u8]) -> KResult<usize> {
-        if self.ty == FileType::PIPE || self.pty().is_some() {
+        if self.ty.is_stream() || self.pty().is_some() {
             return Err(Errno::ESPIPE);
         }
         let mut options = self.file_option.write();
@@ -376,7 +394,7 @@ impl File {
     }
 
     pub fn seek(&mut self, seek: Seek) -> KResult<usize> {
-        if self.ty == FileType::PIPE || self.pty().is_some() {
+        if self.ty.is_stream() || self.pty().is_some() {
             return Err(Errno::ESPIPE);
         }
         let mut options = self.file_option.write();
@@ -397,7 +415,7 @@ impl File {
     }
 
     pub fn resize(&self, size: usize) -> KResult<()> {
-        if self.ty == FileType::PIPE {
+        if self.ty.is_stream() {
             return Err(Errno::EINVAL);
         }
         if !self
@@ -418,14 +436,14 @@ impl File {
     }
 
     pub fn sync_all(&self) -> KResult<()> {
-        if self.ty == FileType::PIPE {
+        if self.ty.is_stream() {
             return Err(Errno::EINVAL);
         }
         self.inode.sync_all().map_err(fserror_to_kerror)
     }
 
     pub fn sync_data(&self) -> KResult<()> {
-        if self.ty == FileType::PIPE {
+        if self.ty.is_stream() {
             return Err(Errno::EINVAL);
         }
         self.inode.sync_data().map_err(fserror_to_kerror)
@@ -565,6 +583,9 @@ impl FileObject {
     pub async fn write(&self, buf: &[u8]) -> KResult<usize> {
         match self {
             FileObject::File(file) => {
+                if let Some(event) = file.eventfd() {
+                    return event.write(buf, file.nonblocking()).await;
+                }
                 if let Some(pipe) = file.pipe() {
                     let result = pipe.write(buf, file.nonblocking()).await;
                     if result == Err(Errno::EPIPE) {

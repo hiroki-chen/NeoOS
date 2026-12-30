@@ -15,10 +15,10 @@ use rcore_fs::vfs::{FileType as Kind, FsError, INode, Timespec};
 
 use crate::{
     arch::{interrupt::SYSCALL_REGS_NUM, io::IoVec, PAGE_SIZE, QWORD_LEN},
-    dummy_impl,
     error::{fserror_to_kerror, Errno, KResult},
     fs::{
         epoll::EpollInstance,
+        eventfd,
         file::{do_dup, File, FileObject, FileOpenOption, FileType, Seek},
         pipe, InodeOpType, AT_FDCWD,
     },
@@ -388,7 +388,7 @@ pub async fn sys_sync_file(thread: &Arc<Thread>, fd: u64, data_only: bool) -> KR
     let inode = {
         let proc = thread.parent.lock();
         match proc.get_fd_ref(fd)? {
-            FileObject::File(file) if file.ty != FileType::PIPE => file.inode(),
+            FileObject::File(file) if !file.ty.is_stream() => file.inode(),
             _ => return Err(Errno::EINVAL),
         }
     };
@@ -419,6 +419,24 @@ pub fn sys_close(
     // Remove the file if opened.
     let mut proc = thread.parent.lock();
     proc.remove_file(fd).map(|_| 0)
+}
+
+pub fn sys_eventfd(thread: &Thread, initial: u32, flags: u32) -> KResult<usize> {
+    let flags = u64::from(flags);
+    let allowed = eventfd::SEMAPHORE | Oflags::NONBLOCK.bits() | Oflags::CLOEXEC.bits();
+    if flags & !allowed != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let counter = eventfd::EventFd::new(initial, flags & eventfd::SEMAPHORE != 0);
+    let options = Oflags::from_bits_truncate(flags & !eventfd::SEMAPHORE) | Oflags::O_RDWR;
+    let file = File::new(
+        Arc::new(counter),
+        "anon_inode:[eventfd]",
+        options.contains(Oflags::CLOEXEC),
+        options.to_open_options(),
+        FileType::EVENTFD,
+    );
+    Ok(thread.parent.lock().add_file(FileObject::File(file))? as usize)
 }
 
 /// Reserve both descriptor numbers under the caller's file table lock.
@@ -745,6 +763,46 @@ pub fn sys_chdir(
     Ok(0)
 }
 
+/// GNU grep drains its input pipe with splice when stdout is /dev/null.
+/// Reject other destinations before removing any bytes from the pipe.
+pub async fn sys_splice(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    use crate::fs::devfs::null::NullINode;
+
+    const SPLICE_F_NONBLOCK: u64 = 2;
+    // MOVE, MORE and GIFT are hints and have no effect on a discard.
+    const SPLICE_F_ALL: u64 = 1 | SPLICE_F_NONBLOCK | 4 | 8;
+    let [fd_in, off_in, fd_out, off_out, len, flags] = args;
+    if len == 0 {
+        return Ok(0);
+    }
+    if flags & !SPLICE_F_ALL != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let input = {
+        let proc = thread.parent.lock();
+        let input = proc.get_fd_ref(fd_in)?;
+        let output = proc.get_fd_ref(fd_out)?;
+        let (FileObject::File(src), FileObject::File(dst)) = (input, output) else {
+            return Err(Errno::EINVAL);
+        };
+        let read = src.file_option.read().open_option;
+        let write = dst.file_option.read().open_option;
+        if !read.contains(FileOpenOption::READ) || !write.contains(FileOpenOption::WRITE) {
+            return Err(Errno::EBADF);
+        }
+        if write.contains(FileOpenOption::APPEND) || !dst.inode.as_any_ref().is::<NullINode>() {
+            return Err(Errno::EINVAL);
+        }
+        Clone::clone(src)
+    };
+    let pipe = input.pipe().ok_or(Errno::EINVAL)?;
+    if off_in != 0 || off_out != 0 {
+        return Err(Errno::ESPIPE);
+    }
+    let nonblocking = input.nonblocking() || flags & SPLICE_F_NONBLOCK != 0;
+    pipe.discard(len as usize, nonblocking).await
+}
+
 /// sendfile() copies data between one file descriptor and another and is more efficient than read and write bcause
 /// the operation occurs in the kernel space.
 pub async fn sys_sendfile(
@@ -854,7 +912,11 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
     use rcore_fs::vfs::FileSystem;
     let inode = if by_fd {
         match thread.parent.lock().get_fd_ref(regs[0])? {
-            FileObject::File(file) => file.inode(),
+            FileObject::File(file) => file
+                .pipe()
+                .and_then(pipe::PipeEnd::backing)
+                .cloned()
+                .unwrap_or_else(|| file.inode()),
             _ => return Err(Errno::EBADF),
         }
     } else {
@@ -870,7 +932,7 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
         crate::fs::devfs::DEV_FS.info()
     } else if dev == crate::fs::devfs::DEVPTS_ID {
         crate::fs::devfs::DEV_PTS.info()
-    } else if dev == pipe::DEVICE_ID {
+    } else if matches!(dev, pipe::DEVICE_ID | eventfd::DEVICE_ID) {
         rcore_fs::vfs::FsInfo {
             bsize: PAGE_SIZE,
             frsize: PAGE_SIZE,
@@ -887,6 +949,7 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
     let (magic, readonly) = match dev {
         crate::fs::devfs::DEVICE_ID => (0x1373, false),
         pipe::DEVICE_ID => (0x50495045, false),
+        eventfd::DEVICE_ID => (0x09041934, false),
         crate::fs::devfs::DEVPTS_ID => (0x1cd1, false),
         crate::fs::proc::PROC_ID => (0x9fa0, true),
         crate::fs::proc::SYS_ID => (0x62656572, true),
@@ -1758,5 +1821,3 @@ pub fn sys_dup(
     let copy = proc.get_fd_ref(regs[0])?.dup(0)?;
     proc.add_file(copy).map(|n| n as usize)
 }
-dummy_impl!(sys_eventfd, Err(Errno::EACCES));
-dummy_impl!(sys_eventfd2, Err(Errno::EACCES));

@@ -427,6 +427,7 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
                 restart = matches!(
                     syscall_number,
                     SYS_READ
+                        | SYS_SPLICE
                         | SYS_READV
                         | SYS_WRITE
                         | SYS_WRITEV
@@ -557,6 +558,7 @@ async fn do_handle_syscall(
         SYS_READLINK => sys_readlink(thread, ctx, syscall_registers),
         SYS_READLINKAT => sys_readlinkat(thread, ctx, syscall_registers),
         SYS_SENDFILE => sys_sendfile(thread, ctx, syscall_registers).await,
+        SYS_SPLICE => sys_splice(thread, syscall_registers).await,
         SYS_PIPE => sys_pipe(thread, syscall_registers[0], 0),
         SYS_PIPE2 => sys_pipe(thread, syscall_registers[0], syscall_registers[1]),
         SYS_DUP => sys_dup(thread, ctx, syscall_registers),
@@ -606,8 +608,12 @@ async fn do_handle_syscall(
         SYS_EPOLL_CREATE1 => sys_epoll_create1(thread, ctx, syscall_registers),
         SYS_EPOLL_CTL => sys_epoll_ctl(thread, ctx, syscall_registers),
         SYS_EPOLL_PWAIT | SYS_EPOLL_WAIT => sys_epoll_pwait(thread, ctx, syscall_registers).await,
-        SYS_EVENTFD => sys_eventfd(thread, ctx, syscall_registers),
-        SYS_EVENTFD2 => sys_eventfd2(thread, ctx, syscall_registers),
+        SYS_EVENTFD => sys_eventfd(thread, syscall_registers[0] as u32, 0),
+        SYS_EVENTFD2 => sys_eventfd(
+            thread,
+            syscall_registers[0] as u32,
+            syscall_registers[1] as u32,
+        ),
         SYS_NEWFSTATAT => sys_newfstatat(thread, ctx, syscall_registers),
         SYS_GETCWD => sys_getcwd(thread, ctx, syscall_registers),
 

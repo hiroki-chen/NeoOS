@@ -1,8 +1,8 @@
-//! Anonymous byte-stream pipes. A descriptor clone holds the same endpoint
+//! Anonymous pipes and named FIFOs. A descriptor clone holds the same endpoint
 //! alive, so only the last close on each side changes peer readiness.
 use alloc::{
     collections::{BTreeMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec,
 };
 use core::{
@@ -13,7 +13,7 @@ use core::{
 use rcore_fs::vfs::{self, FileType, FsError, INode, Metadata, PollStatus, Timespec};
 
 use crate::{
-    error::{Errno, KResult},
+    error::{fserror_to_kerror, Errno, KResult},
     sync::mutex::SpinLock as Mutex,
 };
 
@@ -21,19 +21,56 @@ pub const DEVICE_ID: usize = 4;
 pub const CAPACITY: usize = 65536;
 const PIPE_BUF: usize = 4096;
 
-type Waiters = BTreeMap<u64, Waker>;
+// A request/response pipe normally has a single sleeper on each side.
+// Keep that waker inline, and only allocate a map node under contention.
+#[derive(Default)]
+struct Waiters {
+    first: Option<(u64, Waker)>,
+    others: BTreeMap<u64, Waker>,
+}
+
+impl Waiters {
+    fn insert(&mut self, id: u64, waker: Waker) {
+        if self.first.as_ref().is_some_and(|(key, _)| *key == id)
+            || (self.first.is_none() && self.others.is_empty())
+        {
+            self.first = Some((id, waker));
+        } else {
+            self.others.insert(id, waker);
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        if self.first.as_ref().is_some_and(|(key, _)| *key == id) {
+            self.first = None;
+        } else {
+            self.others.remove(&id);
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
     data: VecDeque<u8>,
-    // Once either end is dropped, only its peer can observe this bit.
-    closed: bool,
+    read_ends: usize,
+    write_ends: usize,
+    // An opening peer may have closed again by the time we run.
+    read_epoch: u64,
+    write_epoch: u64,
     readers: Waiters,
     writers: Waiters,
     next_id: u64,
 }
 
+// Only open descriptions keep a FIFO's contents alive. Renames and
+// unlinks do not affect existing endpoints.
+type FifoTable = BTreeMap<(usize, usize), Weak<Mutex<State>>>;
+static FIFOS: Mutex<FifoTable> = Mutex::new(BTreeMap::new());
+
 pub struct PipeEnd {
+    backing: Option<Arc<dyn INode>>,
+    reader: bool,
+    initial_writers: Option<u64>,
     state: Arc<Mutex<State>>,
     writer: bool,
     inode: usize,
@@ -41,15 +78,92 @@ pub struct PipeEnd {
 
 impl PipeEnd {
     pub fn pair(inode: usize) -> (Arc<Self>, Arc<Self>) {
-        let state = Arc::new(Mutex::new(State::default()));
-        let end = |writer| {
+        let state = Arc::new(Mutex::new(State {
+            read_ends: 1,
+            write_ends: 1,
+            ..State::default()
+        }));
+        let end = |writer: bool| {
             Arc::new(Self {
+                backing: None,
+                reader: !writer,
+                initial_writers: None,
                 state: state.clone(),
                 writer,
                 inode,
             })
         };
         (end(false), end(true))
+    }
+
+    pub async fn open_fifo(
+        node: Arc<dyn INode>,
+        reader: bool,
+        writer: bool,
+        nonblocking: bool,
+    ) -> KResult<Arc<Self>> {
+        let meta = node.metadata().map_err(fserror_to_kerror)?;
+        let state = {
+            let mut table = FIFOS.lock();
+            table.retain(|_, state| state.strong_count() != 0);
+            let slot = table.entry((meta.dev, meta.inode)).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let state = Arc::new(Mutex::new(State::default()));
+                *slot = Arc::downgrade(&state);
+                state
+            })
+        };
+        let (wait, initial_writers, wake_readers, wake_writers) = {
+            let mut s = state.lock();
+            if nonblocking && writer && !reader && s.read_ends == 0 {
+                return Err(Errno::ENXIO);
+            }
+            let mut wake_readers = Waiters::default();
+            let mut wake_writers = Waiters::default();
+            if reader {
+                s.read_ends += 1;
+                s.read_epoch = s.read_epoch.wrapping_add(1);
+                wake_writers = mem::take(&mut s.writers);
+            }
+            if writer {
+                s.write_ends += 1;
+                s.write_epoch = s.write_epoch.wrapping_add(1);
+                wake_readers = mem::take(&mut s.readers);
+            }
+            let missing_writer = (s.write_ends == 0).then_some(s.write_epoch);
+            let wait = if writer {
+                (s.read_ends == 0).then_some(s.read_epoch)
+            } else {
+                missing_writer
+            };
+            (wait, missing_writer, wake_readers, wake_writers)
+        };
+        let end = Arc::new(Self {
+            state,
+            reader,
+            writer,
+            inode: meta.inode,
+            backing: Some(node),
+            initial_writers,
+        });
+        wake_all(wake_readers);
+        wake_all(wake_writers);
+        if let Some(epoch) = wait.filter(|_| !nonblocking) {
+            end.transfer(writer, false, |s| {
+                let current = if writer { s.read_epoch } else { s.write_epoch };
+                if current == epoch {
+                    Err(Errno::EAGAIN)
+                } else {
+                    Ok(0)
+                }
+            })
+            .await?;
+        }
+        Ok(end)
+    }
+
+    pub fn backing(&self) -> Option<&Arc<dyn INode>> {
+        self.backing.as_ref()
     }
 
     pub fn available(&self) -> usize {
@@ -60,43 +174,67 @@ impl PipeEnd {
         let state = self.state.lock();
         (
             PollStatus {
-                read: !self.writer && !state.data.is_empty(),
+                read: self.reader && !state.data.is_empty(),
                 write: self.writer && state.data.len() < CAPACITY,
-                error: self.writer && state.closed,
+                error: self.writer && state.read_ends == 0,
             },
-            !self.writer && state.closed,
+            self.reader && state.write_ends == 0 && self.initial_writers != Some(state.write_epoch),
         )
     }
 
     pub async fn read(&self, buf: &mut [u8], nonblocking: bool) -> KResult<usize> {
-        if self.writer {
+        if !self.reader {
             return Err(Errno::EBADF);
         }
         if buf.is_empty() {
             return Ok(0);
         }
         // User memory may fault. Copy to it only after unlocking the pipe.
-        let mut tmp = vec![0; buf.len().min(CAPACITY)];
-        let n = self
-            .transfer(nonblocking, |state| {
-                if state.data.is_empty() {
-                    return if state.closed {
-                        Ok(0)
-                    } else {
-                        Err(Errno::EAGAIN)
-                    };
-                }
-                let n = state.data.len().min(tmp.len());
+        let mut local = [0; 32];
+        let mut large;
+        let tmp = if buf.len() <= local.len() {
+            &mut local[..buf.len()]
+        } else {
+            large = vec![0; buf.len().min(CAPACITY)];
+            large.as_mut_slice()
+        };
+        let n = self.consume(tmp.len(), nonblocking, Some(tmp)).await?;
+        buf[..n].copy_from_slice(&tmp[..n]);
+        Ok(n)
+    }
+
+    /// Splicing into /dev/null consumes bytes without staging a read buffer.
+    pub async fn discard(&self, len: usize, nonblocking: bool) -> KResult<usize> {
+        if !self.reader {
+            return Err(Errno::EBADF);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        self.consume(len, nonblocking, None).await
+    }
+
+    async fn consume(
+        &self,
+        len: usize,
+        nonblocking: bool,
+        mut dst: Option<&mut [u8]>,
+    ) -> KResult<usize> {
+        self.transfer(false, nonblocking, |state| {
+            if state.data.is_empty() && state.write_ends != 0 {
+                return Err(Errno::EAGAIN);
+            }
+            let n = state.data.len().min(len);
+            if let Some(tmp) = dst.as_deref_mut() {
                 let (front, back) = state.data.as_slices();
                 let split = n.min(front.len());
                 tmp[..split].copy_from_slice(&front[..split]);
                 tmp[split..n].copy_from_slice(&back[..n - split]);
-                state.data.drain(..n);
-                Ok(n)
-            })
-            .await?;
-        buf[..n].copy_from_slice(&tmp[..n]);
-        Ok(n)
+            }
+            state.data.drain(..n);
+            Ok(n)
+        })
+        .await
     }
 
     /// Transfer one chunk. Small writes must fit in their entirety.
@@ -107,9 +245,17 @@ impl PipeEnd {
         if buf.is_empty() {
             return Ok(0);
         }
-        let bytes = buf[..buf.len().min(CAPACITY)].to_vec();
-        self.transfer(nonblocking, |state| {
-            if state.closed {
+        let mut local = [0; 32];
+        let large;
+        let bytes = if buf.len() <= local.len() {
+            local[..buf.len()].copy_from_slice(buf);
+            &local[..buf.len()]
+        } else {
+            large = buf[..buf.len().min(CAPACITY)].to_vec();
+            large.as_slice()
+        };
+        self.transfer(true, nonblocking, |state| {
+            if state.read_ends == 0 {
                 return Err(Errno::EPIPE);
             }
             let n = bytes.len().min(CAPACITY - state.data.len());
@@ -125,11 +271,13 @@ impl PipeEnd {
 
     async fn transfer(
         &self,
+        writer: bool,
         nonblocking: bool,
         mut attempt: impl FnMut(&mut State) -> KResult<usize>,
     ) -> KResult<usize> {
         let mut registration = Registration {
             end: self,
+            writer,
             id: None,
         };
         poll_fn(|cx| {
@@ -141,11 +289,11 @@ impl PipeEnd {
                         state.next_id = state.next_id.wrapping_add(1);
                         state.next_id
                     });
-                    state.waiters(self.writer).insert(id, cx.waker().clone());
+                    state.waiters(writer).insert(id, cx.waker().clone());
                     Poll::Pending
                 }
                 Ok(n) if n > 0 => {
-                    let wake = mem::take(state.waiters(!self.writer));
+                    let wake = mem::take(state.waiters(!writer));
                     drop(state);
                     wake_all(wake);
                     Poll::Ready(Ok(n))
@@ -168,7 +316,10 @@ impl State {
 }
 
 fn wake_all(waiters: Waiters) {
-    for waker in waiters.into_values() {
+    if let Some((_, waker)) = waiters.first {
+        waker.wake();
+    }
+    for waker in waiters.others.into_values() {
         waker.wake();
     }
 }
@@ -176,13 +327,14 @@ fn wake_all(waiters: Waiters) {
 /// An interrupted syscall drops its future without polling it again.
 struct Registration<'a> {
     end: &'a PipeEnd,
+    writer: bool,
     id: Option<u64>,
 }
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id {
-            self.end.state.lock().waiters(self.end.writer).remove(&id);
+            self.end.state.lock().waiters(self.writer).remove(id);
         }
     }
 }
@@ -190,10 +342,23 @@ impl Drop for Registration<'_> {
 impl Drop for PipeEnd {
     fn drop(&mut self) {
         let mut state = self.state.lock();
-        state.closed = true;
-        let wake = mem::take(state.waiters(!self.writer));
+        let mut readers = Waiters::default();
+        let mut writers = Waiters::default();
+        if self.reader {
+            state.read_ends -= 1;
+            if state.read_ends == 0 {
+                writers = mem::take(&mut state.writers);
+            }
+        }
+        if self.writer {
+            state.write_ends -= 1;
+            if state.write_ends == 0 {
+                readers = mem::take(&mut state.readers);
+            }
+        }
         drop(state);
-        wake_all(wake);
+        wake_all(readers);
+        wake_all(writers);
     }
 }
 
@@ -214,7 +379,17 @@ impl INode for PipeEnd {
         self
     }
 
+    fn set_metadata(&self, metadata: &Metadata) -> vfs::Result<()> {
+        self.backing
+            .as_ref()
+            .ok_or(FsError::NotSupported)?
+            .set_metadata(metadata)
+    }
+
     fn metadata(&self) -> vfs::Result<Metadata> {
+        if let Some(node) = &self.backing {
+            return node.metadata();
+        }
         let time = Timespec { sec: 0, nsec: 0 };
         Ok(Metadata {
             dev: DEVICE_ID,

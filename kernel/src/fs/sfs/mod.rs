@@ -694,7 +694,7 @@ impl vfs::INode for INodeImpl {
                 FileType::File | FileType::SymLink => disk_inode.size as usize,
                 FileType::Dir => disk_inode.size as usize,
                 FileType::CharDevice => 0,
-                FileType::BlockDevice => 0,
+                FileType::BlockDevice | FileType::NamedPipe => 0,
                 _ => panic!("Unknown file type"),
             },
             mode: if tagged { disk_inode.mode } else { 0o755 },
@@ -765,6 +765,11 @@ impl vfs::INode for INodeImpl {
         // Create new INode
         let inode = match type_ {
             vfs::FileType::File => self.fs.new_inode_file()?,
+            vfs::FileType::NamedPipe => {
+                let node = self.fs.new_inode_file()?;
+                node.disk_inode.write().type_ = FileType::NamedPipe;
+                node
+            }
             vfs::FileType::SymLink => self.fs.new_inode_symlink()?,
             vfs::FileType::Dir => self.fs.new_inode_dir(self.id)?,
             vfs::FileType::CharDevice => self.fs.new_inode_chardevice(data)?,
@@ -1035,6 +1040,7 @@ impl From<FileType> for vfs::FileType {
     fn from(t: FileType) -> Self {
         match t {
             FileType::File => vfs::FileType::File,
+            FileType::NamedPipe => vfs::FileType::NamedPipe,
             FileType::SymLink => vfs::FileType::SymLink,
             FileType::Dir => vfs::FileType::Dir,
             FileType::CharDevice => vfs::FileType::CharDevice,
