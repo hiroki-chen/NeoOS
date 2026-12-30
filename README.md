@@ -22,7 +22,8 @@ cargo krun --release
 
 Setup uses `sudo apt-get` to install missing tools such as NASM, QEMU, OVMF,
 musl and apfsprogs. Use `cargo x setup --check` to inspect dependencies first.
-QEMU uses KVM with four virtual CPUs by default. If KVM is unavailable, run
+QEMU uses KVM with 32 virtual CPUs and 8 GiB of RAM by default. Use
+`--cpus 36 --memory-gib 16` to change both. If KVM is unavailable, run
 `cargo krun --release --tcg` for single-core software emulation.
 
 On a new disk, set the root password twice at the console. When you see

@@ -72,9 +72,16 @@ impl Options {
             "-device",
             "virtio-rng-pci",
             "-smp",
-            if self.tcg { "cores=1" } else { "cores=4" },
+            &format!(
+                "cores={}",
+                self.cpus.map_or(if self.tcg { 1 } else { 32 }, |n| n.get())
+            ),
             "-m",
-            if self.tcg { "1G" } else { "8G" },
+            &format!(
+                "{}G",
+                self.memory_gib
+                    .map_or(if self.tcg { 1 } else { 8 }, |n| n.get())
+            ),
             "-rtc",
             "clock=vm,base=localtime",
             "-drive",
@@ -222,17 +229,14 @@ mod console {
                         std::io::ErrorKind::TimedOut
                             | std::io::ErrorKind::WouldBlock
                             | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 Err(e) => return Err(e),
             }
             if let Some(current) = size().filter(|s| Some(*s) != previous) {
                 // Dedicated COM2 RX protocol, never interpreted as keypresses.
                 let mut packet = *b"WS\0\0\0\0\0\0\0\0";
-                for (dst, value) in packet[2..].chunks_exact_mut(2).zip(current) {
-                    dst.copy_from_slice(&value.to_le_bytes());
+                for (dst, value) in packet[2..].as_chunks_mut::<2>().0.iter_mut().zip(current) {
+                    *dst = value.to_le_bytes();
                 }
                 host.write_all(&packet)?;
                 previous = Some(current);
@@ -277,6 +281,28 @@ mod console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_build_resources() {
+        let parse = |args: &[&str]| Options::parse("run", args.iter().map(|s| s.to_string()));
+        for (args, cores, ram) in [
+            (&[][..], "cores=32", "8G"),
+            (&["--tcg"][..], "cores=1", "1G"),
+            (
+                &["--cpus", "36", "--memory-gib", "16"][..],
+                "cores=36",
+                "16G",
+            ),
+        ] {
+            let cmd = parse(args).unwrap().qemu_cmd();
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            assert!(args.windows(2).any(|pair| pair == ["-smp", cores]));
+            assert!(args.windows(2).any(|pair| pair == ["-m", ram]));
+        }
+        assert!(parse(&["--cpus", "0"]).is_err());
+        assert!(parse(&["--memory-gib", "0"]).is_err());
+        assert!(parse(&["--cpus", "36", "--tcg"]).is_err());
+    }
 
     #[test]
     fn guest_diagnostics_are_kept_separate_from_the_console() {

@@ -34,6 +34,8 @@ Options:
   --log-level LVL   Kernel log level (OS_LOG_LEVEL, default info)
   --reuse-disk      Require an existing QCOW2 file, fail if missing
   --tcg             Use software emulation and the legacy APIC
+  --cpus N          Virtual CPUs (default 32, TCG requires 1)
+  --memory-gib N    Guest RAM in GiB (default 8, or 1 with TCG)
   --no-net          Disable QEMU networking
   --tap             Use a preconfigured tap0 instead of Linux user networking
   --forward H:G     Forward TCP from 127.0.0.1:H to guest port G on Linux
@@ -58,6 +60,8 @@ struct Options {
     release: bool,
     reuse: bool,
     tcg: bool,
+    cpus: Option<std::num::NonZeroU8>,
+    memory_gib: Option<std::num::NonZeroU16>,
     no_net: bool,
     tap: bool,
     forward: Option<(u16, u16)>,
@@ -94,6 +98,8 @@ impl Options {
             release: false,
             reuse: false,
             tcg: false,
+            cpus: None,
+            memory_gib: None,
             no_net: false,
             tap: false,
             forward: None,
@@ -113,6 +119,8 @@ impl Options {
                 "--release" => opts.release = true,
                 "--reuse-disk" => opts.reuse = true,
                 "--tcg" => opts.tcg = true,
+                "--cpus" => opts.cpus = Some(value()?.parse()?),
+                "--memory-gib" => opts.memory_gib = Some(value()?.parse()?),
                 "--no-net" => opts.no_net = true,
                 "--tap" => opts.tap = true,
                 "--forward" => {
@@ -132,6 +140,9 @@ impl Options {
                 "--check" if task == "setup" => opts.check_setup = true,
                 _ => return Err(format!("unknown option {arg}\n{HELP}").into()),
             }
+        }
+        if opts.tcg && opts.cpus.is_some_and(|n| n.get() != 1) {
+            return Err("--tcg requires --cpus 1".into());
         }
         if (opts.tap || opts.forward.is_some())
             && (opts.no_net || MAC || (opts.tap && opts.forward.is_some()))
