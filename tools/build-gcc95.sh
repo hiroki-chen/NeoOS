@@ -26,12 +26,22 @@ die() { echo "$*" >&2; exit 1; }
 run_step() {
     local log=$1
     shift
+    if [[ $log == bootstrap.log && -f $log ]]; then
+        local saved
+        saved=$(mktemp -d ./logs.XXXXXXXX)
+        mv "$log" "$saved/"
+        echo "Previous bootstrap log saved in $PWD/${saved#./}/$log"
+    fi
     echo "Running ${log%.log} in $PWD"
     if ! "$@" </dev/null 2>&1 | tee "$log" | awk '
         /^Configuring (in|stage)|^Comparing stages|^Comparison successful/ {print; fflush()}
         / -c / && / -o / && ++n % 50 == 0 {print n, "compile commands"; fflush()}
     '; then
-        grep -E 'error:|undefined reference|No rule to make|cannot find|command not found|out of memory|Killed|[.]o differs|comparison failure|\*\*\*' "$log" | head -n 15 >&2 || true
+        awk '
+            /error:|undefined reference|No rule to make|cannot find|command not found|out of memory|Killed|[.]o differs|comparison failure|\*\*\*/ {
+                if (!seen[$0]++) {print; if (++n == 12) exit}
+            }
+        ' "$log" >&2
         tail -n 8 "$log" >&2
         die "See $PWD/$log. Rerun with JOBS=1 if memory is tight."
     fi
