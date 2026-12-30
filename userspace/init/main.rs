@@ -2,20 +2,15 @@
 #![no_std]
 #![no_main]
 
-use core::{
-    arch::{asm, naked_asm},
-    ffi::CStr,
-};
+use core::{arch::naked_asm, ffi::CStr};
+use neoos_libc::{delay, log, sigreturn};
 
-const SYS_WRITE: usize = 1;
 const SYS_SIGACTION: usize = 13;
 const SYS_SIGPROCMASK: usize = 14;
 const SYS_IOCTL: usize = 16;
-const SYS_NANOSLEEP: usize = 35;
 const SYS_GETPID: usize = 39;
 const SYS_FORK: usize = 57;
 const SYS_EXECVE: usize = 59;
-const SYS_EXIT: usize = 60;
 const SYS_WAIT4: usize = 61;
 const SYS_SETPGID: usize = 109;
 const SYS_REBOOT: usize = 169;
@@ -33,22 +28,8 @@ macro_rules! embedded {
 }
 
 fn syscall(n: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
-    let ret: isize;
-    unsafe {
-        asm!("syscall", inlateout("rax") n => ret, in("rdi") a, in("rsi") b,
-             in("rdx") c, in("r10") d, lateout("rcx") _, lateout("r11") _,
-             options(nostack));
-    }
-    ret
-}
-
-fn log(msg: &str) {
-    syscall(SYS_WRITE, 2, msg.as_ptr() as usize, msg.len(), 0);
-}
-
-fn delay() {
-    let ts = [1u64, 0];
-    syscall(SYS_NANOSLEEP, ts.as_ptr() as usize, 0, 0, 0);
+    // PID 1 is single threaded. All buffers below live through the syscall.
+    unsafe { neoos_libc::syscall(n, a, b, c, d) }
 }
 
 #[panic_handler]
@@ -64,11 +45,6 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 unsafe extern "C" fn _start() -> ! {
     // The initial stack contains argc, argv, NULL, then envp.
     naked_asm!("mov rdi, rsp", "and rsp, -16", "call {}", sym init);
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn sigreturn() -> ! {
-    naked_asm!("mov eax, 15", "syscall", "ud2");
 }
 
 extern "C" fn power(sig: usize) {
@@ -125,6 +101,7 @@ fn launch(envp: usize, first: bool) -> ! {
                 c"init".as_ptr(),
                 embedded!("passwd").as_ptr(),
                 embedded!("group").as_ptr(),
+                embedded!("dropbear.sh").as_ptr(),
                 null,
             ];
             syscall(SYS_EXECVE, app as usize, argv.as_ptr() as usize, envp, 0);
@@ -144,10 +121,7 @@ fn launch(envp: usize, first: bool) -> ! {
             log("init: cannot launch console login\n");
         }
     }
-    syscall(SYS_EXIT, 127, 0, 0, 0);
-    loop {
-        delay();
-    }
+    neoos_libc::exit(127)
 }
 
 unsafe extern "C" fn init(stack: *const usize) -> ! {

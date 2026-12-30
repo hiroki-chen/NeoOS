@@ -1,5 +1,18 @@
 [workspace]
 resolver = "2"
-members = ["boot", "boot_header", "kernel"]
+members = ["boot", "boot_header", "kernel", "userspace"]
 
 exclude = ["test", "tools", "sample_programs", "xtask"]
+
+# Password verification must stay interactive even with a debug kernel.
+[profile.dev.package.neoos-userspace]
+strip = "symbols"
+opt-level = 2
+[profile.dev.package.sha-crypt]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release.package.neoos-userspace]
+strip = "symbols"
+opt-level = "s"

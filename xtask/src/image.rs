@@ -32,8 +32,14 @@ impl Options {
             if let Some(dns) = self.resolver() {
                 fs::write(root.join("etc/resolv.conf"), format!("nameserver {dns}\n"))?;
             }
-            fs::write(root.join("etc/passwd"), include_str!("../../init/passwd"))?;
-            fs::write(root.join("etc/group"), include_str!("../../init/group"))?;
+            fs::write(
+                root.join("etc/passwd"),
+                include_str!("../../userspace/init/passwd"),
+            )?;
+            fs::write(
+                root.join("etc/group"),
+                include_str!("../../userspace/init/group"),
+            )?;
         }
         Ok(())
     }

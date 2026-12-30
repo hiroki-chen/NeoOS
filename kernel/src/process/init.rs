@@ -11,9 +11,9 @@ pub(crate) enum Embedded {
 impl Embedded {
     fn bytes(&self) -> &'static [u8] {
         match self {
-            Self::Init => include_bytes!(concat!(env!("OUT_DIR"), "/init")),
-            Self::Launcher => include_bytes!(concat!(env!("OUT_DIR"), "/launcher")),
-            Self::Auth => include_bytes!(concat!(env!("OUT_DIR"), "/auth")),
+            Self::Init => include_bytes!(env!("CARGO_BIN_FILE_NEOOS_USERSPACE_init")),
+            Self::Launcher => include_bytes!(env!("CARGO_BIN_FILE_NEOOS_USERSPACE_launcher")),
+            Self::Auth => include_bytes!(env!("CARGO_BIN_FILE_NEOOS_USERSPACE_auth")),
         }
     }
 }

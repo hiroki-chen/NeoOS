@@ -6,3 +6,11 @@ kbuild = "xtask build"
 kcheck = "xtask check"
 krun = "xtask run"
 kdebug = "xtask debug"
+
+# Embed the user executables as build artifacts for the freestanding target.
+[unstable]
+bindeps = true
+
+[target.x86_64-unknown-none]
+# Use portable code for the freestanding target, which has no SIMD ABI.
+rustflags = ["-C", "relocation-model=static", "--cfg", 'sha2_backend="soft"']

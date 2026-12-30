@@ -1,0 +1,28 @@
+[package]
+name = "neoos-userspace"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "neoos_libc"
+path = "neoos-libc/lib.rs"
+
+[[bin]]
+name = "init"
+path = "init/main.rs"
+test = false
+
+[[bin]]
+name = "auth"
+path = "neoos-auth/main.rs"
+
+[[bin]]
+name = "launcher"
+path = "launcher.rs"
+test = false
+
+[dependencies]
+buddy_system_allocator = { version = "0.8", features = ["const_fn"] }
+sha-crypt = "0.6"
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
