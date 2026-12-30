@@ -429,8 +429,6 @@ fn folded(name: &str) -> KResult<Vec<u8>> {
     let mut bytes = Vec::new();
     for c in name.nfd() {
         match c as u32 {
-            0x00df => bytes.extend(b"s\0\0\0s\0\0\0"),
-            0x00b5 => bytes.extend(0x03bcu32.to_le_bytes()),
             0x01..=0xff
             | 0x300..=0x344
             | 0x346..=0x36f
@@ -442,11 +440,7 @@ fn folded(name: &str) -> KResult<Vec<u8>> {
             | 0x4e00..=0x9fff
             | 0xff01..=0xff65
             | 0x1f300..=0x1faff
-            | 0x20000..=0x2a6df => {
-                for folded in c.to_lowercase() {
-                    bytes.extend((folded as u32).to_le_bytes());
-                }
-            }
+            | 0x20000..=0x2a6df => meta::push_folded_utf32_le(c, &mut bytes),
             _ => return Err(Errno::EOPNOTSUPP),
         }
     }

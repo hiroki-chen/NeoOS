@@ -13,12 +13,12 @@ use crc::{Crc, CRC_32_ISCSI};
 use rcore_fs::vfs::{FileType, Timespec};
 use serde::{Deserialize, Serialize};
 use spin::RwLock;
-use unicode_normalization::char::decompose_canonical;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     arch::{DWORD_LEN, QWORD_LEN},
     error::{Errno, KResult},
-    function, kdebug, kerror, kinfo,
+    function, kdebug, kerror,
 };
 
 use super::{data::FileData, read_fs_tree, read_object, read_omap, Device};
@@ -72,8 +72,11 @@ pub const OBJ_TYPE_SHIFT: u64 = 60;
 pub const SYSTEM_OBJ_ID_MARK: u64 = 0x0fffffff00000000;
 
 pub const J_DREC_LEN_MASK: u32 = 0x000003ff;
-pub const J_DREC_HASH_MASK: u32 = 0xfffff400;
+pub const J_DREC_HASH_MASK: u32 = 0xfffffc00;
 pub const J_DREC_HASH_SHIFT: u32 = 10;
+pub const J_DREC_HASH_VALUE_MASK: u32 = J_DREC_HASH_MASK >> J_DREC_HASH_SHIFT;
+
+pub const APFS_INCOMPAT_CASE_INSENSITIVE: u64 = 0x0000_0001;
 
 pub const PEXT_LEN_MASK: u64 = 0x0fffffffffffffff;
 pub const PEXT_KIND_MASK: u64 = 0xf000000000000000;
@@ -595,6 +598,22 @@ pub struct JDrecHashedKey {
     pub name: [u8; 255],
 }
 
+/// Appends the APFS case-folded UTF-32LE encoding of an NFD scalar.
+pub(super) fn push_folded_utf32_le(c: char, bytes: &mut Vec<u8>) {
+    match c as u32 {
+        0x00df | 0x1e9e => bytes.extend(b"s\0\0\0s\0\0\0"),
+        0x00b5 => bytes.extend(0x03bcu32.to_le_bytes()),
+        0x017f => bytes.extend(0x0073u32.to_le_bytes()),
+        0x0345 => bytes.extend(0x03b9u32.to_le_bytes()),
+        0x03c2 => bytes.extend(0x03c3u32.to_le_bytes()),
+        _ => {
+            for folded in c.to_lowercase() {
+                bytes.extend((folded as u32).to_le_bytes());
+            }
+        }
+    }
+}
+
 impl JDrecHashedKey {
     pub fn new(id: u64, name: &str) -> Self {
         Self {
@@ -608,6 +627,45 @@ impl JDrecHashedKey {
                 buf
             },
         }
+    }
+
+    /// Computes the 22-bit APFS directory entry hash for `name`.
+    ///
+    /// APFS hashes NFD-normalized (and, on case-insensitive volumes,
+    /// case-folded) UTF-32LE scalars without a BOM or NUL terminator.
+    pub fn compute_hash(name: &str, case_insensitive: bool) -> u32 {
+        let mut utf32 = Vec::with_capacity(name.len() * 4);
+        for c in name.nfd() {
+            if case_insensitive {
+                push_folded_utf32_le(c, &mut utf32);
+            } else {
+                utf32.extend((c as u32).to_le_bytes());
+            }
+        }
+        !CASTAGNOLI.checksum(&utf32) & J_DREC_HASH_VALUE_MASK
+    }
+
+    /// Validates the key type, NUL-terminated UTF-8 filename, and 22-bit hash
+    /// for either a case-insensitive or case-sensitive volume.
+    pub fn check_hash(&self, case_insensitive: bool) -> bool {
+        if self.hdr.get_type() != APFS_TYPE_DIR_REC {
+            return false;
+        }
+
+        let hash = (self.name_len_and_hash & J_DREC_HASH_MASK) >> J_DREC_HASH_SHIFT;
+        let name_len = (self.name_len_and_hash & J_DREC_LEN_MASK) as usize;
+        if name_len == 0 || name_len > self.name.len() || self.name[name_len - 1] != 0 {
+            return false;
+        }
+
+        let Ok(name) = core::str::from_utf8(&self.name[..name_len - 1]) else {
+            return false;
+        };
+        if name.contains('\0') {
+            return false;
+        }
+
+        Self::compute_hash(name, case_insensitive) == hash
     }
 }
 
@@ -1004,40 +1062,9 @@ impl BTreeKey for JInodeKey {
 
 impl BTreeKey for JDrecHashedKey {
     fn check(&self) -> bool {
-        if self.hdr.get_type() != APFS_TYPE_DIR_REC {
-            return false;
-        }
-
-        // We need to check the hash value.
-        // The hash is an unsigned 22-bit integer, accessed as
-        //    (name_len_and_hash & J_DREC_HASH_MASK) >> J_DREC_HASH_SHIFT.
-        let hash = (self.name_len_and_hash & J_DREC_HASH_MASK) >> J_DREC_HASH_SHIFT;
-        // 1. Start with the filename, represented as a null-terminated UTF-8 string.
-        let name_len = self.name_len_and_hash & J_DREC_LEN_MASK;
-        // 2. Normalize it with a canonical decomposition.
-        let mut nfd_name = String::new();
-        let name = match String::from_utf8(self.name[..name_len as usize].to_vec()) {
-            Ok(name) => name,
-            Err(_) => return false,
-        };
-
-        // 3. Represent it in a UTF-32 string.
-        name.chars().for_each(|c| {
-            decompose_canonical(c, |c| {
-                nfd_name.push(c);
-            })
-        });
-
-        // 4. Compute the CRC-32C hash of the UTF-32 string.
-        let nfd_name = nfd_name
-            .chars()
-            .flat_map(|c| (c as u32).to_be_bytes())
-            .collect::<Vec<_>>();
-        let hash_res = !CASTAGNOLI.checksum(nfd_name.as_slice()) & 0x7fffff;
-
-        // FIXME: The checksum is always incorrect?...
-        kinfo!("hash_res = {hash_res}, hash = {hash}");
-        true
+        // Without volume flags, accept either case-insensitive (folded) or
+        // case-sensitive (unfolded) APFS dentry hashes.
+        self.check_hash(true) || self.check_hash(false)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1354,6 +1381,13 @@ pub struct ApfsSuperblock {
 
     pub reserved_type: u32,
     pub reserved_oid: Oid,
+}
+
+impl ApfsSuperblock {
+    /// Returns whether this volume uses case-insensitive directory hashing.
+    pub fn is_case_insensitive(&self) -> bool {
+        self.apfs_incompatible_features & APFS_INCOMPAT_CASE_INSENSITIVE != 0
+    }
 }
 
 /// A location within a B-tree node.
