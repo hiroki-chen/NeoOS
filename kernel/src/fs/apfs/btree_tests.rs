@@ -414,3 +414,22 @@ fn catalog_checks_original_directory_key_length_and_terminator() {
     bytes.push(0);
     assert!(parse_drec(&drec(field, &bytes), true).is_ok());
 }
+
+#[test]
+fn catalog_checks_unicode9_folds_and_preserves_case_sensitive_names() {
+    // Both spellings are three UTF-8 bytes. The hash covers f, f, i in UTF-32LE.
+    let ligature = drec(0xa0db_4804, "ﬃ\0".as_bytes());
+    assert!(parse_drec(&ligature, true).is_ok());
+    assert!(matches!(parse_drec(&ligature, false), Err(Errno::EINVAL)));
+    for (original, folded) in [
+        ("ﬃ", "ffi"),
+        ("ﬄ", "ffl"),
+        ("\u{fb13}", "մն"),
+        ("\u{ab70}", "\u{13a0}"),   // Cherokee folds to uppercase.
+        ("\u{10400}", "\u{10428}"), // Deseret, outside the BMP.
+    ] {
+        let hash = JDrecHashedKey::compute_hash;
+        assert_eq!(hash(original, true), hash(folded, true));
+        assert_ne!(hash(original, false), hash(folded, false));
+    }
+}

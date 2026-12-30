@@ -52,7 +52,9 @@ mod journal;
 #[cfg(feature = "apfs_write")]
 pub(crate) use journal::journal_start;
 pub mod meta;
+mod names;
 mod pack;
+mod unicode9;
 
 #[cfg(test)]
 mod btree_tests;

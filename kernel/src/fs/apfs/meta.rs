@@ -13,7 +13,6 @@ use crc::{Crc, CRC_32_ISCSI};
 use rcore_fs::vfs::{FileType, Timespec};
 use serde::{Deserialize, Serialize};
 use spin::RwLock;
-use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     arch::{DWORD_LEN, QWORD_LEN},
@@ -596,22 +595,6 @@ pub struct JDrecHashedKey {
     pub name: [u8; 255],
 }
 
-/// Appends the APFS case-folded UTF-32LE encoding of an NFD scalar.
-pub(super) fn push_folded_utf32_le(c: char, bytes: &mut Vec<u8>) {
-    match c as u32 {
-        0x00df | 0x1e9e => bytes.extend(b"s\0\0\0s\0\0\0"),
-        0x00b5 => bytes.extend(0x03bcu32.to_le_bytes()),
-        0x017f => bytes.extend(0x0073u32.to_le_bytes()),
-        0x0345 => bytes.extend(0x03b9u32.to_le_bytes()),
-        0x03c2 => bytes.extend(0x03c3u32.to_le_bytes()),
-        _ => {
-            for folded in c.to_lowercase() {
-                bytes.extend((folded as u32).to_le_bytes());
-            }
-        }
-    }
-}
-
 impl JDrecHashedKey {
     fn from_record(hdr: JKey, tail: &[u8], volume: &ApfsSuperblock) -> KResult<Self> {
         let (field, raw) = tail.split_first_chunk::<4>().ok_or(Errno::EINVAL)?;
@@ -656,15 +639,7 @@ impl JDrecHashedKey {
     /// APFS hashes NFD-normalized (and, on case-insensitive volumes,
     /// case-folded) UTF-32LE scalars without a BOM or NUL terminator.
     pub fn compute_hash(name: &str, case_insensitive: bool) -> u32 {
-        let mut utf32 = Vec::with_capacity(name.len() * 4);
-        for c in name.nfd() {
-            if case_insensitive {
-                push_folded_utf32_le(c, &mut utf32);
-            } else {
-                utf32.extend((c as u32).to_le_bytes());
-            }
-        }
-        !CASTAGNOLI.checksum(&utf32) & J_DREC_HASH_VALUE_MASK
+        super::names::hash_into(name, case_insensitive, &mut Vec::new())
     }
 
     /// Validates the key type, NUL-terminated UTF-8 filename, and 22-bit hash

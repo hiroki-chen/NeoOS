@@ -659,8 +659,18 @@ each alternate between checkpoints. A 400 MiB container has about 318 MiB
 for file data. A 20 GiB container has about 19.92 GiB. The boot archive
 and 1 GiB journal occupy additional disk space. Increasing the QCOW2 size alone
 moves the expected log location and leaves the container unchanged.
-Sparse files count at full size. Oversized trees, unsupported
-layouts and incompatible filename folding keep their changes in the log.
+Sparse files count at full size. Oversized trees and unsupported layouts
+keep their changes in the log.
+
+When mounting a volume, the driver checks each hashed directory key against
+its on-disk length, UTF-8 name, terminator and the volume's case mode.
+Native checkpoints use the case-insensitive `mkapfs` profile. If two names
+in one directory coincide after normalization and full case folding, or a
+name contains a character unavailable in Unicode 9.0, sync retains the
+changes in the redo log. Renaming the affected entries and syncing again
+allows publication. The [table generator](../tools/apfs/generate_unicode.py)
+documents how to reproduce the checked-in Unicode data.
+
 An unlinked file held open defers reclamation until a subsequent sync after
 close. A full log returns `ENOSPC`. Check `kernel.log` for replay, commit
 and deferral messages. Back up the stopped VM's QCOW2 disk before upgrading.

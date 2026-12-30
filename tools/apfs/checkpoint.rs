@@ -907,3 +907,34 @@ fn direct_io_preserves_buffered_changes_and_spans_dma_boundaries() {
 
 #[path = "transactions.rs"]
 mod transactions;
+
+#[test]
+#[ignore = "requires a fresh 128 or 400 MiB Linux mkapfs image named untitled"]
+fn unicode_directory_keys_survive_native_remount_and_defer_conflicts() {
+    let disk = Disk::new();
+    let fs = disk.mount(true);
+    let root = fs.root_inode();
+    let names = ["oﬃce", "Σίσυφος", "Straße", "目录", "Cafe\u{301}", "Աﬓ"];
+    for name in names {
+        let file = root.create(name, FileType::File, 0o600).unwrap();
+        assert_eq!(file.write_at(0, name.as_bytes()), Ok(name.len()));
+    }
+    fs.sync().unwrap();
+    let native = disk.mount(false).root_inode();
+    for name in names {
+        assert_eq!(contents(&native.find(name).unwrap()), name.as_bytes());
+    }
+
+    // Neither a duplicate folded name nor a character added after Unicode
+    // 9 can be published in this profile. The redo log must retain both.
+    for name in ["office", "\u{1fae0}"] {
+        root.create(name, FileType::File, 0o600).unwrap();
+        fs.sync().unwrap();
+        assert!(disk.mount(false).root_inode().find(name).is_err());
+        let replayed = disk.mount(true).root_inode();
+        assert!(replayed.find(name).is_ok());
+        assert_eq!(contents(&replayed.find("oﬃce").unwrap()), "oﬃce".as_bytes());
+        root.unlink(name).unwrap();
+        fs.sync().unwrap();
+    }
+}

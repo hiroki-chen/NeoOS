@@ -9,7 +9,7 @@ use super::{
     data::{DataError, Extent, FileData},
     journal::Journal,
     meta::{self, FsMap, JInodeKey, JInodeVal, BLOCK_SIZE as B, OBJ_ID_MASK},
-    pack, read_object, read_object_unchecked, AppleFileSystem, Device, DrecFlags,
+    names, pack, read_object, read_object_unchecked, AppleFileSystem, Device, DrecFlags,
 };
 use crate::{
     error::{Errno, KResult},
@@ -21,7 +21,6 @@ use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::{ffi::CStr, sync::atomic::Ordering};
 use rcore_fs::vfs::{FileSystem, FsError, Result as FsResult};
 use spin::RwLock;
-use unicode_normalization::UnicodeNormalization;
 
 type Record = (Vec<u8>, Vec<u8>);
 type Block = (u64, Vec<u8>);
@@ -420,36 +419,6 @@ fn inode_value(
     value
 }
 
-// On the case-insensitive mkapfs profile the dentry hash covers the
-// normalized UTF-32LE scalars, including neither a BOM nor a terminator.
-fn folded(name: &str) -> KResult<Vec<u8>> {
-    // Rust's lowercase mapping differs from Unicode full case folding.
-    // Only emit hashes for ranges with known APFS folding rules. Keep
-    // other names in the redo log rather than creating unfindable entries.
-    let mut bytes = Vec::new();
-    for c in name.nfd() {
-        match c as u32 {
-            0x01..=0xff
-            | 0x300..=0x344
-            | 0x346..=0x36f
-            | 0x410..=0x44f
-            | 0x1100..=0x11ff
-            | 0x2000..=0x206f
-            | 0x3000..=0x30ff
-            | 0x3400..=0x4dbf
-            | 0x4e00..=0x9fff
-            | 0xff01..=0xff65
-            | 0x1f300..=0x1faff
-            | 0x20000..=0x2a6df => meta::push_folded_utf32_le(c, &mut bytes),
-            _ => return Err(Errno::EOPNOTSUPP),
-        }
-    }
-    Ok(bytes)
-}
-fn hash(folded: &[u8]) -> u32 {
-    (!meta::CASTAGNOLI.checksum(folded)) << 10
-}
-
 impl Image {
     fn new(layout: Layout, free: FreeSpace, next_oid: u64, next_cnid: u64) -> Self {
         // Reserve fixed addresses for NX omap and its root, APSB, and
@@ -533,10 +502,12 @@ impl Image {
             } else {
                 *children.entry(parent).or_insert(0i32) += 1;
             }
-            let folded = folded(name)?;
-            let hash = hash(&folded);
+            // validate() admits only the case-insensitive mkapfs profile.
+            if !names::supported(name) {
+                return Err(Errno::EOPNOTSUPP);
+            }
             let offset = normalized.len();
-            normalized.extend_from_slice(&folded);
+            let hash = names::hash_into(name, true, &mut normalized) << meta::J_DREC_HASH_SHIFT;
             folded_names.push((parent, offset..normalized.len()));
             let mut dkey = key(parent, meta::APFS_TYPE_DIR_REC);
             dkey.extend((hash | ((name.len() + 1) as u32)).to_le_bytes());
@@ -989,7 +960,7 @@ fn validate(
             && &vol[32..36] == b"APSB"
             && u64_at(vol, 40) == 2
             && u64_at(vol, 48) == 0
-            && u64_at(vol, 56) == 1
+            && u64_at(vol, 56) == meta::APFS_INCOMPAT_CASE_INSENSITIVE
             && u64_at(vol, 72) == 0
             && u64_at(vol, 80) == 0
             && u64_at(vol, 128) == base + 3
@@ -1302,13 +1273,18 @@ mod tests {
 
     #[test]
     fn case_insensitive_directory_keys() {
-        // The two names emitted by Linux mkapfs on an empty image.
-        assert_eq!(hash(&folded("root").unwrap()), 0xb671_e400);
-        assert_eq!(hash(&folded("private-dir").unwrap()), 0xaca6_8c00);
-        assert_eq!(folded("ROOT").unwrap(), folded("root").unwrap());
-        assert_eq!(folded("É").unwrap(), folded("e\u{301}").unwrap());
-        assert_eq!(folded("Straße").unwrap(), folded("STRASSE").unwrap());
-        assert_ne!(folded("目录").unwrap(), folded("文件").unwrap());
+        let key = |name| {
+            let mut bytes = Vec::new();
+            let hash = names::hash_into(name, true, &mut bytes);
+            (hash << meta::J_DREC_HASH_SHIFT, bytes)
+        };
+        assert_eq!(key("root").0, 0xb671_e400);
+        assert_eq!(key("private-dir").0, 0xaca6_8c00);
+        assert_eq!(key("ROOT"), key("root"));
+        assert_eq!(key("É"), key("e\u{301}"));
+        assert_eq!(key("Straße"), key("STRASSE"));
+        assert_eq!(key("ﬃ"), key("ffi"));
+        assert_ne!(key("目录"), key("文件"));
     }
 
     #[test]
