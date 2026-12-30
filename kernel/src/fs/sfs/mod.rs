@@ -686,6 +686,7 @@ impl vfs::INode for INodeImpl {
     /// the size returned here is logical size(entry num for directory), not the disk space used.
     fn metadata(&self) -> vfs::Result<vfs::Metadata> {
         let disk_inode = self.disk_inode.read();
+        let tagged = disk_inode.attr_magic == DiskINode::ATTR_MAGIC;
         Ok(vfs::Metadata {
             dev: 0,
             inode: self.id,
@@ -696,21 +697,25 @@ impl vfs::INode for INodeImpl {
                 FileType::BlockDevice => 0,
                 _ => panic!("Unknown file type"),
             },
-            mode: 0o777,
+            mode: if tagged { disk_inode.mode } else { 0o755 },
             type_: vfs::FileType::from(disk_inode.type_),
             blocks: disk_inode.blocks as usize,
             atime: disk_inode.atime,
             mtime: disk_inode.mtime,
             ctime: disk_inode.ctime,
             nlinks: disk_inode.nlinks as usize,
-            uid: 0,
-            gid: 0,
+            uid: if tagged { disk_inode.uid as usize } else { 0 },
+            gid: if tagged { disk_inode.gid as usize } else { 0 },
             blk_size: BLKSIZE,
             rdev: self.device_inode_id,
         })
     }
     fn set_metadata(&self, metadata: &vfs::Metadata) -> vfs::Result<()> {
         let mut disk_inode = self.disk_inode.write();
+        disk_inode.attr_magic = DiskINode::ATTR_MAGIC;
+        disk_inode.mode = metadata.mode;
+        disk_inode.uid = metadata.uid as u32;
+        disk_inode.gid = metadata.gid as u32;
         disk_inode.atime = metadata.atime;
         disk_inode.mtime = metadata.mtime;
         disk_inode.ctime = metadata.ctime;
@@ -741,7 +746,7 @@ impl vfs::INode for INodeImpl {
         &self,
         name: &str,
         type_: vfs::FileType,
-        _mode: u32,
+        mode: u32,
         data: usize,
     ) -> vfs::Result<Arc<dyn vfs::INode>> {
         let info = self.metadata()?;
@@ -766,6 +771,7 @@ impl vfs::INode for INodeImpl {
             _ => return Err(vfs::FsError::InvalidParam),
         };
 
+        inode.disk_inode.write().mode = mode as u16 & 0o7777;
         // Write new entry
         self.append_direntry(&DiskEntry {
             id: inode.id as u32,

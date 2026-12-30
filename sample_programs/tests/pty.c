@@ -73,7 +73,7 @@ static int shell(void) {
         execl("/busybox", "busybox", "ash", "-i", (char*)NULL);
         _exit(100);
     }
-    CHECK(read_until(master, "# "));
+    CHECK(read_until(master, geteuid() == 0 ? "# " : "$ "));
     const char cmd[] = "echo remote-$((20+22))\r";
     CHECK(write(master, cmd, sizeof(cmd)-1) == sizeof(cmd)-1);
     CHECK(read_until(master, "remote-42"));
@@ -98,6 +98,7 @@ int main(void) {
     CHECK(openpty(&m, &s, path, NULL, &size) == 0);
     CHECK(openpty(&m2, &s2, path2, NULL, NULL) == 0);
     CHECK(strcmp(path, path2) && stat(path, &st) == 0 && S_ISCHR(st.st_mode));
+    CHECK(st.st_uid == geteuid() && st.st_gid == getegid());
     CHECK(statfs("/dev/pts", &fs) == 0 && fs.f_type == 0x1cd1);
     CHECK(ioctl(s, TIOCGWINSZ, &got) == 0 && got.ws_row == 33 && got.ws_col == 99);
     CHECK(write(m, "hi", 2) == 2 && !ready(s, 0));

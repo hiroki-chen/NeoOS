@@ -74,7 +74,7 @@ impl INode for SerialINode {
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
             type_: FileType::CharDevice,
-            mode: 0o666,
+            mode: 0o600,
             nlinks: 1,
             uid: 0,
             gid: 0,

@@ -15,9 +15,11 @@ const C_PROGRAMS: &[(&str, &str)] = &[
     ("tests/sigint.c", "sigint"),
     ("tests/sysinfo.c", "sysinfo"),
     ("tests/security.c", "security_test"),
+    ("tests/credentials.c", "credentials_test"),
     ("tests/pty.c", "pty_test"),
     ("tests/ipc.c", "ipc_test"),
     ("tests/usage.c", "usage_test"),
+    ("tests/alarm.c", "alarm_test"),
     ("tests/pipe.c", "pipe_test"),
     ("tests/init.c", "init_test"),
     ("tests/tty.c", "tty_test"),
@@ -88,7 +90,8 @@ impl Options {
 
     fn kernel_cmd(&self, task: &str) -> Command {
         let mut cmd = self.compile("kernel", task, &self.target);
-        cmd.env("RUST_BACKTRACE", setting("BACKTRACE", "5"))
+        cmd.env("NEOOS_DNS", self.resolver().unwrap_or_default())
+            .env("RUST_BACKTRACE", setting("BACKTRACE", "5"))
             .env("OS_LOG_LEVEL", &self.log);
         let mut features = Vec::new();
         if self.fs == FileSystem::Sfs {

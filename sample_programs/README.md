@@ -24,9 +24,17 @@ Run `/bin/security_test` in the guest to check I/O privileges, fault delivery,
 `getrandom`, the random character devices and ELF `AT_RANDOM`. The test
 expects two child processes to receive SIGSEGV on denied port reads.
 
+Run `/bin/credentials_test` as root to check temporary and permanent ID changes,
+supplementary groups, file and directory permissions, sticky directories,
+PTY ownership, signal checks, limited ICMP echo sockets, privileged raw sockets
+and credentials across exec.
+The child drops privileges. The parent keeps the original console identity.
+
 Run `/bin/init_test` to check orphan adoption and zombie reaping by PID 1.
-Run `echo $$ $PPID` in the top-level shell, type `exit`, then repeat the
-command. The shell PID should change and its parent should remain 1.
+Run `echo $$ $PPID` in the top-level shell and type `exit`. Check that
+`NeoOS login:` returns and a wrong password gives no shell. Sign in again
+and repeat the command. The shell PID should change and its parent should
+remain 1. Ctrl+D on an empty line should also log out.
 
 Run `/bin/pipe_test` to check anonymous pipes, descriptor flags, blocking
 writes, EOF and SIGPIPE. In the shell, `yes | head -n 3` should print three
@@ -42,7 +50,12 @@ when a pending signal interrupts a wait.
 
 Run `time /bin/usage_test` to check CPU time across sleep, fork, wait and
 reaping. Running `time` alone should print BusyBox usage and return status 1.
-The test also touches the tail of a partially requested mmap page.
+The test also checks sub-tick monotonic time and touches the tail of a
+partially requested mmap page.
+
+Run `/bin/alarm_test` to check that real-time interval timers survive exec,
+start disarmed in forked children, interrupt blocked UDP receives, and stop
+after cancellation. This test works with `--no-net`.
 
 Run `/bin/tty_test` in the foreground. Type `x` at the first prompt and
 `xyz` at the second without pressing Enter. It checks terminal resizing,

@@ -16,15 +16,18 @@ use alloc::{
     vec::Vec,
 };
 use lazy_static::lazy_static;
-use rcore_fs::vfs::INode;
+use rcore_fs::vfs::{FileType, INode};
 use spin::RwLock;
 
 use event::EventBus;
 
 use self::thread::THREAD_TABLE;
 
+pub mod alarm;
+pub mod credentials;
 pub mod event;
 mod init;
+pub(crate) use init::Embedded;
 pub mod ld;
 pub mod scheduler;
 pub mod thread;
@@ -75,6 +78,8 @@ pub struct Process {
     pub detached: bool,
     pub execed: bool,
     pub cpu: usage::Accounting,
+    pub real_timer: Option<alarm::Timer>,
+    pub creds: credentials::Credentials,
     /// The thread lists.
     pub threads: Vec<u64>,
     /// struct mm_struct *mm; shared with threads.
@@ -199,24 +204,33 @@ impl Process {
         path: &str,
         follow_symlink: bool,
     ) -> KResult<Arc<dyn INode>> {
-        let follow_time = match follow_symlink {
-            true => MAXIMUM_FOLLOW,
-            false => 0,
-        };
+        self.resolve_at(dirfd, path, follow_symlink, &self.creds)
+            .map(|(inode, _)| inode)
+    }
+
+    pub fn resolve_at(
+        &self,
+        dirfd: u64,
+        path: &str,
+        follow: bool,
+        creds: &credentials::Credentials,
+    ) -> KResult<(Arc<dyn INode>, String)> {
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
         if path.starts_with('/') {
-            return ROOT_INODE
-                .lookup_follow(path, follow_time)
-                .map_err(fserror_to_kerror);
+            return walk(ROOT_INODE.clone(), path, follow, creds);
         }
         if dirfd as i32 == AT_FDCWD as i32 {
-            return ROOT_INODE
-                .lookup(&self.cwd)
-                .map_err(fserror_to_kerror)?
-                .lookup_follow(path, follow_time)
-                .map_err(fserror_to_kerror);
+            return walk(
+                ROOT_INODE.clone(),
+                &alloc::format!("{}/{}", self.cwd, path),
+                follow,
+                creds,
+            );
         }
         match self.get_fd_ref(dirfd)? {
-            FileObject::File(dir) => dir.lookup_with_symlink(path, follow_time),
+            FileObject::File(dir) => walk(dir.inode(), path, follow, creds),
             _ => Err(Errno::ENOTDIR),
         }
     }
@@ -235,6 +249,75 @@ impl Process {
     #[inline]
     pub fn read_inode(&self, path: &str) -> KResult<Arc<dyn INode>> {
         self.read_inode_at(AT_FDCWD as _, path, true)
+    }
+}
+
+/// Check search permission before *each* component, including ".." and
+/// symlink targets. The returned path is absolute when starting at the root.
+fn walk(
+    mut node: Arc<dyn INode>,
+    path: &str,
+    follow: bool,
+    creds: &credentials::Credentials,
+) -> KResult<(Arc<dyn INode>, String)> {
+    let mut pending = String::from(path);
+    let mut remaining = MAXIMUM_FOLLOW;
+    let mut canonical = String::new();
+    loop {
+        if pending.len() + canonical.len() > 4096 {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        let mut rest = pending.trim_start_matches('/');
+        let mut link = None;
+        while !rest.is_empty() {
+            let meta = node.metadata().map_err(fserror_to_kerror)?;
+            if meta.type_ != FileType::Dir {
+                return Err(Errno::ENOTDIR);
+            }
+            creds.check(&meta, credentials::EXEC)?;
+            let (name, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            let next = node.find(name).map_err(fserror_to_kerror)?;
+            if (follow || !suffix.is_empty())
+                && next.metadata().map_err(fserror_to_kerror)?.type_ == FileType::SymLink
+            {
+                remaining = remaining.checked_sub(1).ok_or(Errno::ELOOP)?;
+                let mut buf = alloc::vec![0u8;4096];
+                let len = next.read_at(0, &mut buf).map_err(fserror_to_kerror)?;
+                if len == 0 {
+                    return Err(Errno::ENOENT);
+                }
+                let target = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EINVAL)?;
+                if target.starts_with('/') {
+                    node = ROOT_INODE.clone();
+                    canonical.clear();
+                }
+                link = Some(String::from(target) + suffix);
+                break;
+            }
+            match name {
+                "." => (),
+                ".." => canonical.truncate(canonical.rfind('/').unwrap_or(0)),
+                _ => {
+                    canonical.push('/');
+                    canonical.push_str(name);
+                }
+            }
+            node = next;
+            rest = suffix.trim_start_matches('/');
+        }
+        if let Some(target) = link {
+            pending = target;
+            continue;
+        }
+        if pending.ends_with('/')
+            && node.metadata().map_err(fserror_to_kerror)?.type_ != FileType::Dir
+        {
+            return Err(Errno::ENOTDIR);
+        }
+        if canonical.is_empty() {
+            canonical.push('/');
+        }
+        return Ok((node, canonical));
     }
 }
 
@@ -270,6 +353,7 @@ fn adopt_children(process: &Arc<Mutex<Process>>) {
 pub fn exit_process(process: &Arc<Mutex<Process>>, status: i32) {
     adopt_children(process);
     let mut p = process.lock();
+    alarm::cancel(&mut p);
     p.wait_status = status;
     p.opened_files.clear();
     if p.process_id == p.session.id {
@@ -293,7 +377,7 @@ pub fn register(process: &Arc<Mutex<Process>>, id: u64) {
     process.lock().process_id = id;
     table.insert(id, process.clone());
     // Create /proc.
-    PROC_FS.add_new(id);
+    PROC_FS.add_new(id, Arc::downgrade(process));
 }
 
 pub fn search_by_id(id: u64) -> KResult<Arc<Mutex<Process>>> {

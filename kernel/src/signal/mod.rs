@@ -318,7 +318,11 @@ pub fn force_fault(thread: &Thread, signal: Signal) {
 /// Queue a process-directed (-1) or thread-directed signal. A blocked
 /// signal stays pending until the target unblocks it.
 pub fn send_signal(target: Arc<Mutex<Process>>, dest: i64, info: SigInfo) {
-    let mut process = target.lock();
+    send_signal_locked(&mut target.lock(), dest, info)
+}
+
+/// User-initiated delivery holds the target lock from authorization through enqueue.
+pub fn send_signal_locked(process: &mut Process, dest: i64, info: SigInfo) {
     let signo = info.signo as usize;
     if !(1..=64).contains(&signo) || process.exited() {
         return;

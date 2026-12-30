@@ -116,6 +116,9 @@ pub fn open(inode: Arc<dyn INode>, process: &mut Process, noctty: bool) -> KResu
                 number: Some(n),
                 input: Mutex::new(Input {
                     locked: true,
+                    uid: process.creds.uid.effective as usize,
+                    gid: process.creds.gid.effective as usize,
+                    mode: 0o620,
                     ..Input::default()
                 }),
             });
@@ -466,12 +469,21 @@ impl INode for Pty {
                 meta.dev = DEVPTS_ID;
                 meta.inode = 2 + n;
                 meta.rdev = make_rdev(136 + n / 256, n % 256);
-                meta.mode = 0o620;
+                let state = tty.input.lock();
+                meta.uid = state.uid;
+                meta.gid = state.gid;
+                meta.mode = state.mode;
             }
         }
         Ok(meta)
     }
-    fn set_metadata(&self, _: &Metadata) -> rcore_fs::vfs::Result<()> {
+    fn set_metadata(&self, meta: &Metadata) -> rcore_fs::vfs::Result<()> {
+        if let Self::Node(tty) | Self::Slave(tty) = self {
+            let mut state = tty.input.lock();
+            state.uid = meta.uid;
+            state.gid = meta.gid;
+            state.mode = meta.mode;
+        }
         Ok(())
     }
 }

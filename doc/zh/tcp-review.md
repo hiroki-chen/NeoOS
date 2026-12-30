@@ -30,7 +30,7 @@ cargo test --manifest-path xtask/Cargo.toml
 cargo krun --release --reuse-disk --forward 18080:8080
 ```
 
-在 NeoOS 的 `/ #` 提示符下执行以下两行。测试使用 Linux 的用户态网络，假设 `192.168.179.250` 没有对端。
+登录 NeoOS 后，在 shell 中执行以下两行。测试使用 Linux 的用户态网络，假设 `192.168.179.250` 没有对端。
 
 ```sh
 /busybox sleep 1

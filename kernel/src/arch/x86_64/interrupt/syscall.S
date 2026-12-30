@@ -15,11 +15,8 @@
 //  * r8   arg4
 //  * r9   arg5
 __syscall:
-  // We first check if the syscall is valid.
-  cmp rax, 0x150
-  jge syscall_end
-
-syscall_normal:
+  // Always enter on the kernel stack. Rust dispatches by number and
+  // returns ENOSYS for unsupported calls through the regular return path.
   // Swap in kernel gs.
   // SWAPGS exchanges the current GS base register value with the value contained in MSR
   // address C0000102H (IA32_KERNEL_GS_BASE). The SWAPGS instruction is a privileged
@@ -100,8 +97,6 @@ __syscall_trap:
   shr rdx, 0x20
   wrmsr
 
-// Do something in the kernel.
-syscall_end:
   ret
 
 __sysreturn:

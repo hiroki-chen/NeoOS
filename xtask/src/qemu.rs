@@ -4,6 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 impl Options {
+    /// QEMU user networking forwards DNS through this virtual address.
+    pub fn resolver(&self) -> Option<&'static str> {
+        (!MAC && !self.tap && !self.no_net).then_some("192.168.179.3")
+    }
+
     pub fn firmware(&self) -> PathBuf {
         if let Some(path) = env::var_os("UEFI") {
             return super::absolute(path);
@@ -109,7 +114,10 @@ impl Options {
                 String::from("tap,id=net0,ifname=tap0,script=no,downscript=no")
             } else {
                 // Match IP_CIDR_TAP and IP_GATEWAY_TAP in the guest driver.
-                String::from("user,id=net0,net=192.168.179.0/24,host=192.168.179.1")
+                format!(
+                    "user,id=net0,net=192.168.179.0/24,host=192.168.179.1,dns={}",
+                    self.resolver().unwrap()
+                )
             };
             if let Some((host, guest)) = self.forward {
                 net.push_str(&format!(
@@ -119,6 +127,15 @@ impl Options {
             cmd.arg("-netdev")
                 .arg(net)
                 .args(["-device", "e1000e,netdev=net0,mac=52:54:00:12:34:57"]);
+            if !self.tap && !self.tcg {
+                // With KVM a vCPU can submit a packet while QEMU's main
+                // loop is asleep. Hand guest packets to slirp on the main
+                // loop every 2 ms so new ICMP sockets get polled promptly.
+                cmd.args([
+                    "-object",
+                    "filter-buffer,id=slirp-rx,netdev=net0,queue=rx,interval=2000",
+                ]);
+            }
         }
         if self.monitor {
             cmd.args(["-monitor", "telnet:127.0.0.1:23333,server=on,wait=off"]);
@@ -283,8 +300,20 @@ mod tests {
         )
         .unwrap();
         let cmd = opts.qemu_cmd();
-        assert!(cmd.get_args().any(|a|a == "user,id=net0,net=192.168.179.0/24,host=192.168.179.1,hostfwd=tcp:127.0.0.1:18080-192.168.179.233:8080"));
+        assert!(cmd.get_args().any(|a|a == "user,id=net0,net=192.168.179.0/24,host=192.168.179.1,dns=192.168.179.3,hostfwd=tcp:127.0.0.1:18080-192.168.179.233:8080"));
+        assert_eq!(opts.resolver(), Some("192.168.179.3"));
+        let offline = Options::parse("run", ["--no-net"].map(String::from).into_iter()).unwrap();
+        assert_eq!(offline.resolver(), None);
         let tap = Options::parse("run", ["--tap"].map(String::from).into_iter()).unwrap();
+        assert_eq!(tap.resolver(), None);
+        let tcg = Options::parse("run", ["--tcg"].map(String::from).into_iter()).unwrap();
+        let buffered = |o: &Options| {
+            o.qemu_cmd()
+                .get_args()
+                .any(|a| a.to_string_lossy().starts_with("filter-buffer,"))
+        };
+        assert!(buffered(&opts));
+        assert!(!buffered(&offline) && !buffered(&tap) && !buffered(&tcg));
         assert!(tap
             .qemu_cmd()
             .get_args()

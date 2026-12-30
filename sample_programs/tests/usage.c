@@ -34,6 +34,17 @@ int main(void) {
     CHECK(p[8191] == 42);
     struct rusage ru, children;
     struct tms before, after;
+    // ping timestamps packets with CLOCK_MONOTONIC. Consecutive readings
+    // should increase without having to wait for a 10 ms scheduler tick.
+    struct timespec t, prev = {0};
+    int fine = 0;
+    for (int i = 0; i < 32; ++i) {
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+        CHECK(t.tv_sec > prev.tv_sec || (t.tv_sec == prev.tv_sec && t.tv_nsec >= prev.tv_nsec));
+        if (t.tv_nsec % 10000000L != 0) fine = 1;
+        prev = t;
+    }
+    CHECK(fine);
     struct timespec thread;
     CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread) == 0);
     CHECK(getrusage(RUSAGE_SELF, &ru) == 0);

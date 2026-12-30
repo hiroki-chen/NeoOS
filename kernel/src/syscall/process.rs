@@ -383,17 +383,48 @@ pub fn sys_execve(
 
     let pathname = Ptr::new(pathname).read_c_string().unwrap_or_default();
     let args = Ptr::new(argv).read_c_string_array()?;
-    let envp = Ptr::new(envp).read_c_string_array()?;
+    if args.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    let mut envp = Ptr::new(envp).read_c_string_array()?;
 
     // Read the file from the disk.
     let mut proc = thread.parent.lock();
     let inode = proc.read_inode(&pathname)?;
 
-    // Create a new thread with virtual memory copied.
+    // Only this immutable inode can start the authentication program
+    // with effective UID 0. A disk copy, name or mode bit never suffices.
+    let auth = matches!(
+        inode
+            .as_any_ref()
+            .downcast_ref::<crate::process::Embedded>(),
+        Some(crate::process::Embedded::Auth)
+    );
+    let mut creds = proc.creds.clone();
+    if auth {
+        creds.uid.effective = 0;
+        envp.clear();
+    }
+    // The initial stack writer has four mapped pages, including pointer
+    // arrays, auxv and the second copy of the executable name.
+    let size = args
+        .iter()
+        .chain(&envp)
+        .try_fold(512 + args[0].len(), |n, s| n.checked_add(s.len() + 9))
+        .ok_or(Errno::E2BIG)?;
+    if size > 4 * crate::arch::PAGE_SIZE {
+        return Err(Errno::E2BIG);
+    }
     let mut vm = thread.vm.lock();
     let name = split_path(&pathname)?.1;
-    let (stack_top, elf_entry) =
-        Thread::create_memory(&inode, &pathname, name, args, envp, &mut vm)?;
+    let (stack_top, elf_entry) = Thread::create_memory(&inode, name, args, envp, &mut vm, &creds)?;
+    creds.uid.saved = creds.uid.effective;
+    creds.gid.saved = creds.gid.effective;
+    proc.creds = creds;
+    if auth {
+        proc.opened_files.retain(|&fd, _| fd < 3);
+        proc.umask = 0o077;
+    }
     // exec preserves ignored dispositions and the signal mask.
     for action in &mut proc.actions {
         if action.sa_handler != SIG_IGN {

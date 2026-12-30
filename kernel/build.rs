@@ -1,7 +1,7 @@
 // Build PID 1 with the same compiler and preinstalled core as the kernel.
 // Keeping it in OUT_DIR avoids a nested Cargo invocation and a disk upgrade.
 fn build_init() {
-    println!("cargo:rerun-if-changed=../init/main.rs");
+    println!("cargo:rerun-if-changed=../init");
     let file = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("init");
     let status = std::process::Command::new(std::env::var_os("RUSTC").unwrap())
         .args([
@@ -19,6 +19,37 @@ fn build_init() {
         .status()
         .expect("could not run rustc for init");
     assert!(status.success(), "failed to build init");
+
+    // The trusted login helper is static. Never load its code or a dynamic
+    // interpreter from a guest-writable filesystem.
+    println!("cargo:rerun-if-env-changed=MUSL_CC");
+    let cc = std::env::var_os("MUSL_CC").unwrap_or_else(|| {
+        if cfg!(target_os = "macos") {
+            "x86_64-linux-musl-gcc"
+        } else {
+            "musl-gcc"
+        }
+        .into()
+    });
+    for program in ["auth", "launcher"] {
+        let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(program);
+        let status = std::process::Command::new(&cc)
+            .args([
+                "-static",
+                "-m64",
+                "-Os",
+                "-s",
+                "-fstack-protector-strong",
+                "-Wall",
+                "-Wextra",
+            ])
+            .arg(format!("../init/{program}.c"))
+            .arg("-o")
+            .arg(path)
+            .status()
+            .expect("building the authentication helper requires MUSL_CC");
+        assert!(status.success(), "failed to build {program}");
+    }
 }
 
 fn main() {

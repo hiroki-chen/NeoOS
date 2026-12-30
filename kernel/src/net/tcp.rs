@@ -427,16 +427,7 @@ impl SocketTrait for TcpStream {
     fn setsockopt(&mut self, key: SocketOptions, value: Vec<u8>) -> KResult<()> {
         let mut inner = self.inner.lock();
         if matches!(key, SocketOptions::SoRcvTimeo | SocketOptions::SoSndTimeo) {
-            if value.len() != 16 {
-                return Err(Errno::EINVAL);
-            }
-            let sec = i64::from_ne_bytes(value[..8].try_into().unwrap());
-            let us = i64::from_ne_bytes(value[8..].try_into().unwrap());
-            if sec < 0 || !(0..1_000_000).contains(&us) {
-                return Err(Errno::EINVAL);
-            }
-            let t = Duration::new(sec as u64, us as u32 * 1000);
-            let t = (!t.is_zero()).then_some(t);
+            let t = super::socket_timeout(&value)?;
             if key == SocketOptions::SoRcvTimeo {
                 inner.rx_timeout = t;
             } else {

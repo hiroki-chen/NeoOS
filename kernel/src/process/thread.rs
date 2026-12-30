@@ -43,7 +43,7 @@ use crate::{
         callback::SystemArenaCallback, Arena, ArenaFlags, ArenaType, FutureWithPageTable,
         MemoryManager,
     },
-    process::ld::{AT_BASE, AT_ENTRY},
+    process::ld::{AT_BASE, AT_EGID, AT_ENTRY, AT_EUID, AT_GID, AT_SECURE, AT_UID},
     signal::{handle_signal, SavedSignal, SigAction, SigSet, SigStack},
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
@@ -233,7 +233,9 @@ impl Thread {
             session: lock.session.clone(),
             detached: lock.detached,
             execed: false,
+            creds: lock.creds.clone(),
             cpu: Default::default(),
+            real_timer: None,
             threads: Vec::new(),
             vm: vm.clone(),
             exec_path: lock.exec_path.clone(),
@@ -304,7 +306,6 @@ impl Thread {
     /// # Arguments
     ///
     /// - inode: the current directory where this thread is created.
-    /// - path: the execution path of this thread.
     /// - name: the name of the running program.
     /// - args: the argument string. Same as `const char** argv`.
     /// - envp: the environment strings.
@@ -346,33 +347,42 @@ impl Thread {
     /// ```
     pub fn create_memory(
         inode: &Arc<dyn INode>,
-        path: &str,
         name: &str,
         args: Vec<String>,
         envp: Vec<String>,
         vm: &mut MemoryManager<KernelPageTable>,
+        creds: &super::credentials::Credentials,
     ) -> KResult<(u64, u64)> {
-        // Ensure vm is properly cleared.
-        vm.clear();
-
+        creds.check_exec(&inode.metadata().map_err(crate::error::fserror_to_kerror)?)?;
         let elf = ElfFile::load(inode)?;
+        // Resolve and authorize both files while the old image can still return an errno.
+        let interpreter = if let Ok(path) = elf.get_interpreter() {
+            let (ld, _) = super::walk(ROOT_INODE.clone(), path, true, creds)?;
+            creds.check_exec(&ld.metadata().map_err(crate::error::fserror_to_kerror)?)?;
+            Some((path, ElfFile::load(&ld)?))
+        } else {
+            None
+        };
+        vm.clear();
         let mem_offset = elf.load_elf_and_map(vm, name)?;
 
         let mut elf_entry = elf.entry_point();
         let mut auxv = elf.get_auxv()?;
+        let (uid, gid) = (creds.uid, creds.gid);
+        auxv.insert(AT_UID, uid.real as usize);
+        auxv.insert(AT_EUID, uid.effective as usize);
+        auxv.insert(AT_GID, gid.real as usize);
+        auxv.insert(AT_EGID, gid.effective as usize);
+        auxv.insert(
+            AT_SECURE,
+            usize::from(uid.real != uid.effective || gid.real != gid.effective),
+        );
 
         let addr_end = (page_mask(vm.iter().last().unwrap().range.end) + 1) * 0x1000;
         vm.set_heap_end(addr_end);
         vm.set_reserved();
 
-        if let Ok(elf_interpreter) = elf.get_interpreter() {
-            kinfo!("loading the ELF interpreter {elf_interpreter}");
-
-            let ld = ROOT_INODE
-                .lookup_follow(elf_interpreter, 5)
-                .map_err(|_| Errno::ENOENT)?;
-            // The program's memory should be determined by the loader.
-            let ld_elf = ElfFile::load(&ld)?;
+        if let Some((elf_interpreter, ld_elf)) = interpreter {
             let ld_elf_size = page_frame_number(ld_elf.memsize() + PAGE_SIZE as u64 - 1);
             let ld_addr = USER_STACK_START as u64 - ld_elf_size;
             ld_elf.load_as_interpreter(vm, ld_addr, elf_interpreter)?;
@@ -398,7 +408,8 @@ impl Thread {
         envp: Vec<String>,
     ) -> KResult<Arc<Thread>> {
         let mut vm: MemoryManager<KernelPageTable> = MemoryManager::new(false);
-        let (stack_top, elf_entry) = Self::create_memory(inode, path, name, args, envp, &mut vm)?;
+        let (stack_top, elf_entry) =
+            Self::create_memory(inode, name, args, envp, &mut vm, &Default::default())?;
         let vm = Arc::new(Mutex::new(vm));
 
         // So we must pretend that 'interrupt' occurs here so that CPU allows to perform `IRETQ`.
@@ -433,7 +444,9 @@ impl Thread {
                 session: crate::fs::devfs::tty::Session::new(super::INIT_PID),
                 detached: false,
                 execed: false,
+                creds: Default::default(),
                 cpu: Default::default(),
+                real_timer: None,
                 threads: Vec::new(),
                 vm: vm.clone(),
                 exec_path: path.into(),
@@ -669,7 +682,7 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
 pub fn init_process(first_proc: &str, args: &str) {
     kinfo!("loading first process {first_proc}");
     let inode: Arc<dyn INode> = if first_proc == "/init" {
-        Arc::new(super::init::Init)
+        Arc::new(super::Embedded::Init)
     } else {
         ROOT_INODE
             .lookup(first_proc)
@@ -677,12 +690,15 @@ pub fn init_process(first_proc: &str, args: &str) {
     };
     let mut argv = vec![first_proc.into()];
     argv.extend(args.split_whitespace().map(String::from));
-    let envp = vec![
+    let mut envp = vec![
         "TERM=xterm-256color".into(),
         "HOME=/".into(),
         "PATH=/bin:/sbin:/usr/bin:/usr/sbin".into(),
         "LD_LIBRARY_PATH=/lib:/usr/lib".into(),
     ];
+    if let Some(dns) = option_env!("NEOOS_DNS").filter(|s| !s.is_empty()) {
+        envp.push(alloc::format!("NEOOS_DNS={dns}"));
+    }
     let thread = Thread::create(&inode, first_proc, first_proc, argv, envp).unwrap();
     {
         kinfo!("{}", thread.vm.lock().get_maps().unwrap());

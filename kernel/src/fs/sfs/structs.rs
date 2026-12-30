@@ -47,6 +47,12 @@ pub struct DiskINode {
     pub mtime: Timespec,
     /// Time of last change
     pub ctime: Timespec,
+    // Extension in the unused part of this inode's block. Older images
+    // have no ownership information, so only trust a tagged extension.
+    pub attr_magic: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
 }
 
 /*
@@ -128,6 +134,7 @@ impl SuperBlock {
 }
 
 impl DiskINode {
+    pub const ATTR_MAGIC: u32 = u32::from_le_bytes(*b"MODE");
     pub const fn new_file() -> Self {
         DiskINode {
             size: 0,
@@ -141,6 +148,10 @@ impl DiskINode {
             atime: Timespec { sec: 0, nsec: 0 },
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
+            attr_magic: Self::ATTR_MAGIC,
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
         }
     }
     pub const fn new_symlink() -> Self {
@@ -156,6 +167,10 @@ impl DiskINode {
             atime: Timespec { sec: 0, nsec: 0 },
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
+            attr_magic: Self::ATTR_MAGIC,
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
         }
     }
     pub const fn new_dir() -> Self {
@@ -171,6 +186,10 @@ impl DiskINode {
             atime: Timespec { sec: 0, nsec: 0 },
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
+            attr_magic: Self::ATTR_MAGIC,
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
         }
     }
     pub const fn new_chardevice(device_inode_id: usize) -> Self {
@@ -186,6 +205,10 @@ impl DiskINode {
             atime: Timespec { sec: 0, nsec: 0 },
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
+            attr_magic: Self::ATTR_MAGIC,
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
         }
     }
 }

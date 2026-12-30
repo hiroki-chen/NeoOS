@@ -29,8 +29,11 @@ impl Options {
         )?;
         if !self.dry {
             fs::write(root.join("usr/local/nginx/logs/error.log"), "")?;
-            fs::write(root.join("etc/passwd"), "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\nroot:x:0:0:root:/root:./busybox\n")?;
-            fs::write(root.join("etc/group"), "nogroup:x:65534:\n")?;
+            if let Some(dns) = self.resolver() {
+                fs::write(root.join("etc/resolv.conf"), format!("nameserver {dns}\n"))?;
+            }
+            fs::write(root.join("etc/passwd"), include_str!("../../init/passwd"))?;
+            fs::write(root.join("etc/group"), include_str!("../../init/group"))?;
         }
         Ok(())
     }
@@ -78,7 +81,13 @@ impl Options {
             let archive = stage.join("root.tar");
             self.run(
                 Command::new("tar")
-                    .args(["--format=ustar", "--owner=0", "--group=0", "-cf"])
+                    .args([
+                        "--format=ustar",
+                        "--owner=0",
+                        "--group=0",
+                        "--mode=u+rwX,go+rX,go-w",
+                        "-cf",
+                    ])
                     .arg(&archive)
                     .arg("-C")
                     .arg(root)

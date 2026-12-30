@@ -12,7 +12,20 @@ use crate::drivers::isomorphic_drivers::{
     net::ethernet::structs::EthernetAddress, provider::Provider,
 };
 
+#[derive(Default, Clone, Copy)]
+pub struct Statistics {
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub rx_errors: u64,
+    pub rx_dropped: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub tx_dropped: u64,
+    pub tx_queue_len: usize,
+}
+
 pub struct E1000<P: Provider> {
+    pub stats: Statistics,
     header: usize,
     size: usize,
     mac: EthernetAddress,
@@ -188,12 +201,20 @@ impl<P: Provider> E1000<P> {
             mac,
             provider: PhantomData,
             registers: e1000,
+            stats: Statistics {
+                tx_queue_len: send_queue.len(),
+                ..Default::default()
+            },
             send_queue,
             send_buffers,
             recv_queue,
             recv_buffers,
             discard_rx: false,
         }
+    }
+
+    pub fn link_up(&self) -> bool {
+        self.registers[E1000_STATUS].read() & E1000Status::LU.bits() != 0
     }
 
     pub fn handle_interrupt(&mut self) -> bool {
@@ -230,6 +251,15 @@ impl<P: Provider> E1000<P> {
                 } else {
                     None
                 };
+            if frame.is_some() {
+                self.stats.rx_packets += 1;
+                self.stats.rx_bytes += len as u64;
+            } else if !self.discard_rx {
+                self.stats.rx_dropped += 1;
+            }
+            if errors != 0 {
+                self.stats.rx_errors += 1;
+            }
             self.discard_rx = !eop;
             unsafe {
                 write_volatile(&mut desc.status, 0);
@@ -253,6 +283,7 @@ impl<P: Provider> E1000<P> {
 
     pub fn send(&mut self, buffer: &[u8]) -> bool {
         if buffer.len() > P::PAGE_SIZE || !self.can_send() {
+            self.stats.tx_dropped += 1;
             return false;
         }
         fence(Ordering::Acquire);
@@ -268,6 +299,8 @@ impl<P: Provider> E1000<P> {
         }
         fence(Ordering::Release);
         self.registers[E1000_TDT].write(((idx + 1) % self.send_queue.len()) as u32);
+        self.stats.tx_packets += 1;
+        self.stats.tx_bytes += buffer.len() as u64;
         true
     }
 }

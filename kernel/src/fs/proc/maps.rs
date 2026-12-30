@@ -4,36 +4,34 @@ use core::any::Any;
 
 use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, Result, Timespec};
 
-use crate::process::search_by_id;
+use crate::{process::Process, sync::mutex::SpinLockNoInterrupt as Mutex};
+use alloc::sync::{Arc, Weak};
 
 pub struct Maps {
-    proc_id: u64,
+    target: Weak<Mutex<Process>>,
     inode: u64,
 }
 
 impl Maps {
-    pub fn new(thread_id: u64, inode: u64) -> Self {
-        Self {
-            proc_id: thread_id,
-            inode,
-        }
+    pub fn new(target: Weak<Mutex<Process>>, inode: u64) -> Self {
+        Self { target, inode }
+    }
+
+    pub fn is_self(&self, caller: &Arc<Mutex<Process>>) -> bool {
+        self.target.as_ptr() == Arc::as_ptr(caller)
     }
 }
 
 impl INode for Maps {
-    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> Result<usize> {
-        let proc = search_by_id(self.proc_id).map_err(|_| FsError::NoDevice)?;
-        let proc = proc.lock();
-        let vm = proc.vm.lock();
-
-        // Needs to format the virtual memory.
-        let content = vm.get_maps().map_err(|_| FsError::NoDevice)?;
-        if buf.len() < content.len() {
-            return Err(FsError::InvalidParam);
-        }
-
-        buf[..content.len()].copy_from_slice(content.as_bytes());
-        Ok(content.len())
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        // Do not retarget an open descriptor when a PID is recycled.
+        let proc = self.target.upgrade().ok_or(FsError::NoDevice)?;
+        let vm = proc.lock().vm.clone();
+        let content = vm.lock().get_maps().map_err(|_| FsError::NoDevice)?;
+        let bytes = content.as_bytes().get(offset..).unwrap_or_default();
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {

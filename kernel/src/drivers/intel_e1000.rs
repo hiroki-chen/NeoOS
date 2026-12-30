@@ -32,6 +32,8 @@ use super::{
     Driver, Type, DRIVERS, IRQ_MANAGER, NETWORK_DRIVERS, NETWORK_UUID,
 };
 
+pub use super::isomorphic_drivers::net::ethernet::intel::e1000::Statistics;
+
 /// A dummy mac address.
 const MAC_ADDRESS: &[u8] = &[0x52, 0x54, 0x0, 0x12, 0x34, 0x57];
 /// Linux setups for tap0.
@@ -58,6 +60,10 @@ pub trait NetworkDriver: Driver {
 
     /// Returns the interface name.
     fn name(&self) -> &str;
+
+    fn statistics(&self) -> Statistics;
+
+    fn link_up(&self) -> bool;
 
     /// Sends a buffer via this interface.
     fn send(&self, buf: &[u8]) -> KResult<usize>;
@@ -154,8 +160,20 @@ impl TxToken for TxTokenIntel {
         // Construct a valid packet for sending.
         let res = f(&mut buf[..len]);
 
-        // kinfo!("sending packet {:02x?}", &buf[..len]);
-        self.0.lock().send(&buf[..len]);
+        // send() copies the frame to DMA. Only reuse the scratch buffer
+        // after that copy, and never wait for space for an optional probe.
+        let mut nic = self.0.lock();
+        if nic.send(&buf) {
+            if let Some(probe) = crate::net::arp::companion_request(
+                &mut buf,
+                IP_GATEWAY_TAP,
+                option_env!("NEOOS_DNS"),
+            ) {
+                if nic.can_send() {
+                    nic.send(probe);
+                }
+            }
+        }
 
         res
     }
@@ -186,7 +204,7 @@ impl smoltcp::phy::Device for IntelEthernetDriverWrapper {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut cap = DeviceCapabilities::default();
         cap.max_burst_size = Some(64);
-        cap.max_transmission_unit = 1520;
+        cap.max_transmission_unit = crate::net::IP_MTU + 14; // Ethernet header, without FCS
         cap
     }
 }
@@ -284,6 +302,14 @@ impl NetworkDriver for IntelEthernetController {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn link_up(&self) -> bool {
+        self.driver.lock().inner.lock().link_up()
+    }
+
+    fn statistics(&self) -> Statistics {
+        self.driver.lock().inner.lock().stats
     }
 
     fn send(&self, buf: &[u8]) -> KResult<usize> {

@@ -25,7 +25,9 @@ musl and apfsprogs. Use `cargo x setup --check` to inspect dependencies first.
 QEMU uses KVM with four virtual CPUs by default. If KVM is unavailable, run
 `cargo krun --release --tcg` for single-core software emulation.
 
-At the guest's `/ #` prompt, try a few commands.
+On a new disk, set the root password twice at the console. When you see
+`NeoOS login:`, enter `root` and that password. There is no default password.
+Try a few commands in the guest.
 
 ```sh
 nproc
@@ -35,13 +37,17 @@ yes | head -n 3
 ```
 
 The embedded [init](init/main.rs) runs `/etc/init.d/rcS` once per boot if
-present, then starts BusyBox `ash`. As PID 1, it adopts orphaned processes
-and reaps exited children. Type `exit` or press Ctrl+D on an empty line in
-the top-level shell to start a fresh one.
+present, then prompts for a username and password. As PID 1, it adopts
+orphaned processes and reaps exited children. Type `exit` or press Ctrl+D
+in the top-level shell to log out and return to the login prompt.
 
 - Press Ctrl+C to interrupt a job or Ctrl+Z to suspend it.
 - Use `poweroff` to sync the disk and shut down, or `reboot` to restart.
 - Press **Ctrl+] then x** to quit QEMU directly, skipping guest shutdown.
+
+To log in as the unprivileged user, run `passwd neo` as root and log out.
+See [passwords and sudo](doc/development.md#enable-sudo-and-su) to grant
+administrative access to `neo`.
 
 ## Development
 

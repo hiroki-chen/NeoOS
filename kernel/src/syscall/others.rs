@@ -1,7 +1,8 @@
 //! Syscalls that cannot be categorized.
 
 use crate::{
-    arch::interrupt::timer::tick_microsecond, process::scheduler::wait_for_interrupt,
+    arch::interrupt::timer::{monotonic, tick_microsecond},
+    process::scheduler::wait_for_interrupt,
     signal::pending_action,
 };
 use alloc::sync::Arc;
@@ -141,9 +142,7 @@ pub fn sys_gettimeofday(
     let tv = syscall_registers[0];
     let tz = syscall_registers[1];
 
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Errno::EINVAL)?;
+    let time = realtime()?;
 
     let vm = thread.vm.lock();
     if tz != 0 {
@@ -173,9 +172,7 @@ pub fn sys_time(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Errno::EINVAL)?;
+    let time = realtime()?;
 
     let tloc = syscall_registers[0];
     if tloc != 0 {
@@ -188,24 +185,6 @@ pub fn sys_time(
     }
 
     Ok(time.as_secs() as _)
-}
-
-/// getgroups() returns the supplementary group IDs of the calling process in list. The argument size should be set to the
-/// maximum number of items that can be stored in the buffer pointed to by list.
-pub fn sys_getgroups(
-    thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<usize> {
-    let size = syscall_registers[0];
-    let list = syscall_registers[1];
-
-    if size == 0 {
-        return Ok(1);
-    }
-    let gid = thread.parent.lock().process_group_id;
-    thread.vm.lock().get_mut_slice::<u32>(list, 1)?[0] = gid as u32;
-    Ok(1)
 }
 
 pub fn sys_clock_gettime(
@@ -235,10 +214,25 @@ fn timespec(time: Duration) -> Timespec {
     }
 }
 
+// The RTC supplies whole seconds only. Interpolate from one shared sample
+// using the calibrated counter, so successive clock_gettime calls have
+// subsecond precision (musl uses tv_nsec to distinguish DNS transactions).
+fn realtime() -> KResult<Duration> {
+    use crate::arch::cpu::{tsc, tsc_duration};
+    static BASE: spin::Once<(Duration, u64)> = spin::Once::new();
+    let &(epoch, start) = BASE.try_call_once(|| -> KResult<_> {
+        Ok((SystemTime::now().duration_since(UNIX_EPOCH)?, tsc()))
+    })?;
+    Ok(epoch.saturating_add(tsc_duration(tsc().saturating_sub(start))))
+}
+
 fn clock_now(id: u64) -> KResult<Duration> {
     match id {
-        0 | 5 => SystemTime::now().duration_since(UNIX_EPOCH),
-        1 | 4 | 6 | 7 => Ok(tick_microsecond()),
+        0 | 5 => realtime(),
+        1 | 4 | 7 => Ok(monotonic()),
+        6 => Ok(Duration::from_millis(
+            (monotonic().as_millis() as u64 / 10) * 10,
+        )),
         _ => Err(Errno::EINVAL),
     }
 }
@@ -263,7 +257,7 @@ pub async fn sys_nanosleep(
     }
     let duration = Duration::new(ts.tv_sec, ts.tv_nsec as u32);
     let absolute = flags == 1;
-    let now = tick_microsecond();
+    let now = monotonic();
     let delay = if absolute {
         duration.saturating_sub(clock_now(clock)?)
     } else {
@@ -271,7 +265,7 @@ pub async fn sys_nanosleep(
     };
     let deadline = now.saturating_add(delay);
     loop {
-        let left = deadline.saturating_sub(tick_microsecond());
+        let left = deadline.saturating_sub(monotonic());
         if left.is_zero() {
             return Ok(0);
         }
@@ -299,7 +293,11 @@ pub async fn sys_reboot(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResu
         signal::{send_signal, SigInfo, Signal},
     };
     use alloc::vec::Vec;
-    if thread.parent.lock().process_id != INIT_PID {
+    let privileged = {
+        let p = thread.parent.lock();
+        p.process_id == INIT_PID && p.creds.root()
+    };
+    if !privileged {
         return Err(Errno::EPERM);
     }
     if args[0] as u32 != 0xfee1dead
@@ -370,3 +368,51 @@ pub fn sys_prlimit64(
 // To be implemented. These syscalls are sometimes needed by the application to perform timeout.
 dummy_impl!(sys_getitimer, Ok(0));
 dummy_impl!(sys_setitimer, Ok(0));
+
+/// Linux x86-64 itimerval is two (seconds, microseconds) pairs. alarm(2)
+/// shares the real timer with setitimer(2).
+pub fn sys_itimer(thread: &Thread, syscall: u64, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    use crate::process::alarm;
+    const SECOND: u64 = 1_000_000;
+    fn micros(sec: i64, us: i64) -> KResult<u64> {
+        if sec < 0 || !(0..SECOND as i64).contains(&us) {
+            return Err(Errno::EINVAL);
+        }
+        Ok((sec as u64)
+            .saturating_mul(SECOND)
+            .saturating_add(us as u64))
+    }
+    if syscall == super::SYS_ALARM {
+        let seconds = regs[0] as u32;
+        let (_, old) = alarm::exchange(&thread.parent, Some((0, seconds as u64 * SECOND)));
+        return Ok(old.div_ceil(SECOND) as usize);
+    }
+    if regs[0] as i32 != 0 {
+        return Err(Errno::EINVAL); // only ITIMER_REAL
+    }
+    let (new, output) = if syscall == super::SYS_GETITIMER {
+        (None, regs[1])
+    } else {
+        let timer = if regs[1] == 0 {
+            (0, 0)
+        } else {
+            let src = thread.vm.lock().get_slice::<[i64; 4]>(regs[1], 1)?;
+            let [a, b, c, d] = src[0];
+            (micros(a, b)?, micros(c, d)?)
+        };
+        (Some(timer), regs[2])
+    };
+    if output == 0 && new.is_some() {
+        alarm::exchange(&thread.parent, new);
+    } else {
+        let dst = thread.vm.lock().get_mut_slice::<[u64; 4]>(output, 1)?;
+        let (interval, left) = alarm::exchange(&thread.parent, new);
+        dst[0] = [
+            interval / SECOND,
+            interval % SECOND,
+            left / SECOND,
+            left % SECOND,
+        ];
+    }
+    Ok(0)
+}

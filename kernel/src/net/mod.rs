@@ -24,14 +24,17 @@ use crate::{
     sys::SocketOptions,
 };
 
-#[cfg(feature = "raw_socket")]
+pub(crate) mod arp;
+#[cfg(any(feature = "raw_socket", test))]
+mod echo;
+#[cfg(any(feature = "raw_socket", test))]
 mod raw;
 
 pub mod tcp;
 pub mod udp;
 pub mod unix;
 
-#[cfg(feature = "raw_socket")]
+#[cfg(any(feature = "raw_socket", test))]
 pub use raw::*;
 
 pub use tcp::*;
@@ -47,6 +50,21 @@ lazy_static! {
 pub const RECVBUF_LEN: usize = 4096;
 pub const SENDBUF_LEN: usize = 4096;
 pub const IPV4_HDR_LEN: usize = 20;
+pub const IP_MTU: usize = 1500;
+
+fn socket_timeout(value: &[u8]) -> KResult<Option<Duration>> {
+    if value.len() != 16 {
+        return Err(Errno::EINVAL);
+    }
+    let sec = i64::from_ne_bytes(value[..8].try_into().unwrap());
+    let us = i64::from_ne_bytes(value[8..].try_into().unwrap());
+    if sec < 0 || !(0..1_000_000).contains(&us) {
+        return Err(Errno::EINVAL);
+    }
+    let t = Duration::new(sec as u64, us as u32 * 1000);
+    Ok((!t.is_zero()).then_some(t))
+}
+
 /// Called from the scheduler, outside interrupt handlers and socket locks.
 pub fn service_io() {
     for driver in NETWORK_DRIVERS.read().iter() {

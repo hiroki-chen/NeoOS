@@ -19,7 +19,7 @@ use crate::{
     memory::KernelFrameAllocator,
     mm::{
         callback::{FileArenaCallback, INodeWrapper},
-        Arena, ArenaFlags, ArenaType,
+        Arena, ArenaType,
     },
     net::Socket,
     process::thread::{current, Thread},
@@ -185,7 +185,15 @@ impl File {
         if self.ty == FileType::PIPE {
             return Err(Errno::ENODEV);
         }
-        if self.inode.metadata().unwrap().type_ != rcore_fs::vfs::FileType::File {
+        let options = self.file_option.read().open_option;
+        let prot = crate::sys::Prot::from_bits_truncate(area.prot as u64);
+        if !options.contains(FileOpenOption::READ)
+            || (area.flags as u64 & crate::sys::MAP_SHARED != 0
+                && prot.contains(crate::sys::Prot::PROT_WRITE)
+                && !options.contains(FileOpenOption::WRITE))
+            || self.inode.metadata().map_err(fserror_to_kerror)?.type_
+                != rcore_fs::vfs::FileType::File
+        {
             return Err(Errno::EACCES);
         }
 
@@ -193,12 +201,7 @@ impl File {
         let mut vm = thread.vm.lock();
         vm.add(Arena {
             range: area.start_vaddr as u64..area.end_vaddr as u64,
-            flags: ArenaFlags {
-                writable: true,
-                user_accessible: true,
-                non_executable: false,
-                mmio: 0,
-            },
+            flags: prot.into(),
             callback: Box::new(FileArenaCallback {
                 file: INodeWrapper(self.inode.clone()),
                 mem_start: area.start_vaddr as _,
@@ -394,16 +397,6 @@ impl File {
 
     pub fn inode(&self) -> Arc<dyn INode> {
         self.inode.clone()
-    }
-
-    pub fn lookup_with_symlink(
-        &self,
-        path: &str,
-        maximum_follow: usize,
-    ) -> KResult<Arc<dyn INode>> {
-        self.inode
-            .lookup_follow(path, maximum_follow)
-            .map_err(fserror_to_kerror)
     }
 
     pub fn poll(&self) -> KResult<PollStatus> {

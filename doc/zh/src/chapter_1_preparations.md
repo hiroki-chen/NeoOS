@@ -83,6 +83,10 @@ cargo krun --release
 
 `cargo krun` 和 `cargo kdebug` 每次都会编译内核，默认复用 `test/disk.img`。只有找不到镜像时才会新建。加上 `--reuse-disk` 后，如果找不到镜像就会报错。使用 SFS 时可以指定 `--fs sfs --disk sfs.img`，与 APFS 分开保存。
 
+首次启动时，控制台会要求设置并确认 root 密码。看到 `NeoOS login:` 后，输入 `root` 和刚才的密码。已有密码的磁盘沿用原有账户。输入密码时终端不会回显。退出最外层 shell 会回到登录界面。
+
+如果希望日常用普通用户登录，在虚拟机的 root shell 中运行 `passwd neo`。需要允许 `neo` 执行任意 root 命令时，再运行 `addgroup neo sudo`。输入 `exit` 退出后用 `neo` 登录。`sudo` 验证当前用户的密码，`su root` 验证 root 密码。
+
 **`cargo x image` 会替换目标镜像，清掉其中的修改。** 需要新版示例程序时，可以用 `cargo krun --release --disk samples-v2.img` 新建另一块磁盘。以后使用同一个工作目录和镜像名就能继续上次的工作。备份前请先退出 QEMU，再复制整个 QCOW2 文件。`disk.img.backup` 只包含初始内容。
 
 默认 APFS 镜像在末尾预留 1 GiB 存放重做日志。旧版 Linux xtask 镜像如果带有 `NEOTAR01` 启动归档且归档后恰好预留 1 GiB，也能直接复用。升级前建议在 QEMU 停止后备份当前 `disk.img`，首次原生提交后旧内核无法回放新版日志。

@@ -82,12 +82,23 @@ pub fn sys_socket(
         AF_UNIX => return Err(Errno::EAFNOSUPPORT),
         AF_INET => match socket_type {
             SocketType::SockStream => Box::new(TcpStream::new()),
+            SocketType::SockDgram if protocol == IpProto::IpprotoIcmp as u64 => {
+                Box::new(RawSocket::echo(false)?)
+            }
             SocketType::SockDgram => Box::new(UdpStream::new()),
+            // BusyBox uses the raw ABI even for an ordinary ping. Give
+            // unprivileged callers only the filtered echo endpoint.
+            SocketType::SockRaw if !thread.parent.lock().creds.root() => {
+                if protocol != IpProto::IpprotoIcmp as u64 {
+                    return Err(Errno::EPERM);
+                }
+                Box::new(RawSocket::echo(true)?)
+            }
             SocketType::SockRaw => Box::new(RawSocket::new(IpProtocol::from(ipproto_type as u8))),
             SocketType::Unknown => return Err(Errno::EINVAL),
         },
 
-        _ => return Err(Errno::EINVAL), // unsupported.
+        _ => return Err(Errno::EAFNOSUPPORT),
     };
 
     socket.set_cloexec(ty & 0x80000 != 0);
@@ -125,6 +136,9 @@ pub async fn sys_connect(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -
 pub fn sys_bind(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
     let addr = address(thread, r[1], r[2])?;
     let mut proc = thread.parent.lock();
+    if (1..1024).contains(&addr.port()) && !proc.creds.root() {
+        return Err(Errno::EACCES);
+    }
     let FileObject::Socket(s) = proc.get_fd(r[0])? else {
         return Err(Errno::ENOTSOCK);
     };
@@ -190,6 +204,12 @@ pub fn sys_setsockopt(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> K
     let FileObject::Socket(s) = proc.get_fd(r[0])? else {
         return Err(Errno::ENOTSOCK);
     };
+    if (r[1], r[2]) == (0, 2) {
+        // IPPROTO_IP, IP_TTL
+        if let Some(raw) = s.as_any_mut().downcast_mut::<RawSocket>() {
+            return raw.set_ttl(&value).map(|_| 0);
+        }
+    }
     s.setsockopt(SocketOptions::from(r[2]), value).map(|_| 0)
 }
 

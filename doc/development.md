@@ -6,11 +6,12 @@ from the repository root. `cargo x` is an alias for `cargo xtask`.
 ## Build and boot
 
 The [toolchain file](../rust-toolchain.toml) pins the compiler and targets.
-Rustup, a native compiler and linker, and NASM are enough to build the
-loader, kernel and embedded init. The disk image also needs musl, BusyBox
-and filesystem tools. Use `cargo x setup --dry-run` to inspect the planned
-install commands. On macOS, setup uses Homebrew and image creation uses
-`hdiutil`. Apple Silicon is untested.
+Building the loader and kernel requires rustup, a native compiler and linker,
+NASM and an x86-64 musl C compiler for the embedded account tools. Creating
+a disk image also requires BusyBox and filesystem tools. Use
+`cargo x setup --dry-run` to inspect the planned install commands. On macOS,
+setup uses Homebrew and image creation uses `hdiutil`. Apple Silicon is
+untested.
 
 | Task | Command |
 | --- | --- |
@@ -58,17 +59,94 @@ rebuild. To boot a different executable from disk, set `first_proc` and
 
 On each boot, init installs any missing BusyBox applets on uninitialized
 images and runs `/etc/init.d/rcS` with BusyBox ash if the file exists. The
-script runs once, before the interactive shell starts. Put long-running
+script runs once as root, before login. Put long-running
 services in the background or the console will wait for them to exit.
 Older disks may need `mkdir -p /etc/init.d` before creating the script.
 
-* `exit` or Ctrl+D in the top-level shell starts a fresh shell. Init restores
-  the terminal settings and reaps orphaned processes.
+* `exit` or Ctrl+D in the top-level shell logs out. Init restores terminal
+  settings, restarts the login prompt and reaps orphaned processes.
 * Use `poweroff` or `halt` for a clean QEMU shutdown and `reboot` to restart
   the guest. These BusyBox commands signal PID 1, which asks the kernel to
   stop other processes and sync the filesystems before the power transition.
   The power controls target QEMU PC and Q35. Ctrl+] then x exits QEMU
   directly and skips guest shutdown.
+
+## Users and groups
+
+The console requires a username and password at every boot. On a new disk
+or a stock older image without a password database, the first person at the
+console sets the root password. Keep the console private during this step.
+Enter the password twice, then enter `root` at `NeoOS login:` and sign in
+with the new password. Password entry is hidden. An existing shadow file
+disables first-time setup, including when accounts are locked. Keep at least
+one working administrator account.
+
+The default unprivileged user `neo` has UID 1000, primary group `neo` (GID
+1000), supplementary group `users` (GID 100) and a private home at
+`/home/neo`. Root can use `su - neo` without assigning a password. To log in
+as `neo` directly, set a password first.
+
+### Enable sudo and su
+
+Boot the updated kernel with `cargo krun --release --reuse-disk` to keep
+your files. Init installs `/bin/sudo`, `/bin/su` and `/bin/passwd` if absent
+or linked directly to BusyBox. It leaves custom programs alone and creates
+an empty `sudo` group if needed. Use `su` directly. The old `busybox su`
+applet still requires a set-user-ID BusyBox.
+
+From the guest root shell, set a password for `neo`, grant full root
+command access and log out.
+
+```sh
+passwd neo
+addgroup neo sudo
+exit
+```
+
+Log in as `neo`. Run `sudo whoami` and enter **neo's password**. It should
+print `root`. The next `whoami` should print `neo`. Run `su root` with
+**root's password** and type `exit` to return. `su - USER` starts a login
+shell in the target home directory. Root can switch accounts without a password.
+
+* `sudo COMMAND` and `sudo -s` check the caller's current membership in
+  `/etc/group` and prompt on the controlling terminal each time. `sudo -n`
+  fails if authentication is needed. There is no sudoers file or cache.
+* As root, run `delgroup neo sudo` to revoke future sudo access. Use
+  `passwd -l neo` to discard the password hash and lock password access.
+  Only root can set passwords. The mode-0600 `/etc/shadow` file stores
+  SHA-512-crypt hashes with fresh random salts.
+* The kernel ignores set-user-ID and set-group-ID bits on disk. Only
+  the embedded, immutable `/sys/neoos/sudo` program starts with effective
+  UID 0 and the caller's real UID. Copying it to disk grants no privileges.
+  Commands run with a fixed environment and only the standard descriptors.
+
+### Shared directories
+
+Run these commands as root to create a shared directory. Each `su` starts
+a fresh session with the group list from `/etc/group`. Existing processes
+keep their current group list.
+
+```sh
+addgroup dev
+addgroup neo dev
+mkdir /home/shared
+chgrp dev /home/shared
+chmod 2770 /home/shared
+su - neo -c 'id; umask 002; echo hello > /home/shared/message'
+ls -l /home/shared/message
+```
+
+Files created in this directory inherit group `dev`. Use
+`adduser -D -s /bin/ash guest` to create another local account. Run
+account management commands one at a time because advisory record locks
+are not implemented.
+
+To upgrade an existing disk, run `cargo krun --release --reuse-disk`.
+On first boot, init upgrades the original account templates and prepares
+the home directories and sticky `/tmp`. It preserves customized account
+databases apart from adding the sudo group. On a customized disk, create
+the desired accounts yourself. Existing images keep their sample binaries.
+Use a fresh image to get the new `/bin/credentials_test` program.
 
 ## Pseudoterminals and local IPC
 
@@ -92,10 +170,52 @@ time. The kernel accounts for reaped descendants once. Each process has
 one thread, so process and thread CPU clocks currently agree. Resource
 counters other than CPU time are returned as zero.
 
+`alarm`, `getitimer` and `setitimer` share one `ITIMER_REAL` timer per process.
+The scheduler delivers `SIGALRM` on expiry and coalesces missed periods.
+The virtual and profiling interval timers are unsupported.
+
 ## Networking
 
 Linux defaults to QEMU user networking. The guest uses `192.168.179.233`
-and the host gateway is `192.168.179.1`. For the TCP regression test, run
+and the host gateway is `192.168.179.1`. QEMU forwards DNS queries through
+`192.168.179.3`. New Linux user-network images use this resolver by default.
+On existing disks, init creates `/etc/resolv.conf` only when missing. If the
+file already exists, check its contents before changing it. TAP users should
+configure a resolver reachable from their own network.
+
+When the guest needs the MAC address of either the QEMU resolver or the
+gateway, it sends ARP requests for both. This keeps the first packet after
+a DNS lookup from waiting for smoltcp's one-second ARP rate limit. The guest
+learns both MAC addresses from replies. TAP runs skip the extra request.
+
+To check the guest interface, DNS, and outbound HTTP, boot with
+`cargo krun --release` and run these commands in the guest.
+
+```sh
+ifconfig
+cat /etc/resolv.conf
+nslookup example.com
+wget -O /dev/null http://example.com/
+cat /proc/net/dev
+```
+
+Run `ping -c 3 192.168.179.1` as `neo` to test the gateway. Ordinary users
+can send IPv4 echo requests and receive matching replies. Other raw sockets
+require root. External ping also depends on the host allowing QEMU to open
+ICMP echo sockets. Guest sudo cannot change host permissions.
+
+[QEMU user networking](https://www.qemu.org/docs/master/system/devices/net.html)
+proxies ICMP. In our tests the virtual NIC received replies with TTL 255
+even when the host saw a different TTL. Use the host or a routed TAP network
+for hop counts. On Linux with KVM, xtask batches guest traffic to the user
+network backend every 2 ms to avoid long pauses before QEMU polls new
+ICMP sockets. TAP, offline and software emulation runs skip the filter.
+
+The guest supports IPv4. The read-only interface queries report the current
+address, mask, hardware address, link status and traffic counters. With
+`--no-net`, `/proc/net/dev` contains only the two header lines.
+
+For the TCP regression test, run
 `cargo krun --release --forward 18080:8080`, start `/bin/tcp` in the guest
 and send `printf ping | nc -w 3 127.0.0.1 18080` from the host. Expect
 `pong`. Choose an unused host port if QEMU rejects the forwarding rule.

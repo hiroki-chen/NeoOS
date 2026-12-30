@@ -28,6 +28,30 @@ fn mounts() -> String {
     super::MOUNTS.get().cloned().unwrap_or_default()
 }
 
+fn net_dev() -> String {
+    use core::fmt::Write;
+    let mut text = String::from(
+        "Inter-|   Receive                                                |  Transmit\n\
+         \x20face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+    );
+    for dev in crate::drivers::NETWORK_DRIVERS.read().iter() {
+        let s = dev.statistics();
+        let _ = writeln!(
+            text,
+            "{:>6}: {} {} {} {} 0 0 0 0 {} {} 0 {} 0 0 0 0",
+            dev.name(),
+            s.rx_bytes,
+            s.rx_packets,
+            s.rx_errors,
+            s.rx_dropped,
+            s.tx_bytes,
+            s.tx_packets,
+            s.tx_dropped
+        );
+    }
+    text
+}
+
 pub mod maps;
 mod meminfo;
 pub mod selfdir;
@@ -56,6 +80,14 @@ impl ProcFileSystem {
 
     fn sysfs() -> Arc<Self> {
         let fs = Self::empty(SYS_ID);
+        use crate::process::Embedded;
+        let neoos = fs.mount_point.child("neoos", None);
+        for (name, program) in [("sudo", Embedded::Auth), ("launcher", Embedded::Launcher)] {
+            neoos
+                .children
+                .write()
+                .insert(name.into(), Entry::Node(Arc::new(program)));
+        }
         let cpus = crate::arch::cpu::CPU_NUM.get().copied().unwrap_or(1);
         let cpu = fs
             .mount_point
@@ -80,6 +112,9 @@ impl ProcFileSystem {
         let fs = Self::empty(PROC_ID);
         fs.mount_point.generated_file("mounts", mounts);
         fs.mount_point.generated_file("meminfo", meminfo::render);
+        fs.mount_point
+            .child("net", None)
+            .generated_file("dev", net_dev);
         // Add the self directory.
         fs.mount_point.children.write().insert(
             "self".into(),
@@ -93,7 +128,11 @@ impl ProcFileSystem {
     }
 
     /// Inserts a new device inode. Should be called when a new process is created.
-    pub fn add_new(&self, pid: u64) {
+    pub fn add_new(
+        &self,
+        pid: u64,
+        process: Weak<crate::sync::mutex::SpinLockNoInterrupt<crate::process::Process>>,
+    ) {
         let pid_dir = ProcInode::new(Some(&self.mount_point), None);
         pid_dir.generated_file("mounts", mounts);
 
@@ -102,7 +141,7 @@ impl ProcFileSystem {
         children.insert(
             "maps".into(),
             Entry::Node(Arc::new(Maps::new(
-                pid,
+                process,
                 INODE_COUNT.fetch_add(0x1, Ordering::SeqCst),
             ))),
         );

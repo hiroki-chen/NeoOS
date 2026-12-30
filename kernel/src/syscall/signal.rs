@@ -7,7 +7,7 @@ use crate::{
         search_by_group_id, search_by_id, search_by_thread,
         thread::{Thread, ThreadContext},
     },
-    signal::{ignored, send_signal, SigAction, SigInfo, SigSet, Signal},
+    signal::{ignored, send_signal_locked, SigAction, SigInfo, SigSet, Signal},
     sys::{SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK},
 };
 
@@ -68,40 +68,82 @@ pub fn sys_rt_sigreturn(
     Ok(ctx.get_user_context().regs.rax as usize)
 }
 
-/// The kill() system call can be used to send any signal to any process group or process.
-pub fn sys_kill(
-    thread: &Arc<Thread>,
-    _ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<usize> {
-    let pid = syscall_registers[0] as i32;
-    let sig = syscall_registers[1];
+/// Check sender real/effective IDs against the target real/saved IDs.
+/// SIGCONT additionally permits peers in the same login session.
+fn signal_target(
+    sender: &crate::process::credentials::Ids,
+    session: u64,
+    target: &mut crate::process::Process,
+    tid: i64,
+    info: &SigInfo,
+) -> KResult<()> {
+    let uid = target.creds.uid;
+    if sender.effective != 0
+        && ![uid.real, uid.saved].contains(&sender.real)
+        && ![uid.real, uid.saved].contains(&sender.effective)
+        && !(info.signo == Signal::SIGCONT as i32 && target.session.id == session)
+    {
+        return Err(Errno::EPERM);
+    }
+    if info.signo != 0 {
+        send_signal_locked(target, tid, info.clone());
+    }
+    Ok(())
+}
+
+pub fn sys_kill(thread: &Thread, args: [u64; SYSCALL_REGS_NUM], syscall: u64) -> KResult<usize> {
+    let pid = args[0] as i32;
+    let sig = if syscall == super::SYS_TGKILL {
+        args[2]
+    } else {
+        args[1]
+    };
     if sig > 64 {
         return Err(Errno::EINVAL);
     }
-    let mut siginfo = SigInfo::new(sig as i32, 0);
-    siginfo.sifields.pid = thread.parent.lock().process_id as i32;
-    if pid > 0 {
-        let target = search_by_id(pid as u64)?;
-        if sig != 0 {
-            send_signal(target, -1, siginfo);
+    let caller = thread.parent.lock();
+    let uid = caller.creds.uid;
+    let session = caller.session.id;
+    let group = caller.process_group_id;
+    let mut info = SigInfo::new(sig as i32, if syscall == super::SYS_KILL { 0 } else { -6 }); // SI_TKILL
+    info.sifields.pid = caller.process_id as i32;
+    info.sifields.uid = uid.real;
+    drop(caller);
+    if syscall != super::SYS_KILL {
+        let tid = if syscall == super::SYS_TGKILL {
+            args[1] as i32
+        } else {
+            pid
+        };
+        if tid <= 0 || pid <= 0 {
+            return Err(Errno::EINVAL);
         }
+        let target = search_by_thread(tid as u64)?;
+        let mut target = target.lock();
+        if syscall == super::SYS_TGKILL && target.process_id != pid as u64 {
+            return Err(Errno::ESRCH);
+        }
+        signal_target(&uid, session, &mut target, tid as i64, &info)?;
+    } else if pid > 0 {
+        let target = search_by_id(pid as u64)?;
+        signal_target(&uid, session, &mut target.lock(), -1, &info)?;
     } else if pid == -1 {
         return Err(Errno::ENOSYS);
     } else {
-        let group = if pid == 0 {
-            thread.parent.lock().process_group_id
+        let targets = search_by_group_id(if pid == 0 {
+            group
         } else {
             pid.unsigned_abs() as u64
-        };
-        let targets = search_by_group_id(group);
+        });
         if targets.is_empty() {
             return Err(Errno::ESRCH);
         }
-        if sig != 0 {
-            for target in targets {
-                send_signal(target, -1, siginfo.clone());
-            }
+        let mut delivered = false;
+        for target in targets {
+            delivered |= signal_target(&uid, session, &mut target.lock(), -1, &info).is_ok();
+        }
+        if !delivered {
+            return Err(Errno::EPERM);
         }
     }
     Ok(0)
@@ -156,28 +198,4 @@ pub async fn sys_rt_sigsuspend(thread: &Thread, set: u64, size: u64) -> KResult<
         inner.sigmask = mask.blockable();
     }
     core::future::pending().await
-}
-
-/// tkill() sends a signal to a specific thread.
-pub fn sys_tkill(
-    thread: &Arc<Thread>,
-    _ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<usize> {
-    let tid = syscall_registers[0];
-    let sig = syscall_registers[1];
-
-    if sig > 64 {
-        return Err(Errno::EINVAL);
-    }
-    let target = search_by_thread(tid)?;
-    if sig == 0 {
-        return Ok(0);
-    }
-
-    const SI_TKILL: i32 = -6;
-    let mut info = SigInfo::new(sig as i32, SI_TKILL);
-    info.sifields.pid = thread.parent.lock().process_id as i32;
-    send_signal(target, tid as i64, info);
-    Ok(0)
 }

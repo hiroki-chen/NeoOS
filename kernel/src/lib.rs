@@ -93,6 +93,7 @@ pub fn cpu_idle() -> ! {
         if cpu_id() == BSP_ID.get().copied().unwrap_or(0) as usize {
             fs::devfs::tty::TTY.service();
             net::service_io();
+            process::alarm::service();
             process::scheduler::notify_waiters();
         }
         FIFO_SCHEDULER.start_schedule();

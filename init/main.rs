@@ -25,16 +25,12 @@ const SIGUSR2: usize = 12;
 const SIGTERM: usize = 15;
 const SIGTTOU: usize = 22;
 
-// The flag lives on the persistent disk. Run the optional startup script
-// in its own shell so its redirections, cwd and exit status stay local.
-const STARTUP: &CStr = c"if [ ! -e /bin/.busybox-installed ]; then
-    /busybox --install /bin && : > /bin/.busybox-installed
-    /busybox sync
-fi
-if [ -f /etc/init.d/rcS ]; then
-    /busybox ash /etc/init.d/rcS
-fi
-exec /busybox ash -i";
+// Keep startup available even on images made by previous releases.
+macro_rules! embedded {
+    ($path:literal) => {
+        CStr::from_bytes_with_nul(concat!(include_str!($path), "\0").as_bytes()).unwrap()
+    };
+}
 
 fn syscall(n: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
     let ret: isize;
@@ -111,23 +107,43 @@ fn set_mask(mask: u64) {
 }
 
 fn launch(envp: usize, first: bool) -> ! {
-    // Take the foreground in the child before ash can check job control.
+    // Take the foreground in the child before reading from the terminal.
     const TIOCSPGRP: usize = 0x5410;
     let pid = syscall(SYS_GETPID, 0, 0, 0, 0) as i32;
     if syscall(SYS_SETPGID, 0, 0, 0, 0) == 0
         && syscall(SYS_IOCTL, 0, TIOCSPGRP, &pid as *const _ as usize, 0) == 0
     {
         set_mask(0);
-        let app = c"/busybox".as_ptr();
         let null = core::ptr::null();
-        let argv = if first {
-            [app, c"ash".as_ptr(), c"-c".as_ptr(), STARTUP.as_ptr(), null]
+        if first {
+            let app = c"/busybox".as_ptr();
+            let argv = [
+                app,
+                c"ash".as_ptr(),
+                c"-c".as_ptr(),
+                embedded!("startup.sh").as_ptr(),
+                c"init".as_ptr(),
+                embedded!("passwd").as_ptr(),
+                embedded!("group").as_ptr(),
+                null,
+            ];
+            syscall(SYS_EXECVE, app as usize, argv.as_ptr() as usize, envp, 0);
+            log("init: cannot launch startup script\n");
         } else {
-            [app, c"ash".as_ptr(), c"-i".as_ptr(), null, null]
-        };
-        syscall(SYS_EXECVE, app as usize, argv.as_ptr() as usize, envp, 0);
+            // Always authenticate, including after a failed or interrupted
+            // login. Never fall back to spawning an interactive root shell.
+            let app = c"/sys/neoos/sudo";
+            let argv = [c"login".as_ptr(), null];
+            syscall(
+                SYS_EXECVE,
+                app.as_ptr() as usize,
+                argv.as_ptr() as usize,
+                envp,
+                0,
+            );
+            log("init: cannot launch console login\n");
+        }
     }
-    log("init: cannot launch /busybox ash\n");
     syscall(SYS_EXIT, 127, 0, 0, 0);
     loop {
         delay();
@@ -145,22 +161,22 @@ unsafe extern "C" fn init(stack: *const usize) -> ! {
     let saved = syscall(SYS_IOCTL, 0, TCGETS, tty.as_mut_ptr() as usize, 0) == 0;
     let mut first = true;
     loop {
-        let shell = syscall(SYS_FORK, 0, 0, 0, 0);
-        if shell == 0 {
+        let child = syscall(SYS_FORK, 0, 0, 0, 0);
+        if child == 0 {
             launch(envp, first);
         }
-        if shell < 0 {
+        if child < 0 {
             log("init: fork failed, retrying\n");
             delay();
             continue;
         }
-        // Also reap adopted children. Only the console shell is restarted.
+        // Also reap adopted children. Only console login is restarted.
         let mut status = 0i32;
         loop {
             let pid = syscall(SYS_WAIT4, usize::MAX, &mut status as *mut _ as usize, 0, 0);
             const EINTR: isize = -4;
             const ECHILD: isize = -10;
-            if pid == shell || pid == ECHILD {
+            if pid == child || pid == ECHILD {
                 break;
             }
             if pid < 0 && pid != EINTR {
@@ -172,7 +188,6 @@ unsafe extern "C" fn init(stack: *const usize) -> ! {
         if saved {
             syscall(SYS_IOCTL, 0, TCSETSF, tty.as_ptr() as usize, 0);
         }
-        log("init: restarting ash\n");
         if status != 0 {
             delay();
         }

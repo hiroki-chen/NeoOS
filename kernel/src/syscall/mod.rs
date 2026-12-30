@@ -15,6 +15,7 @@ use crate::{
 
 mod fs;
 mod id;
+mod interface;
 mod mem;
 mod net;
 mod others;
@@ -355,6 +356,7 @@ pub const SYS_MEMFD_CREATE: u64 = 319;
 pub const SYS_KEXEC_FILE_LOAD: u64 = 320;
 pub const SYS_BPF: u64 = 321;
 pub const SYS_EXECVEAT: u64 = 322;
+pub const SYS_FACCESSAT2: u64 = 439;
 
 /// Users can hook this function to do something they want to do (mostly for debugging).
 #[linkage = "weak"]
@@ -563,16 +565,21 @@ async fn do_handle_syscall(
             crate::fs::AT_FDCWD as _,
             syscall_registers[0],
             syscall_registers[1],
+            0,
         ),
-        SYS_FACCESSAT => sys_accessat(
+        SYS_FACCESSAT | SYS_FACCESSAT2 => sys_accessat(
             thread,
             syscall_registers[0],
             syscall_registers[1],
             syscall_registers[2],
+            if syscall_number == SYS_FACCESSAT2 {
+                syscall_registers[3]
+            } else {
+                0
+            },
         ),
-        SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_LCHOWN | SYS_FCHOWN => {
-            sys_setattr(thread, syscall_number, syscall_registers)
-        }
+        SYS_CHMOD | SYS_FCHMOD | SYS_FCHMODAT | SYS_CHOWN | SYS_LCHOWN | SYS_FCHOWN
+        | SYS_FCHOWNAT => sys_setattr(thread, syscall_number, syscall_registers),
         SYS_UMASK => {
             let mode = syscall_registers[0] as u32 & 0o777;
             Ok(core::mem::replace(&mut thread.parent.lock().umask, mode) as usize)
@@ -608,16 +615,16 @@ async fn do_handle_syscall(
             sys_rt_sigsuspend(thread, syscall_registers[0], syscall_registers[1]).await
         }
         SYS_PAUSE => core::future::pending().await,
-        SYS_KILL => sys_kill(thread, ctx, syscall_registers),
-        SYS_TKILL => sys_tkill(thread, ctx, syscall_registers),
+        SYS_KILL | SYS_TKILL | SYS_TGKILL => sys_kill(thread, syscall_registers, syscall_number),
         SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(thread, ctx, syscall_registers),
         SYS_RT_SIGACTION => sys_rt_sigaction(thread, ctx, syscall_registers),
         SYS_RT_SIGRETURN => sys_rt_sigreturn(thread, ctx, syscall_registers),
 
-        SYS_GETEUID => sys_geteuid(thread, ctx, syscall_registers),
-        SYS_GETUID => sys_getuid(thread, ctx, syscall_registers),
-        SYS_GETEGID => sys_getegid(thread, ctx, syscall_registers),
-        SYS_GETGID => sys_getgid(thread, ctx, syscall_registers),
+        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID | SYS_SETUID | SYS_SETGID
+        | SYS_SETREUID | SYS_SETREGID | SYS_SETRESUID | SYS_SETRESGID | SYS_GETRESUID
+        | SYS_GETRESGID | SYS_GETGROUPS | SYS_SETGROUPS => {
+            sys_identity(thread, syscall_number, syscall_registers)
+        }
 
         SYS_GETPPID => sys_getppid(thread, ctx, syscall_registers),
         SYS_SETSID => sys_setsid(thread),
@@ -643,7 +650,9 @@ async fn do_handle_syscall(
         SYS_TIMES => sys_times(thread, syscall_registers[0]),
         SYS_GETTIMEOFDAY => sys_gettimeofday(thread, ctx, syscall_registers),
         SYS_TIME => sys_time(thread, ctx, syscall_registers),
-        SYS_GETGROUPS => sys_getgroups(thread, ctx, syscall_registers),
+        SYS_ALARM | SYS_GETITIMER | SYS_SETITIMER => {
+            sys_itimer(thread, syscall_number, syscall_registers)
+        }
         SYS_UNAME => sys_uname(thread, ctx, syscall_registers),
         SYS_SYSINFO => sys_sysinfo(thread, syscall_registers[0]),
         SYS_NANOSLEEP => {
@@ -680,7 +689,7 @@ async fn do_handle_syscall(
         SYS_SHUTDOWN => sys_shutdown(thread, ctx, syscall_registers),
 
         _ => {
-            kerror!("unrecognized syscall number {:#x}", syscall_number);
+            kdebug!("unrecognized syscall number {:#x}", syscall_number);
             Err(Errno::ENOSYS)
         }
     }

@@ -12,13 +12,13 @@ use smoltcp::{
     wire::{IpProtocol, IpVersion, Ipv4Address, Ipv4Packet},
 };
 
-use crate::drivers::NETWORK_DRIVERS;
-#[allow(unused_imports)]
+use super::echo::Echo;
+use crate::{drivers::NETWORK_DRIVERS, sync::mutex::SpinLock as Mutex};
 use crate::{
-    drivers::intel_e1000::{IP_CIDR_HOST, IP_CIDR_TAP},
     error::{Errno, KResult},
     sys::SocketOptions,
 };
+use rcore_fs::vfs::PollStatus;
 
 use super::{
     Shutdown, Socket as SocketTrait, SocketType, SocketWrapper, IPV4_HDR_LEN, RECVBUF_LEN,
@@ -38,6 +38,11 @@ pub struct RawSocket {
     socket_options: BTreeMap<SocketOptions, Vec<u8>>,
     /// protocol type.
     protocol: IpProtocol,
+    echo: Option<Arc<Mutex<Echo>>>,
+    nonblocking: Arc<core::sync::atomic::AtomicBool>,
+    cloexec: bool,
+    ttl: u8,
+    timeout: Option<Duration>,
 }
 
 impl RawSocket {
@@ -46,8 +51,8 @@ impl RawSocket {
         let socket = Socket::new(
             IpVersion::Ipv4,
             protocol_type,
-            PacketBuffer::new(vec![PacketMetadata::EMPTY; 1024], vec![0u8; RECVBUF_LEN]),
-            PacketBuffer::new(vec![PacketMetadata::EMPTY; 1024], vec![0u8; SENDBUF_LEN]),
+            PacketBuffer::new(vec![PacketMetadata::EMPTY; 64], vec![0u8; RECVBUF_LEN]),
+            PacketBuffer::new(vec![PacketMetadata::EMPTY; 64], vec![0u8; SENDBUF_LEN]),
         );
 
         Self {
@@ -56,7 +61,27 @@ impl RawSocket {
             addr: None,
             socket_options: BTreeMap::new(),
             protocol: protocol_type,
+            echo: None,
+            nonblocking: Default::default(),
+            cloexec: false,
+            ttl: 64,
+            timeout: None,
         }
+    }
+
+    pub fn echo(with_header: bool) -> KResult<Self> {
+        let mut socket = Self::new(IpProtocol::Icmp);
+        socket.echo = Some(Arc::new(Mutex::new(Echo::new(with_header)?)));
+        Ok(socket)
+    }
+
+    pub fn set_ttl(&mut self, value: &[u8]) -> KResult<()> {
+        let ttl = i32::from_ne_bytes(value.try_into().map_err(|_| Errno::EINVAL)?);
+        if !(1..=255).contains(&ttl) {
+            return Err(Errno::EINVAL);
+        }
+        self.ttl = ttl as u8;
+        Ok(())
     }
 
     /// Constructs a packet according to `protocol`.
@@ -70,6 +95,7 @@ impl RawSocket {
         packet.set_dst_addr(dst);
         packet.set_version(4);
         packet.set_header_len(IPV4_HDR_LEN as _);
+        packet.set_hop_limit(self.ttl);
         packet.set_total_len((IPV4_HDR_LEN + data.len()) as _);
         packet.payload_mut().copy_from_slice(data);
         packet.fill_checksum();
@@ -79,10 +105,37 @@ impl RawSocket {
 }
 
 impl SocketTrait for RawSocket {
+    fn poll(&self) -> KResult<PollStatus> {
+        let mut set = SOCKET_SET.lock();
+        let socket = set.get_mut::<Socket>(self.socket.0);
+        let read = match &self.echo {
+            Some(echo) => echo.lock().ready(socket).is_some(),
+            None => socket.can_recv(),
+        };
+        Ok(PollStatus {
+            read,
+            write: socket.can_send(),
+            error: false,
+        })
+    }
+
+    fn cloexec(&self) -> bool {
+        self.cloexec
+    }
+    fn set_cloexec(&mut self, enabled: bool) {
+        self.cloexec = enabled;
+    }
+    fn nonblocking(&self) -> bool {
+        self.nonblocking.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
         let mut socket_set = SOCKET_SET.lock();
         let socket = socket_set.get_mut::<Socket>(self.socket.0);
 
+        if let Some(echo) = &self.echo {
+            return echo.lock().recv(socket, buf);
+        }
         if let Ok(read_len) = socket.recv_slice(buf) {
             // Construct the remote socket address.
             let packet = Ipv4Packet::new_checked(buf.to_vec()).map_err(|_| Errno::EINVAL)?;
@@ -92,19 +145,38 @@ impl SocketTrait for RawSocket {
 
             Ok((read_len, Some(addr)))
         } else {
-            Ok((0, None))
+            Err(Errno::EAGAIN)
         }
     }
 
     fn write(&self, buf: &[u8], dst: Option<SocketAddr>) -> KResult<usize> {
+        if buf.len() > super::IP_MTU {
+            return Err(Errno::EMSGSIZE);
+        }
+        if let Some(echo) = &self.echo {
+            if buf.len() > super::IP_MTU - IPV4_HDR_LEN {
+                return Err(Errno::EMSGSIZE);
+            }
+            let Some(SocketAddr::V4(to)) = dst else {
+                return Err(Errno::EDESTADDRREQ);
+            };
+            let dest = Ipv4Address(to.ip().octets());
+            let interface = Echo::interface()?;
+            if !dest.is_unicast() || interface.broadcast() == Some(dest) {
+                return Err(Errno::EACCES);
+            }
+            let mut packet = self.make_packet(interface.address(), dest, buf)?;
+            let mut set = SOCKET_SET.lock();
+            echo.lock()
+                .send(&mut packet, set.get_mut::<Socket>(self.socket.0))?;
+            return Ok(buf.len());
+        }
         // By default, there would be no header for the raw socket.
         let has_header = self
             .socket_options
             .get(&SocketOptions::IpHdrincl)
-            .unwrap_or(&vec![0u8])
-            .first()
-            .copied()
-            .unwrap()
+            .and_then(|value| value.first().copied())
+            .unwrap_or(0)
             != 0;
         if has_header {
             let mut set = SOCKET_SET.lock();
@@ -118,6 +190,9 @@ impl SocketTrait for RawSocket {
                 Err(Errno::EAGAIN)
             }
         } else {
+            if buf.len() > super::IP_MTU - IPV4_HDR_LEN {
+                return Err(Errno::EMSGSIZE);
+            }
             // Assemble an IP header and send to the socket.
             match dst {
                 Some(SocketAddr::V4(addr)) => {
@@ -161,6 +236,20 @@ impl SocketTrait for RawSocket {
             return Err(Errno::EALREADY);
         }
 
+        if let Some(echo) = &self.echo {
+            let SocketAddr::V4(v4) = addr else {
+                return Err(Errno::EAFNOSUPPORT);
+            };
+            if !v4.ip().is_unspecified() && v4.ip().octets() != Echo::interface()?.address().0 {
+                return Err(Errno::EADDRNOTAVAIL);
+            }
+            let port = echo.lock().local_addr().port();
+            if v4.port() != 0 && v4.port() != port {
+                return Err(Errno::EINVAL);
+            }
+            self.addr = Some((*v4.ip(), port).into());
+            return Ok(());
+        }
         self.addr.replace(addr);
 
         Ok(())
@@ -175,12 +264,13 @@ impl SocketTrait for RawSocket {
     }
 
     fn setsockopt(&mut self, key: SocketOptions, value: Vec<u8>) -> KResult<()> {
-        self.socket_options
-            .entry(key)
-            .and_modify(|entry| {
-                *entry = value;
-            })
-            .or_default();
+        if self.echo.is_some() && key == SocketOptions::IpHdrincl {
+            return Err(Errno::EPERM);
+        }
+        if key == SocketOptions::SoRcvTimeo {
+            self.timeout = super::socket_timeout(&value)?;
+        }
+        self.socket_options.insert(key, value);
         Ok(())
     }
 
@@ -189,7 +279,7 @@ impl SocketTrait for RawSocket {
     }
 
     fn timeout(&self) -> Option<Duration> {
-        None
+        self.timeout
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {
@@ -198,10 +288,11 @@ impl SocketTrait for RawSocket {
 
     fn addr(&self) -> Option<SocketAddr> {
         self.addr
+            .or_else(|| self.echo.as_ref().map(|e| e.lock().local_addr()))
     }
 
     fn set_timeout(&mut self, timeout: Duration) {
-        unimplemented!()
+        self.timeout = Some(timeout);
     }
 
     fn shutdown(&mut self, shutdown: Shutdown) -> KResult<()> {
@@ -213,7 +304,9 @@ impl SocketTrait for RawSocket {
     }
 
     fn set_nonblocking(&mut self, non_blocking: bool) -> KResult<()> {
-        Err(Errno::ESOCKTNOSUPPORT)
+        self.nonblocking
+            .store(non_blocking, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     fn as_any_ref(&self) -> &dyn Any {

@@ -38,6 +38,20 @@ pub fn tick_microsecond() -> Duration {
     Duration::from_micros(10000 * tick as u64)
 }
 
+/// Measure short intervals between the 10 ms scheduler ticks. Keep a single
+/// epoch for all CPUs and clamp small TSC skews when a task migrates.
+pub fn monotonic() -> Duration {
+    use crate::arch::cpu::{tsc, tsc_duration};
+    use core::sync::atomic::AtomicU64;
+
+    static START: spin::Once<(Duration, u64)> = spin::Once::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let &(base, start) = START.call_once(|| (tick_microsecond(), tsc()));
+    let elapsed = tsc_duration(tsc().saturating_sub(start)).as_nanos() as u64;
+    let prev = LAST.fetch_max(elapsed, Ordering::Relaxed);
+    base + Duration::from_nanos(elapsed.max(prev))
+}
+
 pub fn handle_timer() {
     if cpu_id() == *BSP_ID.get().unwrap_or(&0) as usize {
         TICK_WALL.fetch_add(1, Ordering::Relaxed);
