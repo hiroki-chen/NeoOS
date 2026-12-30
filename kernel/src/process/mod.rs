@@ -7,7 +7,7 @@ use crate::{
     mm::MemoryManager,
     process::event::Event,
     signal::{send_signal, SigAction, SigInfo, Signal, SignalActionFlags},
-    sync::{futex::SimpleFutex, mutex::SpinLockNoInterrupt as Mutex},
+    sync::{futex::Futexes, mutex::SpinLockNoInterrupt as Mutex},
 };
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -85,8 +85,12 @@ pub struct Process {
     pub threads: Vec<u64>,
     /// struct mm_struct *mm; shared with threads.
     pub vm: Arc<Mutex<MemoryManager<KernelPageTable>>>,
-    /// Current exeuction path.
+    /// Current executable path.
     pub exec_path: String,
+    /// NUL-separated arguments from the last successful exec, shared across fork.
+    pub cmdline: Arc<str>,
+    /// Process creation in USER_HZ ticks since boot, retained across exec.
+    pub start_ticks: u64,
     /// Working directory.
     pub cwd: String,
     /// Permission bits masked off when creating files or directories.
@@ -103,7 +107,7 @@ pub struct Process {
     pub job_status: Option<i32>,
     /// Events like exiting
     pub event_bus: Arc<Mutex<EventBus>>,
-    pub futexes: BTreeMap<u64, Arc<SimpleFutex>>,
+    pub futexes: Futexes,
     /// Avoid deadlock, put pid out
     /// can be self-referenced.
     pub parent: (u64, Weak<Mutex<Process>>),
@@ -116,6 +120,10 @@ pub struct Process {
 }
 
 impl Process {
+    pub fn arguments(args: &[String]) -> Arc<str> {
+        (args.join("\0") + "\0").into()
+    }
+
     pub fn exited(&self) -> bool {
         self.threads.is_empty()
     }
@@ -358,6 +366,7 @@ pub fn exit_process(process: &Arc<Mutex<Process>>, status: i32) {
     adopt_children(process);
     let mut p = process.lock();
     alarm::cancel(&mut p);
+    p.stopped = false;
     p.wait_status = status;
     p.opened_files.clear();
     if p.process_id == p.session.id {
@@ -366,7 +375,12 @@ pub fn exit_process(process: &Arc<Mutex<Process>>, status: i32) {
     {
         let mut table = THREAD_TABLE.write();
         for id in p.threads.drain(..) {
-            table.remove(&id);
+            if let Some(thread) = table.remove(&id) {
+                // A blocked sibling must drop its pending syscall on exit_group.
+                if let Some(waker) = thread.inner.lock().signal_waker.take() {
+                    waker.wake();
+                }
+            }
         }
     }
     // Freeze the final sample before wait4 can observe the zombie.

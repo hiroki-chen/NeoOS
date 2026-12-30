@@ -3,10 +3,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -117,7 +119,88 @@ static int records(int kind) {
     return 0;
 }
 
+static int event_counters(void) {
+    eventfd_t value;
+    int fd = syscall(SYS_eventfd, 7);
+    CHECK(fd >= 0 && eventfd_read(fd, &value) == 0 && value == 7);
+    CHECK(close(fd) == 0);
+    CHECK(syscall(SYS_eventfd2, 0, 2) == -1 && errno == EINVAL);
+
+    fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    CHECK((fcntl(fd, F_GETFL) & (O_ACCMODE | O_NONBLOCK)) == (O_RDWR | O_NONBLOCK));
+    struct pollfd p = { .fd = fd, .events = POLLIN | POLLOUT };
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLOUT);
+    CHECK(eventfd_read(fd, &value) == -1 && errno == EAGAIN);
+    CHECK(eventfd_write(fd, UINT64_MAX) == -1 && errno == EINVAL);
+    CHECK(write(fd, &value, 4) == -1 && errno == EINVAL);
+    CHECK(eventfd_write(fd, UINT64_MAX - 1) == 0);
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLIN);
+    CHECK(eventfd_write(fd, 1) == -1 && errno == EAGAIN);
+    CHECK(read(fd, &value, 4) == -1 && errno == EINVAL);
+    CHECK(eventfd_read(fd, &value) == 0 && value == UINT64_MAX - 1);
+    CHECK(eventfd_write(fd, 2) == 0 && eventfd_write(fd, 3) == 0);
+    CHECK(eventfd_read(fd, &value) == 0 && value == 5);
+    CHECK(close(fd) == 0);
+
+    fd = eventfd(0, EFD_SEMAPHORE);
+    CHECK(fd >= 0 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR);
+    int copy = dup(fd), status;
+    CHECK(copy >= 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        usleep(20000);
+        _exit(eventfd_write(copy, 2) == 0 ? 0 : 1);
+    }
+    p = (struct pollfd){ .fd = fd, .events = POLLIN };
+    CHECK(poll(&p, 1, 2000) == 1 && p.revents == POLLIN);
+    CHECK(eventfd_read(fd, &value) == 0 && value == 1);
+    CHECK(eventfd_read(copy, &value) == 0 && value == 1);
+    CHECK(poll(&p, 1, 0) == 0);
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    CHECK(close(fd) == 0 && close(copy) == 0);
+    return 0;
+}
+
+static _Thread_local int tls;
+
+static void *worker(void *arg) {
+    eventfd_t value;
+    int fd = *(int *)arg;
+    if (tls != 0 || syscall(SYS_gettid) == getpid())
+        return NULL;
+    tls = 42;
+    if (eventfd_read(fd, &value) != 0 || value != 17)
+        return NULL;
+    return arg;
+}
+
+static int threads(void) {
+    int word = 1;
+    struct timespec timeout = {0, 1000000};
+    // FUTEX_WAIT_PRIVATE must compare before sleeping and clean up on timeout.
+    CHECK(syscall(SYS_futex, &word, 128, 0, NULL) == -1 && errno == EAGAIN);
+    CHECK(syscall(SYS_futex, &word, 128, 1, &timeout) == -1 && errno == ETIMEDOUT);
+    CHECK(syscall(SYS_futex, &word, 129, 1) == 0);
+    int fd = eventfd(0, 0);
+    CHECK(fd >= 0);
+    tls = 23;
+    for (int i = 0; i < 3; ++i) {
+        pthread_t thread;
+        void *result = NULL;
+        CHECK(pthread_create(&thread, NULL, worker, &fd) == 0);
+        usleep(10000);
+        CHECK(eventfd_write(fd, 17) == 0);
+        CHECK(pthread_join(thread, &result) == 0 && result == &fd && tls == 23);
+    }
+    CHECK(close(fd) == 0);
+    return 0;
+}
+
 int main(void) {
+    CHECK(event_counters() == 0);
+    CHECK(threads() == 0);
     CHECK(stream() == 0);
     CHECK(records(SOCK_DGRAM) == 0 && records(SOCK_SEQPACKET) == 0);
     CHECK(masks() == 0);

@@ -45,7 +45,7 @@ impl IoVec {
             return Ok(Vec::new());
         }
         let io_vectors = thread
-            .vm
+            .vm()
             .lock()
             .get_slice::<Self>(iov_ptr as u64, iov_count)?;
 
@@ -53,7 +53,7 @@ impl IoVec {
         for iov in io_vectors.iter() {
             if iov.iov_len != 0 {
                 let src = thread
-                    .vm
+                    .vm()
                     .lock()
                     .get_slice::<u8>(iov.iov_base as _, iov.iov_len)?;
                 // Dereferencing a lazy user page may take the VM lock again.
@@ -75,7 +75,7 @@ impl IoVec {
             return Ok(0);
         }
         let io_vectors = thread
-            .vm
+            .vm()
             .lock()
             .get_slice::<Self>(iov_ptr as u64, iov_count)?;
         let mut cur = 0usize;
@@ -86,7 +86,7 @@ impl IoVec {
             let n = (buf.len() - cur).min(iov.iov_len);
             if n != 0 {
                 let dst = thread
-                    .vm
+                    .vm()
                     .lock()
                     .get_mut_slice::<u8>(iov.iov_base as u64, n)?;
                 dst.copy_from_slice(&buf[cur..cur + n]);

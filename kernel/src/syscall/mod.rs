@@ -405,6 +405,9 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
         ));
         let mut waiting = false;
         let result = poll_fn(|cx| {
+            if waiting && thread.parent.lock().exited() {
+                return Poll::Ready(Err(Errno::EINTR));
+            }
             if waiting && crate::signal::poll_running(thread, cx).is_pending() {
                 return Poll::Pending;
             }
@@ -419,7 +422,10 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
                 waiting = true;
             }
             if crate::signal::poll_running(thread, cx).is_pending()
-                || matches!(syscall_number, SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP)
+                || matches!(
+                    syscall_number,
+                    SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_CLONE | SYS_VFORK
+                )
             {
                 return Poll::Pending;
             }
@@ -649,7 +655,10 @@ async fn do_handle_syscall(
         SYS_EXECVE => sys_execve(thread, ctx, syscall_registers),
         SYS_SET_TID_ADDRESS => sys_set_tid_address(thread, ctx, syscall_registers),
         SYS_EXIT => sys_exit(thread, ctx, syscall_registers),
-        SYS_FORK | SYS_VFORK => sys_fork(thread, ctx, syscall_registers),
+        SYS_CLONE => sys_clone(thread, ctx, syscall_registers).await,
+        SYS_FUTEX => sys_futex(thread, syscall_registers).await,
+        SYS_FORK => sys_fork(thread, ctx, syscall_registers),
+        SYS_VFORK => sys_vfork(thread, ctx, 0).await,
         SYS_WAIT4 => sys_wait4(thread, ctx, syscall_registers).await,
         SYS_EXIT_GROUP => sys_exit_group(thread, ctx, syscall_registers),
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(thread, ctx, syscall_registers),

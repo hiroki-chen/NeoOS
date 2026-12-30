@@ -17,7 +17,7 @@ use crate::{
     trigger::Trigger,
 };
 
-use super::ipi::{send_ipi, IpiType};
+use super::ipi::wake_other_cpus;
 
 /// This tick will continuously increment.
 pub static MONOTONIC_TICK: AtomicUsize = AtomicUsize::new(0usize);
@@ -55,7 +55,10 @@ pub fn monotonic() -> Duration {
 pub fn handle_timer() {
     if cpu_id() == *BSP_ID.get().unwrap_or(&0) as usize {
         TICK_WALL.fetch_add(1, Ordering::Relaxed);
-        MONOTONIC_TICK.fetch_add(0x1, Ordering::Relaxed);
+        let ticks = MONOTONIC_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+        if ticks.is_multiple_of(500) {
+            crate::process::usage::sample_load();
+        }
         // Only the primary core can do tick.
         let prev = TICK.fetch_add(0x1, Ordering::Release);
         let ap_num = AP_UP_NUM.load(Ordering::Relaxed);
@@ -67,7 +70,7 @@ pub fn handle_timer() {
             // Try to do some balance on each core.
             FIFO_SCHEDULER.schedule_tick();
             // Wake up other cores via IPI.
-            send_ipi(|| {}, None, false, IpiType::WakeUp);
+            wake_other_cpus();
         }
     }
 

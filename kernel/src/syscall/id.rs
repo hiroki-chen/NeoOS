@@ -31,7 +31,7 @@ pub fn sys_identity(
             };
             drop(proc);
             for (&addr, value) in args.iter().zip([ids.real, ids.effective, ids.saved]) {
-                let dst = thread.vm.lock().get_mut_slice::<u32>(addr, 1)?;
+                let dst = thread.vm().lock().get_mut_slice::<u32>(addr, 1)?;
                 dst[0] = value;
             }
         }
@@ -43,7 +43,7 @@ pub fn sys_identity(
             }
             if a != 0 {
                 let dst = thread
-                    .vm
+                    .vm()
                     .lock()
                     .get_mut_slice::<u32>(args[1], groups.len())?;
                 dst.copy_from_slice(&groups);
@@ -57,7 +57,7 @@ pub fn sys_identity(
             if a as usize > NGROUPS_MAX {
                 return Err(Errno::EINVAL);
             }
-            let src = thread.vm.lock().get_slice::<u32>(args[1], a as usize)?;
+            let src = thread.vm().lock().get_slice::<u32>(args[1], a as usize)?;
             let mut groups = src.to_vec();
             if groups.contains(&u32::MAX) {
                 return Err(Errno::EINVAL);

@@ -7,7 +7,12 @@
 //! types that are guaranteed to be threadsafe are easily shared between threads using the
 //! atomically-reference-counted container, Arc.
 
-use core::{fmt::Debug, task::Waker, time::Duration};
+use core::{
+    fmt::Debug,
+    sync::atomic::{AtomicUsize, Ordering},
+    task::Waker,
+    time::Duration,
+};
 
 use alloc::{
     boxed::Box,
@@ -25,7 +30,7 @@ use crate::{
     arch::{
         cpu::{cpu_id, FpState, MAX_CPU_NUM},
         interrupt::{dispatcher::trap_dispatcher_user, Context},
-        mm::paging::{KernelPageTable, PageTableBehaviors},
+        mm::paging::KernelPageTable,
         pit::countdown,
         PAGE_SIZE,
     },
@@ -36,16 +41,14 @@ use crate::{
         file::{File, FileObject, FileOpenOption, FileType},
         ROOT_INODE,
     },
-    memory::{
-        page_frame_number, page_mask, KernelFrameAllocator, USER_STACK_SIZE, USER_STACK_START,
-    },
+    memory::{KernelFrameAllocator, USER_STACK_SIZE, USER_STACK_START},
     mm::{
-        callback::SystemArenaCallback, Arena, ArenaFlags, ArenaType, FutureWithPageTable,
-        MemoryManager,
+        callback::{SystemArenaCallback, UserArenaCallback},
+        Arena, ArenaFlags, ArenaType, FutureWithPageTable, MemoryManager,
     },
-    process::ld::{AT_BASE, AT_EGID, AT_ENTRY, AT_EUID, AT_GID, AT_SECURE, AT_UID},
+    process::ld::{AT_BASE, AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID},
     signal::{handle_signal, SavedSignal, SigAction, SigSet, SigStack},
-    sync::mutex::SpinLockNoInterrupt as Mutex,
+    sync::{mutex::SpinLockNoInterrupt as Mutex, RcuLock},
 };
 
 use super::{event::EventBus, ld::InitInfo, register, scheduler::FIFO_SCHEDULER, Process, Yield};
@@ -97,6 +100,13 @@ pub enum ThreadState {
     ZOMBIE,
 }
 
+pub type AddressSpace = Arc<Mutex<MemoryManager<KernelPageTable>>>;
+
+struct VmBinding {
+    space: AddressSpace,
+    borrowed: bool,
+}
+
 pub struct Thread {
     /// The thread id.
     pub id: u64,
@@ -104,8 +114,10 @@ pub struct Thread {
     pub parent: Arc<Mutex<Process>>,
     /// The inner thread context.
     pub inner: Arc<Mutex<ThreadInner>>,
-    /// Proc.vm
-    pub vm: Arc<Mutex<MemoryManager<KernelPageTable>>>,
+    /// The page fault handler cannot acquire the process lock. Keep a
+    /// separate reference which can be switched on a vfork child's exec.
+    vm: RcuLock<VmBinding>,
+    cpu: Arc<AtomicUsize>,
     /// Need schedule?
     pub need_schedule: bool,
 }
@@ -148,6 +160,42 @@ pub fn sleep(duration: Duration) {
 }
 
 impl Thread {
+    pub fn vm(&self) -> AddressSpace {
+        // Only pin the binding for the Arc clone, never for the VM lock.
+        self.vm.read().space.clone()
+    }
+
+    /// Load into a new address space while the parent's image is borrowed.
+    /// A failed exec must leave the old image and the parent wait intact.
+    pub fn exec_space(&self) -> AddressSpace {
+        let binding = self.vm.read();
+        if binding.borrowed {
+            drop(binding);
+            Arc::new(Mutex::new(MemoryManager::new(false)))
+        } else {
+            binding.space.clone()
+        }
+    }
+
+    pub fn finish_exec(&self, process: &mut Process, space: &AddressSpace) {
+        if self.vm.read().borrowed {
+            process.vm = space.clone();
+            self.vm.replace(VmBinding {
+                space: space.clone(),
+                borrowed: false,
+            });
+            // This is the only replacement. Release the parent's image even
+            // if another CPU was cloning the old handle during publication.
+            // Readers never acquire process or address-space locks while pinned.
+            self.vm.synchronize();
+            // Only the detached single-threaded image can change CPUs.
+            // Threads sharing a page table stay on the same queue.
+            if let Some(cpu) = super::scheduler::claim_idle_cpu() {
+                self.cpu.store(cpu, Ordering::Release);
+            }
+        }
+    }
+
     /// Prepares the user stack. Returns the stack top.
     ///
     /// The initial stack should contain the arguments as well as some necessary environment variables. One can
@@ -161,17 +209,9 @@ impl Thread {
     /// 7ffdbed9b000-7ffdbed9e000 r--p 00000000 00:00 0                          [vvar]
     /// 7ffdbed9e000-7ffdbed9f000 r-xp 00000000 00:00 0                          [vdso]
     /// ```
-    fn prepare_user_stack(
-        vm: &mut MemoryManager<KernelPageTable>,
-        args: Vec<String>,
-        envs: Vec<String>,
-        auxv: BTreeMap<u8, usize>,
-    ) -> KResult<usize> {
-        let user_stack_bottom = USER_STACK_START;
-        let mut user_stack_top = USER_STACK_START + USER_STACK_SIZE;
-
-        // Reserve 4 pages for init info.
-        // This is because the execution of the ELF file must requrie argc, argc, envp things.
+    fn prepare_user_stack(vm: &mut MemoryManager<KernelPageTable>, init: InitInfo) -> usize {
+        let sp = init.stack_pointer();
+        let mapped_start = sp & !(PAGE_SIZE - 1);
         let flags = ArenaFlags {
             user_accessible: true,
             non_executable: true,
@@ -179,29 +219,26 @@ impl Thread {
             mmio: 0,
         };
 
-        // This stack is allocated for the user thread.
+        // Leave the unused portion of the stack demand-zero. Only the
+        // initial argument pages need physical frames before user entry.
         vm.add(Arena {
-            range: user_stack_bottom as u64..(user_stack_top - PAGE_SIZE * 4) as u64,
+            range: USER_STACK_START as u64..mapped_start as u64,
             flags: flags.clone(),
-            callback: Box::new(SystemArenaCallback::new(KernelFrameAllocator)),
+            callback: Box::new(UserArenaCallback::new(KernelFrameAllocator)),
             ty: ArenaType::Stack,
             name: "[stack]".into(),
         });
-        // This stack is allocated for storing the auxiliary information such as argv, envp, etc.
         vm.add(Arena {
-            range: (user_stack_top - PAGE_SIZE * 4) as u64..user_stack_top as u64,
+            range: mapped_start as u64..(USER_STACK_START + USER_STACK_SIZE) as u64,
             flags,
             callback: Box::new(SystemArenaCallback::new(KernelFrameAllocator)),
             ty: ArenaType::Stack,
             name: "[stack]".into(),
         });
 
-        unsafe {
-            vm.with(|| {
-                user_stack_top = InitInfo { args, envs, auxv }.push_at(user_stack_top as _) as _;
-            });
-        }
-        Ok(user_stack_top)
+        // All pages written by the kernel are present before switching CR3.
+        unsafe { vm.with(|| init.write()) };
+        sp
     }
 
     /// Activates this thread and registers it to the global thread table `THREAD_TABLE`.
@@ -217,16 +254,58 @@ impl Thread {
         Ok(arced_self)
     }
 
-    /// Forks this thread.
-    pub fn fork(&self, context: &Context) -> Arc<Self> {
-        // Cow the vm.
-        let vm = Arc::new(Mutex::new(self.vm.lock().clone()));
+    /// Start a peer in the same process with its own register state and signal mask.
+    pub fn clone_thread(
+        &self,
+        context: ThreadContext,
+        parent_tid: Option<u64>,
+        clear_child_tid: u64,
+    ) -> KResult<Arc<Self>> {
+        // A new thread could otherwise retain the borrowed image after exec.
+        if self.vm.read().borrowed {
+            return Err(Errno::EBUSY);
+        }
+        let id = find_available_tid()?;
+        if let Some(addr) = parent_tid {
+            crate::syscall::write_user_record(self, addr, id as u32)?;
+        }
+        let child = Self {
+            id,
+            parent: self.parent.clone(),
+            inner: Arc::new(Mutex::new(ThreadInner {
+                sigmask: self.inner.lock().sigmask,
+                thread_context: Some(context),
+                clear_child_tid,
+                ..Default::default()
+            })),
+            vm: RcuLock::new(VmBinding {
+                space: self.vm(),
+                borrowed: false,
+            }),
+            cpu: Arc::new(AtomicUsize::new(cpu_id())),
+            need_schedule: false,
+        };
+        let mut process = self.parent.lock();
+        let child = child.register()?;
+        process.threads.push(id);
+        Ok(child)
+    }
 
+    /// Forks this thread.
+    pub fn fork(&self, context: &Context, vfork: bool) -> KResult<Arc<Self>> {
         let mut ctx = context.clone();
         ctx.regs.rax = 0;
 
+        let id = find_available_tid()?;
         let mut lock = self.parent.lock();
-        let id = find_available_tid().unwrap();
+        // Only a suspended single-threaded parent can lend its image.
+        // Ordinary forks and multithreaded callers keep a private copy.
+        let borrow = vfork && lock.threads.len() == 1;
+        let vm = if borrow {
+            lock.vm.clone()
+        } else {
+            Arc::new(Mutex::new(lock.vm.lock().clone()))
+        };
         let forked_process = Arc::new(Mutex::new(Process {
             process_id: id,
             process_group_id: lock.process_group_id,
@@ -239,6 +318,8 @@ impl Thread {
             threads: Vec::new(),
             vm: vm.clone(),
             exec_path: lock.exec_path.clone(),
+            cmdline: lock.cmdline.clone(),
+            start_ticks: super::usage::uptime_ticks(),
             cwd: lock.cwd.clone(),
             umask: lock.umask,
             limits: lock.limits,
@@ -248,7 +329,7 @@ impl Thread {
             job_status: None,
             name: lock.name.clone(),
             event_bus: EventBus::new(),
-            futexes: BTreeMap::new(),
+            futexes: Default::default(),
             parent: (lock.process_id, Arc::downgrade(&self.parent)),
             children: Vec::new(),
             sig_queue: VecDeque::new(),
@@ -257,13 +338,12 @@ impl Thread {
 
         register(&forked_process, id);
 
-        let (sigmask, sigaltstack, saved_signals, clear_child_tid) = {
+        let (sigmask, sigaltstack, saved_signals) = {
             let inner = self.inner.lock();
             (
                 inner.sigmask,
                 inner.sigaltstack.clone(),
                 inner.saved_signals.clone(),
-                inner.clear_child_tid,
             )
         };
         let thread = Thread {
@@ -279,9 +359,14 @@ impl Thread {
                     fp_state: Box::new(FpState::new()),
                 }),
                 sigaltstack,
-                clear_child_tid,
+                // A forked process has its own address space and TID.
+                clear_child_tid: 0,
             })),
-            vm,
+            vm: RcuLock::new(VmBinding {
+                space: vm,
+                borrowed: borrow,
+            }),
+            cpu: Arc::new(AtomicUsize::new(cpu_id())),
             need_schedule: false,
         }
         .register()
@@ -291,7 +376,7 @@ impl Thread {
         lock.children
             .push((thread.id, Arc::downgrade(&thread.parent)));
 
-        thread
+        Ok(thread)
     }
 
     pub fn take(&self) -> ThreadContext {
@@ -357,18 +442,23 @@ impl Thread {
         creds.check_exec(&inode.metadata().map_err(crate::error::fserror_to_kerror)?)?;
         let elf = ElfFile::load(inode)?;
         // Resolve and authorize both files while the old image can still return an errno.
-        let interpreter = if let Ok(path) = elf.get_interpreter() {
+        let base = elf.load_bias();
+        let end = base.checked_add(elf.memsize()?).ok_or(Errno::EINVAL)?;
+        let mut limit = USER_STACK_START as u64;
+        let interpreter = if let Some(path) = elf.get_interpreter()? {
             let (ld, _) = super::walk(ROOT_INODE.clone(), path, true, creds)?;
             creds.check_exec(&ld.metadata().map_err(crate::error::fserror_to_kerror)?)?;
-            Some((path, ElfFile::load(&ld)?))
+            let loader = ElfFile::load(&ld)?;
+            limit = limit.checked_sub(loader.memsize()?).ok_or(Errno::EINVAL)?;
+            Some((path, loader))
         } else {
             None
         };
-        vm.clear();
-        let mem_offset = elf.load_elf_and_map(vm, name)?;
-
-        let mut elf_entry = elf.entry_point();
-        let mut auxv = elf.get_auxv()?;
+        if end >= limit {
+            return Err(Errno::ENOMEM);
+        }
+        let mut elf_entry = base + elf.entry_point();
+        let mut auxv = elf.get_auxv(base)?;
         let (uid, gid) = (creds.uid, creds.gid);
         auxv.insert(AT_UID, uid.real as usize);
         auxv.insert(AT_EUID, uid.effective as usize);
@@ -379,24 +469,23 @@ impl Thread {
             usize::from(uid.real != uid.effective || gid.real != gid.effective),
         );
 
-        let addr_end = (page_mask(vm.iter().last().unwrap().range.end) + 1) * 0x1000;
-        vm.set_heap_end(addr_end);
+        if interpreter.is_some() {
+            auxv.insert(AT_BASE, limit as _);
+        }
+        // A failed size check must return to the old image, including on
+        // ordinary exec where the address space will be reused.
+        let init = InitInfo::new(args, envp, auxv)?;
+        vm.clear();
+        elf.map(vm, name, base);
+        vm.set_heap_end(end);
         vm.set_reserved();
 
-        if let Some((elf_interpreter, ld_elf)) = interpreter {
-            let ld_elf_size = page_frame_number(ld_elf.memsize() + PAGE_SIZE as u64 - 1);
-            let ld_addr = USER_STACK_START as u64 - ld_elf_size;
-            ld_elf.load_as_interpreter(vm, ld_addr, elf_interpreter)?;
-
-            elf_entry = ld_addr + ld_elf.entry_point();
-            kinfo!("original entry is {:#x}", elf.entry_point());
-            kinfo!("interpreter entry is {:#x}", elf_entry);
-            // Insert auxiliary vectors.
-            auxv.insert(AT_ENTRY, elf.entry_point() as _);
-            auxv.insert(AT_BASE, ld_addr as _);
+        if let Some((path, loader)) = interpreter {
+            loader.map(vm, path, limit);
+            elf_entry = limit + loader.entry_point();
         }
 
-        let stack_top = Self::prepare_user_stack(vm, args, envp, auxv)? as u64;
+        let stack_top = Self::prepare_user_stack(vm, init) as u64;
 
         Ok((stack_top, elf_entry))
     }
@@ -408,6 +497,7 @@ impl Thread {
         args: Vec<String>,
         envp: Vec<String>,
     ) -> KResult<Arc<Thread>> {
+        let cmdline = Process::arguments(&args);
         let mut vm: MemoryManager<KernelPageTable> = MemoryManager::new(false);
         let (stack_top, elf_entry) =
             Self::create_memory(inode, name, args, envp, &mut vm, &Default::default())?;
@@ -451,6 +541,8 @@ impl Thread {
                 threads: Vec::new(),
                 vm: vm.clone(),
                 exec_path: path.into(),
+                cmdline,
+                start_ticks: super::usage::uptime_ticks(),
                 cwd: "/".into(),
                 umask: 0o022,
                 limits: Default::default(),
@@ -460,7 +552,7 @@ impl Thread {
                 stopped: false,
                 job_status: None,
                 event_bus: EventBus::new(),
-                futexes: BTreeMap::new(),
+                futexes: Default::default(),
                 parent: (0, Weak::new()),
                 children: Vec::new(),
                 sig_queue: VecDeque::new(),
@@ -478,7 +570,11 @@ impl Thread {
                 sigaltstack: SigStack::default(),
                 clear_child_tid: 0, // NULL by default.
             })),
-            vm,
+            vm: RcuLock::new(VmBinding {
+                space: vm,
+                borrowed: false,
+            }),
+            cpu: Arc::new(AtomicUsize::new(cpu_id())),
             need_schedule: false,
         };
 
@@ -624,13 +720,14 @@ fn init_stdio() -> BTreeMap<u64, FileObject> {
 /// This function returns a [`KResult`] object, indicating whether the operation was successful. If the thread was
 /// successfully spawned, Ok(()) is returned. If an error occurred, an appropriate error code is returned.
 pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
-    let cr3 = thread.vm.lock().page_table().cr3();
     let thread_clone = thread.clone();
+    let cpu = thread.cpu.clone();
     let mut exited = false;
     let mut should_yield = false;
 
     let thread_future = async move {
-        loop {
+        let mut running_cpu = cpu_id();
+        while !thread.parent.lock().exited() {
             let mut ctx = thread.take();
             // Perform a context switch.
             let user_cycles = ctx.switch();
@@ -662,18 +759,20 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
             if exited {
                 break;
             }
-            if should_yield {
+            if should_yield || thread.cpu.load(Ordering::Acquire) != running_cpu {
                 should_yield = false;
                 // Suspend execution until is ready.
                 ktrace!("spawn(): thread {:#x} yields the CPU.", thread.id);
-                Yield::default().await
+                Yield::default().await;
+                running_cpu = cpu_id();
             }
         }
     };
 
     // Yield <- ThreadFuture <- PageTable <- Scheduler
     FIFO_SCHEDULER.spawn(
-        FutureWithPageTable::new(Box::pin(thread_future), cr3, thread_clone),
+        FutureWithPageTable::new(Box::pin(thread_future), thread_clone),
+        cpu,
         None,
     );
 
@@ -703,7 +802,7 @@ pub fn init_process(first_proc: &str, args: &str) {
     }
     let thread = Thread::create(&inode, first_proc, first_proc, argv, envp).unwrap();
     {
-        kinfo!("{}", thread.vm.lock().get_maps().unwrap());
+        kinfo!("{}", thread.vm().lock().get_maps().unwrap());
     }
     thread
         .parent

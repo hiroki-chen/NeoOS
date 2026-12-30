@@ -35,7 +35,7 @@ fn sockaddr(req: &mut IfReq, ip: [u8; 4]) {
 }
 
 fn list(thread: &Thread, arg: u64) -> KResult<usize> {
-    let user = thread.vm.lock().get_slice::<[u8; 16]>(arg, 1)?;
+    let user = thread.vm().lock().get_slice::<[u8; 16]>(arg, 1)?;
     let conf = user[0];
     let capacity = i32::from_ne_bytes(conf[..4].try_into().unwrap());
     let ptr = u64::from_ne_bytes(conf[8..].try_into().unwrap());
@@ -43,7 +43,9 @@ fn list(thread: &Thread, arg: u64) -> KResult<usize> {
         return Err(Errno::EINVAL);
     }
     let mut len = 0;
-    for dev in NETWORK_DRIVERS.read().iter() {
+    // Copy the handles before touching user memory, which may fault.
+    let devices = NETWORK_DRIVERS.read().clone();
+    for dev in devices {
         for IpCidr::Ipv4(addr) in dev.ip_addrs() {
             if ptr != 0 {
                 if len + size_of::<IfReq>() > capacity as usize {
@@ -72,7 +74,7 @@ pub(super) fn ioctl(thread: &Thread, cmd: u32, arg: u64) -> KResult<usize> {
         | SIOCGIFTXQLEN | SIOCGIFMAP => {}
         _ => return Err(Errno::ENOTTY),
     }
-    let src = thread.vm.lock().get_slice::<IfReq>(arg, 1)?;
+    let src = thread.vm().lock().get_slice::<IfReq>(arg, 1)?;
     let input = src[0];
     let end = input[..IFNAMSIZ]
         .iter()
@@ -123,5 +125,6 @@ pub(super) fn ioctl(thread: &Thread, cmd: u32, arg: u64) -> KResult<usize> {
             sockaddr(&mut req, ip.0);
         }
     }
+    drop(devices);
     super::write_user_record(thread, arg, req)
 }

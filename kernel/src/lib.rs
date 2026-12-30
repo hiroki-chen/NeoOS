@@ -125,7 +125,7 @@ pub fn cpu_idle() -> ! {
                 x86_64::instructions::interrupts::enable();
                 continue;
             }
-            crate::arch::interrupt::wait();
+            FIFO_SCHEDULER.idle(primary);
             x86_64::instructions::interrupts::enable();
             service = true;
         }

@@ -5,7 +5,9 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
@@ -31,6 +33,26 @@ static volatile sig_atomic_t interrupted;
 
 static void interrupt_write(int sig) {
   interrupted = sig;
+}
+
+// GNU grep uses this path after matching a line in a pipe with stdout
+// redirected to /dev/null. Failed calls must leave the input intact.
+static int splice_null(void) {
+  int p[2], sink = open("/dev/null", O_WRONLY);
+  off_t offset = 0;
+  char c;
+  CHECK(sink >= 0 && pipe(p) == 0);
+  CHECK(splice(p[0], NULL, sink, NULL, 1, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
+  CHECK(write(p[1], "abc", 3) == 3);
+  CHECK(splice(p[0], &offset, sink, NULL, 1, 0) == -1 && errno == ESPIPE);
+  CHECK(splice(p[0], NULL, p[1], NULL, 1, 0) == -1 && errno == EINVAL);
+  CHECK(splice(p[0], NULL, sink, NULL, 2, 0) == 2);
+  CHECK(read(p[0], &c, 1) == 1 && c == 'c');
+  CHECK(write(p[1], "more", 4) == 4 && close(p[1]) == 0);
+  CHECK(splice(p[0], NULL, sink, NULL, 98304, SPLICE_F_MOVE) == 4);
+  CHECK(splice(p[0], NULL, sink, NULL, 98304, SPLICE_F_MOVE) == 0);
+  CHECK(close(p[0]) == 0 && close(sink) == 0);
+  return 0;
 }
 
 // A signal after a partial transfer must return the byte count even when
@@ -61,7 +83,36 @@ static int partial_write(void) {
   return 0;
 }
 
-int main(void) {
+// The child cannot exit until the parent has seen EOF. This also exercises
+// musl's own CLOEXEC pipe and its CLONE_VM | CLONE_VFORK handshake.
+static int spawn_test(char *path) {
+  char gate_fd[16], writer_fd[16], byte;
+  int gate[2], p[2], status;
+  pid_t pid;
+  CHECK(pipe(gate) == 0 && pipe2(p, O_CLOEXEC) == 0);
+  snprintf(gate_fd, sizeof gate_fd, "%d", gate[0]);
+  snprintf(writer_fd, sizeof writer_fd, "%d", p[1]);
+  char *args[] = {path, "--spawn-child", gate_fd, writer_fd, NULL};
+  CHECK(posix_spawnp(&pid, path, NULL, NULL, args, environ) == 0);
+  CHECK(close(gate[0]) == 0 && close(p[1]) == 0);
+  struct pollfd eof = {p[0], POLLIN, 0};
+  CHECK(poll(&eof, 1, 5000) == 1 && (eof.revents & POLLHUP));
+  CHECK(read(p[0], &byte, 1) == 0 && close(p[0]) == 0);
+  CHECK(write(gate[1], "!", 1) == 1 && close(gate[1]) == 0);
+  CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+  CHECK(posix_spawn(&pid, "/no-such-spawn-test", NULL, NULL, args, environ) == ENOENT);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc == 4 && !strcmp(argv[1], "--spawn-child")) {
+    char byte;
+    CHECK(fcntl(atoi(argv[3]), F_GETFD) == -1 && errno == EBADF);
+    CHECK(read(atoi(argv[2]), &byte, 1) == 1 && byte == '!');
+    return 0;
+  }
+  CHECK(splice_null() == 0);
+  CHECK(spawn_test(argv[0]) == 0);
   int p[2], count, status;
   char text[8] = {0};
   static char record[8192] __attribute__((aligned(4096)));

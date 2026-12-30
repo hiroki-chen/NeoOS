@@ -17,10 +17,7 @@ use crate::{
         },
     },
     drivers::IRQ_MANAGER,
-    process::{
-        scheduler::FIFO_SCHEDULER,
-        thread::{current, Thread, ThreadContext},
-    },
+    process::thread::{current, Thread, ThreadContext},
     signal::{force_fault, Signal},
     syscall::handle_syscall,
 };
@@ -111,6 +108,9 @@ pub async fn trap_dispatcher_user(
         }
         ipi => {
             if (IpiType::TlbFlush as u8..=IpiType::Others as u8).contains(&(ipi as u8)) {
+                // APs receive periodic wakeups from the boot CPU instead
+                // of a local scheduler tick. Give queued peers a turn.
+                *should_yield |= ipi == IpiType::WakeUp as _;
                 handle_ipi(ipi as _)
             } else {
                 panic!("__trap_dispatcher(): unrecognized type {:#x?}!", ipi)
@@ -173,10 +173,9 @@ fn handle_ipi(ipi: u8) -> bool {
     match IpiType::try_from(ipi) {
         Ok(ipi) => match ipi {
             IpiType::TlbFlush => flush_all(),
-            // Does nothing.
-            IpiType::WakeUp => FIFO_SCHEDULER.load_balance(),
-            // Do something with the runqueue.
-            IpiType::Sched => FIFO_SCHEDULER.migrate_task(),
+            // The sender already queued the task. Never scan run queues
+            // or allocate memory in an interrupt handler.
+            IpiType::WakeUp | IpiType::Sched => (),
             IpiType::Others => AbstractCpu::current().unwrap().pop_event(),
         },
         Err(_) => {
@@ -215,8 +214,10 @@ fn page_fault(tf: &mut TrapFrame) {
         }
     };
 
-    let mut vm = thread.vm.lock();
-    if !vm.handle_page_fault(pf_addr) {
+    let space = thread.vm();
+    let mut vm = space.lock();
+    let access = crate::mm::AccessType::from_bits_truncate(tf.error_code as u64);
+    if !vm.do_handle_page_fault(pf_addr, access) {
         kerror!("page_fault(): this thread cannot handle page fault!");
         kerror!("dumped context as {:#x?}", tf);
         arch::cpu::die();

@@ -15,7 +15,7 @@ pub(super) fn timeout(thread: &Thread, addr: u64, nanos: bool) -> KResult<Option
     if addr == 0 {
         return Ok(None);
     }
-    let pair = thread.vm.lock().get_slice::<i64>(addr, 2)?;
+    let pair = thread.vm().lock().get_slice::<i64>(addr, 2)?;
     let (sec, sub) = (pair[0], pair[1]);
     let scale = if nanos { 1 } else { 1000 };
     if sec < 0 || !(0..1_000_000_000 / scale).contains(&sub) {
@@ -32,7 +32,7 @@ pub(super) fn temporary_mask(thread: &Thread, addr: u64, size: u64) -> KResult<(
         if size != core::mem::size_of::<SigSet>() as u64 {
             return Err(Errno::EINVAL);
         }
-        let mask = thread.vm.lock().get_slice::<SigSet>(addr, 1)?;
+        let mask = thread.vm().lock().get_slice::<SigSet>(addr, 1)?;
         let mask = mask[0].blockable();
         let mut inner = thread.inner.lock();
         inner.suspend_mask = Some(inner.sigmask);
@@ -63,7 +63,7 @@ pub(super) async fn select(
     let mut sets = vec![[0u64; 3]; words];
     for (column, &addr) in args[1..4].iter().enumerate() {
         if addr != 0 && words != 0 {
-            let input = thread.vm.lock().get_mut_slice::<u64>(addr, words)?;
+            let input = thread.vm().lock().get_mut_slice::<u64>(addr, words)?;
             for (row, &bits) in sets.iter_mut().zip(input.iter()) {
                 row[column] = bits;
             }
@@ -76,7 +76,7 @@ pub(super) async fn select(
     }
     let end = timeout(thread, args[4], pselect)?;
     if pselect && args[5] != 0 {
-        let arg = thread.vm.lock().get_slice::<u64>(args[5], 2)?;
+        let arg = thread.vm().lock().get_slice::<u64>(args[5], 2)?;
         temporary_mask(thread, arg[0], arg[1])?;
     }
     let mut result = vec![[0u64; 3]; words];
@@ -115,7 +115,7 @@ pub(super) async fn select(
         if ready != 0 || end.is_some_and(|deadline| tick_microsecond() >= deadline) {
             for (column, &addr) in args[1..4].iter().enumerate() {
                 if addr != 0 && words != 0 {
-                    let output = thread.vm.lock().get_mut_slice::<u64>(addr, words)?;
+                    let output = thread.vm().lock().get_mut_slice::<u64>(addr, words)?;
                     for (bits, row) in output.iter_mut().zip(&result) {
                         *bits = row[column];
                     }

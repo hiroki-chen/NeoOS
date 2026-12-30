@@ -28,7 +28,7 @@ fn address(thread: &Arc<Thread>, ptr: u64, len: u64) -> KResult<SocketAddr> {
     if len < core::mem::size_of::<SockAddr>() as u64 {
         return Err(Errno::EINVAL);
     }
-    let addr = unsafe { thread.vm.lock().get_ptr::<SockAddr>(ptr)?.read()? };
+    let addr = unsafe { thread.vm().lock().get_ptr::<SockAddr>(ptr)?.read()? };
     if addr.sa_family as u64 != AF_INET {
         return Err(Errno::EINVAL);
     }
@@ -36,10 +36,10 @@ fn address(thread: &Arc<Thread>, ptr: u64, len: u64) -> KResult<SocketAddr> {
 }
 
 fn output(thread: &Arc<Thread>, ptr: u64, len: u64, bytes: &[u8], full_len: bool) -> KResult<()> {
-    let len = thread.vm.lock().get_mut_ptr::<u32>(len)?;
+    let len = thread.vm().lock().get_mut_ptr::<u32>(len)?;
     let n = bytes.len().min(unsafe { len.read()? } as usize);
     if n != 0 {
-        let dst = thread.vm.lock().get_mut_slice::<u8>(ptr, n)?;
+        let dst = thread.vm().lock().get_mut_slice::<u8>(ptr, n)?;
         dst.copy_from_slice(&bytes[..n]);
     }
     unsafe { len.write(if full_len { bytes.len() } else { n } as u32) }
@@ -196,7 +196,7 @@ pub fn sys_setsockopt(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> K
         return Err(Errno::EINVAL);
     }
     let value = thread
-        .vm
+        .vm()
         .lock()
         .get_slice::<u8>(r[3], r[4] as usize)?
         .to_vec();
@@ -259,7 +259,7 @@ pub async fn sys_sendto(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) ->
         let data = if r[2] == 0 {
             &[]
         } else {
-            thread.vm.lock().get_slice::<u8>(r[1], r[2] as usize)?
+            thread.vm().lock().get_slice::<u8>(r[1], r[2] as usize)?
         };
         write_socket(&*s, data, dst, r[3])
     })
@@ -272,7 +272,10 @@ pub async fn sys_recvfrom(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) 
         let buf = if r[2] == 0 {
             &mut []
         } else {
-            thread.vm.lock().get_mut_slice::<u8>(r[1], r[2] as usize)?
+            thread
+                .vm()
+                .lock()
+                .get_mut_slice::<u8>(r[1], r[2] as usize)?
         };
         if let Some(local) = s.as_any_ref().downcast_ref::<UnixSocket>() {
             return local.receive(buf, r[3]).map(|n| (n, None));
@@ -291,7 +294,7 @@ pub async fn sys_recvfrom(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) 
 }
 
 fn message(thread: &Arc<Thread>, ptr: u64) -> KResult<(u64, u64, u64, usize, u64)> {
-    let ptr = thread.vm.lock().get_ptr::<MsgHdr>(ptr)?;
+    let ptr = thread.vm().lock().get_ptr::<MsgHdr>(ptr)?;
     let msg = unsafe { ptr.read()? };
     if msg.msg_iovlen > 1024 {
         return Err(Errno::EINVAL);
@@ -328,7 +331,7 @@ pub async fn sys_recvmsg(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -
         return Ok(0);
     }
     let cap = thread
-        .vm
+        .vm()
         .lock()
         .get_slice::<IoVec>(iov, count)?
         .iter()
@@ -358,7 +361,7 @@ pub async fn sys_recvmsg(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -
             )?;
         }
     }
-    let header = &mut thread.vm.lock().get_mut_slice::<MsgHdr>(r[1], 1)?[0];
+    let header = &mut thread.vm().lock().get_mut_slice::<MsgHdr>(r[1], 1)?[0];
     header.msg_controllen = 0;
     if local.is_some() {
         header.msg_namelen = 0;

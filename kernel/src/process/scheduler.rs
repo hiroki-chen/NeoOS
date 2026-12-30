@@ -7,24 +7,19 @@
 use core::{
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use lazy_static::lazy_static;
-use spin::RwLock;
+use spin::Once;
 use woke::{waker_ref, Woke};
 
 use crate::{
     arch::{
-        cpu::{cpu_id, CPU_NUM},
-        interrupt::ipi::{send_ipi, IpiType},
+        cpu::{cpu_id, CPU_NUM, MAX_CPU_NUM},
+        interrupt::ipi::wake_cpu,
     },
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
@@ -36,6 +31,15 @@ type RRTask = (Task, TaskInfo);
 // Running and ready tasks both count. State transitions are serialized by
 // the task's lock so repeated wakes only contribute once.
 static RUNNABLE: AtomicU64 = AtomicU64::new(0);
+static IDLE: [AtomicBool; MAX_CPU_NUM] = [const { AtomicBool::new(false) }; MAX_CPU_NUM];
+
+/// Offer a newly independent exec image to an idle processor. A successful
+/// claim reserves one slot until the task is queued and the CPU kicked.
+pub fn claim_idle_cpu() -> Option<usize> {
+    IDLE.iter()
+        .take(*CPU_NUM.get()?)
+        .position(|idle| idle.load(Ordering::Relaxed) && idle.swap(false, Ordering::AcqRel))
+}
 pub fn runnable() -> u64 {
     RUNNABLE.load(Ordering::Relaxed)
 }
@@ -47,8 +51,6 @@ lazy_static! {
     // TODO: Choose time quantum?
     pub static ref RR_SCHEDULER: Scheduler = Scheduler::new(Box::new(RoundRobin::new(100)));
 
-    /// An ugly workaround for SCHED IPI communication mechanism.
-    pub static ref TASK_MIGRATION: RwLock<Option<(u64, u64)>> = RwLock::new(None);
 }
 
 /// Wake outside the interrupt handler, after devices have been serviced.
@@ -73,15 +75,6 @@ pub async fn wait_for_interrupt() {
     .await
 }
 
-/// Calculates the summed priority of the task queue. We simply add them up.
-fn get_cumulative_priority(queue: &VecDeque<Arc<Task>>) -> u64 {
-    queue
-        .iter()
-        .filter(|&task| task.waiting())
-        .map(|task| task.priority)
-        .sum()
-}
-
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScheduleType {
     Fifo,
@@ -96,8 +89,7 @@ pub struct Task {
     future: Mutex<Pin<Box<dyn Future<Output = ()> + 'static + Send>>>,
     /// The state of the current task.
     state: Mutex<ThreadState>,
-    /// The priority of this task.
-    priority: u64,
+    cpu: Arc<AtomicUsize>,
 }
 
 impl Task {
@@ -124,6 +116,10 @@ impl Task {
         let mut state = self.state.lock();
         if matches!(*state, ThreadState::SLEEPING) {
             RUNNABLE.fetch_add(1, Ordering::Relaxed);
+            *state = ThreadState::WAITING;
+            drop(state);
+            wake_cpu(self.cpu.load(Ordering::Acquire));
+            return;
         }
         *state = ThreadState::WAITING;
     }
@@ -155,8 +151,6 @@ pub trait SchedAlgorithm: Send + Sync {
     fn add_task(&self, task: Arc<Task>, task_info: Option<TaskInfo>);
     /// Get the type.
     fn ty(&self) -> ScheduleType;
-    /// Load balance function. This function is invoked when a CPU finishes all its jobs.
-    fn load_balance(&self);
     /// Check if there is runnable task.
     fn is_empty(&self) -> bool;
     /// Init the algorithm.
@@ -172,20 +166,26 @@ pub struct RoundRobin {
     time_quantum: u64,
 }
 
-/// The FIFO algorithm. In FIFO scheduling algorithm, the process which arrives first will be executed first, and the
-/// process which arrives later will be executed next, in the order of their arrival time. The operating system maintains
-/// a queue of processes waiting to be executed, and the CPU is allocated to the process at the head of the queue. Once a
-/// process has completed its execution, it is removed from the queue, and the next process in the queue is executed.
+// A remote enqueue can race with a local dequeue. Keep adjacent CPUs'
+// queue locks and mutable deque headers on separate cache lines.
+#[repr(align(64))]
+struct RunQueue(Mutex<VecDeque<Arc<Task>>>);
+
+/// The CPU set is fixed before the first task is spawned. Publish the
+/// index once so scheduling never modifies a shared reader counter.
 pub struct Fifo {
-    /// The task list is owned by *each* core.
-    task_list: RwLock<BTreeMap<u64, Mutex<VecDeque<Arc<Task>>>>>,
+    queues: Once<Box<[RunQueue]>>,
 }
 
 impl Fifo {
     pub const fn new() -> Self {
         Self {
-            task_list: RwLock::new(BTreeMap::new()),
+            queues: Once::new(),
         }
+    }
+
+    fn queue(&self, cpu: usize) -> Option<&Mutex<VecDeque<Arc<Task>>>> {
+        Some(&self.queues.get()?.get(cpu)?.0)
     }
 }
 
@@ -195,10 +195,9 @@ impl SchedAlgorithm for Fifo {
             kwarn!("add_task(): FIFO ignores the `task_info` struct. You are feeding the algorithm the wrong input.");
         }
 
-        let cpu = cpu_id() as u64;
+        let cpu = task.cpu.load(Ordering::Acquire);
         // Need to check whether this task has been already put into the queue.
-        let task_list = self.task_list.read();
-        let mut task_list = task_list.get(&cpu).unwrap().lock();
+        let mut task_list = self.queue(cpu).expect("invalid target CPU").lock();
 
         match task_list.iter().position(|cur| Arc::ptr_eq(cur, &task)) {
             Some(idx) => {
@@ -208,19 +207,14 @@ impl SchedAlgorithm for Fifo {
 
             None => task_list.push_back(task),
         }
+        drop(task_list);
+        wake_cpu(cpu);
     }
 
     fn first_ready(&self) -> Option<(Arc<Task>, Option<TaskInfo>)> {
-        let cpu = cpu_id() as u64;
-
-        match self.task_list.read().get(&cpu) {
-            Some(task_list) => {
-                let mut lock = task_list.lock();
-                let idx = lock.iter().position(|task| task.waiting())?;
-                Some((lock.remove(idx)?, None))
-            }
-            None => None,
-        }
+        let mut queue = self.queue(cpu_id())?.lock();
+        let idx = queue.iter().position(|task| task.waiting())?;
+        Some((queue.remove(idx)?, None))
     }
 
     fn schedule(&self) -> Option<Arc<Task>> {
@@ -231,51 +225,16 @@ impl SchedAlgorithm for Fifo {
         ScheduleType::Fifo
     }
 
-    fn load_balance(&self) {
-        let cpu = cpu_id() as u64;
-        // Find the busies queue.
-        let groups = self
-            .task_list
-            .read()
-            // Lock is dropped at this point.
-            .iter()
-            .map(|(k, v)| (*k, get_cumulative_priority(&v.lock())))
-            .collect::<Vec<_>>();
-
-        let busiest = groups
-            .into_iter()
-            .max_by(|lhs, rhs| lhs.1.cmp(&rhs.1))
-            .unwrap_or_default()
-            .0;
-
-        if cpu != busiest {
-            // Need to notify the target CPU.
-            TASK_MIGRATION.write().replace((busiest, cpu));
-            send_ipi(|| {}, Some(busiest as _), false, IpiType::Sched);
-        }
-    }
-
     fn is_empty(&self) -> bool {
-        let cpu = cpu_id() as u64;
-        match self.task_list.read().get(&cpu) {
-            Some(task_list) => {
-                task_list
-                    .lock()
-                    .iter()
-                    .filter(|&task| task.waiting())
-                    .count()
-                    == 0
-            }
-            None => true,
-        }
+        self.queue(cpu_id())
+            .is_none_or(|queue| !queue.lock().iter().any(|task| task.waiting()))
     }
 
     fn init(&self) {
-        let cpu_num = CPU_NUM.get().copied().unwrap();
-        (0..cpu_num).for_each(|idx| {
-            self.task_list
-                .write()
-                .insert(idx as u64, Mutex::new(VecDeque::new()));
+        self.queues.call_once(|| {
+            (0..*CPU_NUM.get().unwrap())
+                .map(|_| RunQueue(Mutex::new(VecDeque::new())))
+                .collect()
         });
     }
 }
@@ -295,10 +254,6 @@ impl SchedAlgorithm for RoundRobin {
 
     fn ty(&self) -> ScheduleType {
         ScheduleType::RoundRobin
-    }
-
-    fn load_balance(&self) {
-        unimplemented!()
     }
 
     fn is_empty(&self) -> bool {
@@ -334,7 +289,7 @@ impl Scheduler {
         Self { algorithm }
     }
 
-    pub fn spawn<F>(&self, future: F, task_info: Option<TaskInfo>)
+    pub fn spawn<F>(&self, future: F, cpu: Arc<AtomicUsize>, task_info: Option<TaskInfo>)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -348,7 +303,7 @@ impl Scheduler {
             Arc::new(Task {
                 future: Mutex::new(Box::pin(future)),
                 state: Mutex::new(ThreadState::WAITING),
-                priority: 1, // todo.
+                cpu,
             }),
             task_info,
         );
@@ -362,18 +317,17 @@ impl Scheduler {
         self.algorithm.add_task(task, None);
     }
 
-    pub fn load_balance(&self) {
-        if self.algorithm.is_empty() {
-            // Check if we can move some threads.
-            self.algorithm.load_balance();
+    /// Called with local interrupts disabled. A remote enqueue either
+    /// precedes this final queue check or leaves an IPI pending for STI+HLT.
+    pub fn idle(&self, primary: bool) {
+        let idle = &IDLE[cpu_id()];
+        if !primary {
+            idle.store(true, Ordering::Release);
         }
-    }
-
-    pub fn migrate_task(&self) {
-        let task = TASK_MIGRATION.read();
-        let (src, dst) = task.unwrap();
-
-        // TODO: add me.
+        if self.algorithm.is_empty() {
+            crate::arch::interrupt::wait();
+        }
+        idle.store(false, Ordering::Release);
     }
 
     /// Poll one ready task. Only an empty local run queue permits HLT.

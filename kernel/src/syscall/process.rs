@@ -1,6 +1,7 @@
 //! Syscall interfaces for process and thread.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
+use rcore_fs::vfs::INode;
 
 use crate::{
     arch::interrupt::{Context, SYSCALL_REGS_NUM},
@@ -8,11 +9,12 @@ use crate::{
     fs::file::FileObject,
     process::{
         event::{wait_for_event, Event},
-        exit_process, remove_by_id, search_by_id,
+        exit_process,
+        ld::{ARG_MAX, MAX_ARG_STRLEN},
+        remove_by_id, search_by_id,
         thread::{spawn, Thread, ThreadContext, THREAD_TABLE},
     },
     signal::{SigAction, SIG_IGN},
-    sync::futex::Futex,
     utils::{ptr::Ptr, split_path},
 };
 
@@ -23,10 +25,114 @@ pub fn sys_fork(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    let new_thread = thread.fork(&ctx.get_user_context());
+    let new_thread = thread.fork(&ctx.get_user_context(), false)?;
     let new_pid = new_thread.parent.lock().process_id;
     spawn(new_thread)?;
     Ok(new_pid as _)
+}
+
+/// musl posix_spawn enters its child on a caller-provided stack and reports
+/// failures over a CLOEXEC pipe. Park the caller until the child has
+/// detached on exec or has exited, including after a failed exec.
+pub async fn sys_vfork(thread: &Thread, ctx: &mut ThreadContext, stack: u64) -> KResult<usize> {
+    let mut context = ctx.get_user_context().as_ref().clone();
+    if stack != 0 {
+        if !crate::memory::check_within_user(stack, 1) {
+            return Err(Errno::EINVAL);
+        }
+        context.set_rsp(stack);
+    }
+    let child = thread.fork(&context, true)?;
+    let pid = child.id;
+    let bus = child.parent.lock().event_bus.clone();
+    spawn(child)?;
+    wait_for_event(bus, Event::PROCESS_EXEC | Event::PROCESS_QUIT).await;
+    Ok(pid as usize)
+}
+
+/// Linux x86-64 clone ABI for pthreads. Shared VM, file table, filesystem
+/// and signal dispositions are all represented by the same Process.
+pub async fn sys_clone(
+    thread: &Thread,
+    ctx: &mut ThreadContext,
+    args: [u64; SYSCALL_REGS_NUM],
+) -> KResult<usize> {
+    const CLONE_VM: u64 = 0x100;
+    const CLONE_FS: u64 = 0x200;
+    const CLONE_FILES: u64 = 0x400;
+    const CLONE_SIGHAND: u64 = 0x800;
+    const CLONE_VFORK: u64 = 0x4000;
+    const CLONE_THREAD: u64 = 0x10000;
+    const CLONE_SYSVSEM: u64 = 0x40000;
+    const CLONE_SETTLS: u64 = 0x80000;
+    const CLONE_PARENT_SETTID: u64 = 0x100000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+    const CLONE_DETACHED: u64 = 0x400000;
+
+    let [flags, stack, parent_tid, child_tid, tls, _] = args;
+    if flags == (CLONE_VM | CLONE_VFORK | crate::signal::Signal::SIGCHLD as u64) {
+        return sys_vfork(thread, ctx, stack).await;
+    }
+    let required = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    let allowed = required
+        | CLONE_SYSVSEM
+        | CLONE_SETTLS
+        | CLONE_PARENT_SETTID
+        | CLONE_CHILD_CLEARTID
+        | CLONE_DETACHED;
+    if flags & required != required || flags & !allowed != 0 {
+        return Err(Errno::ENOSYS);
+    }
+    if !crate::memory::check_within_user(stack, 1) {
+        return Err(Errno::EINVAL);
+    }
+    let mut child = ctx.clone();
+    let context = child.get_user_context();
+    context.regs.rax = 0;
+    context.set_rsp(stack);
+    if flags & CLONE_SETTLS != 0 {
+        if tls >= crate::arch::USER_MEM_TOP {
+            return Err(Errno::EPERM);
+        }
+        context.regs.fs = tls;
+    }
+    let parent_tid = (flags & CLONE_PARENT_SETTID != 0).then_some(parent_tid);
+    let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
+        child_tid
+    } else {
+        0
+    };
+    let child = thread.clone_thread(child, parent_tid, clear_tid)?;
+    let tid = child.id;
+    spawn(child)?;
+    Ok(tid as usize)
+}
+
+pub async fn sys_futex(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    const FUTEX_PRIVATE_FLAG: u32 = 128;
+    const FUTEX_WAIT: u32 = 0;
+    const FUTEX_WAKE: u32 = 1;
+    let [addr, op, value, timeout, _, _] = args;
+    if !addr.is_multiple_of(4) {
+        return Err(Errno::EINVAL);
+    }
+    match op as u32 & !FUTEX_PRIVATE_FLAG {
+        FUTEX_WAIT => {
+            let deadline = super::select::timeout(thread, timeout, true)?;
+            crate::sync::futex::wait(thread, addr, value as u32, deadline).await
+        }
+        FUTEX_WAKE => {
+            if !crate::memory::check_within_user(addr, 4) {
+                return Err(Errno::EFAULT);
+            }
+            Ok(thread
+                .parent
+                .lock()
+                .futexes
+                .wake(addr, value as u32 as usize))
+        }
+        _ => Err(Errno::ENOSYS),
+    }
 }
 
 /// Waits for process to change state. On success, returns the process ID of the child whose state has changed.
@@ -159,34 +265,20 @@ pub fn sys_exit(
     let last = proc.threads.len() == 1;
     if !last {
         proc.threads.retain(|&t| t != thread.id);
+        proc.sig_queue.retain(|&(_, dest)| dest != thread.id as i64);
         THREAD_TABLE.write().remove(&thread.id);
-    }
-
-    // When a thread whose clear_child_tid is not NULL terminates, then,
-    // if the thread is sharing memory with other threads, then 0 is
-    // written at the address specified in clear_child_tid and the
-    // kernel performs the following operation:
-    //      futex(clear_child_tid, FUTEX_WAKE, 1, NULL, NULL, 0);
-    // The effect of this operation is to wake a single thread that is
-    // performing a futex wait on the memory location.  Errors from the
-    // futex wake operation are ignored.
-    let clear_child_tid = thread.inner.lock().clear_child_tid;
-    if clear_child_tid != 0 {
-        if let Ok(tid) = thread.vm.lock().get_mut_slice(clear_child_tid, 1) {
-            tid[0] = 0;
-
-            // Get the fast userspace mutex lock.
-            let futex = proc
-                .futexes
-                .entry(clear_child_tid)
-                .or_insert(Arc::new(Futex::new(0)));
-            futex.futex_wake(1);
-        }
     }
 
     drop(proc);
     if last {
         exit_process(&thread.parent, i32::from(error_code as u8) << 8);
+    } else {
+        // Only peers sharing this address space can be waiting for the TID.
+        // The store may fault in a page, so do not hold the VM or process lock.
+        let addr = thread.inner.lock().clear_child_tid;
+        if addr != 0 && super::write_user_record(thread, addr, 0u32).is_ok() {
+            thread.parent.lock().futexes.wake(addr, 1);
+        }
     }
 
     Ok(0)
@@ -328,7 +420,7 @@ pub async fn sys_sched_yield(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    crate::process::scheduler::wait_for_interrupt().await;
+    crate::process::Yield::default().await;
     Ok(0)
 }
 
@@ -355,7 +447,8 @@ pub fn sys_sched_getaffinity(
     if addr == 0 || addr.checked_add(bytes as u64).is_none() {
         return Err(Errno::EFAULT);
     }
-    let vm = thread.vm.lock();
+    let space = thread.vm();
+    let vm = space.lock();
     let mask = vm
         .get_mut_slice::<u8>(addr, bytes)
         .map_err(|_| Errno::EFAULT)?;
@@ -364,6 +457,37 @@ pub fn sys_sched_getaffinity(
         mask[cpu / 8] |= 1 << (cpu % 8);
     }
     Ok(bytes)
+}
+
+/// Linux passes the remainder of the first line as a single optional argument.
+fn shebang(inode: &dyn INode) -> KResult<Option<(String, Option<String>)>> {
+    let mut header = [0; 256];
+    let n = inode
+        .read_at(0, &mut header)
+        .map_err(crate::error::fserror_to_kerror)?;
+    let header = &header[..n];
+    if header.starts_with(b"\x7fELF") {
+        return Ok(None);
+    }
+    let script = header.strip_prefix(b"#!").ok_or(Errno::ENOEXEC)?;
+    let end = script.iter().position(|&c| c == b'\n' || c == 0);
+    if end.is_none() && n == 256 {
+        return Err(Errno::ENOEXEC);
+    }
+    let line = core::str::from_utf8(&script[..end.unwrap_or(script.len())])
+        .map_err(|_| Errno::ENOEXEC)?
+        .trim_matches([' ', '\t', '\r']);
+    if line.is_empty() {
+        return Err(Errno::ENOEXEC);
+    }
+    let (path, arg) = match line.split_once([' ', '\t']) {
+        Some((path, arg)) => (
+            path,
+            Some(String::from(arg.trim_start_matches([' ', '\t']))),
+        ),
+        None => (line, None),
+    };
+    Ok(Some((path.into(), arg)))
 }
 
 /// execve() executes the program referred to by pathname.  This causes the program that is currently being run by the calling
@@ -381,16 +505,65 @@ pub fn sys_execve(
     let argv = syscall_registers[1];
     let envp = syscall_registers[2];
 
-    let pathname = Ptr::new(pathname).read_c_string().unwrap_or_default();
-    let args = Ptr::new(argv).read_c_string_array()?;
+    let pathname = super::fs::read_path(thread, pathname)?;
+    let mut remaining = ARG_MAX;
+    let mut args = Ptr::new(argv).read_c_string_array(&mut remaining, MAX_ARG_STRLEN)?;
     if args.is_empty() {
         return Err(Errno::EINVAL);
     }
-    let mut envp = Ptr::new(envp).read_c_string_array()?;
+    let mut envp = Ptr::new(envp).read_c_string_array(&mut remaining, MAX_ARG_STRLEN)?;
 
     // Read the file from the disk.
     let mut proc = thread.parent.lock();
-    let inode = proc.read_inode(&pathname)?;
+    // Do not replace a shared address space while peers can resume into it.
+    if proc.threads.len() != 1 {
+        return Err(Errno::EBUSY);
+    }
+    // musl implements fexecve through procfs. Execute the original open
+    // inode even if another file has since replaced it at the same path.
+    let exec_fd = pathname
+        .strip_prefix("/proc/self/fd/")
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok());
+    let (mut inode, mut executable) = if let Some(fd) = exec_fd {
+        let FileObject::File(file) = proc.get_fd_ref(fd)? else {
+            return Err(Errno::EACCES);
+        };
+        (file.inode(), file.path.clone())
+    } else {
+        proc.resolve_at(crate::fs::AT_FDCWD as _, &pathname, true, &proc.creds)?
+    };
+
+    // Use the original spelling of each script as the interpreter argument.
+    // In particular, BusyBox selects the sh applet from argv[0].
+    let mut script = pathname;
+    for depth in 0..=5 {
+        proc.creds
+            .check_exec(&inode.metadata().map_err(crate::error::fserror_to_kerror)?)?;
+        let Some((interpreter, option)) = shebang(&*inode)? else {
+            break;
+        };
+        if depth == 5 {
+            return Err(Errno::ELOOP);
+        }
+        if depth == 0
+            && exec_fd.is_some_and(
+                |fd| matches!(proc.get_fd_ref(fd), Ok(FileObject::File(f)) if f.fd_cloexec),
+            )
+        {
+            return Err(Errno::ENOENT);
+        }
+        (inode, executable) =
+            proc.resolve_at(crate::fs::AT_FDCWD as _, &interpreter, true, &proc.creds)?;
+        args.splice(
+            ..1,
+            core::iter::once(interpreter.clone())
+                .chain(option)
+                .chain(core::iter::once(script)),
+        );
+        script = interpreter;
+    }
+    let pathname = executable;
 
     // Only this immutable inode can start the authentication program
     // with effective UID 0. A disk copy, name or mode bit never suffices.
@@ -405,24 +578,16 @@ pub fn sys_execve(
         creds.uid.effective = 0;
         envp.clear();
     }
-    // The initial stack writer has four mapped pages, including pointer
-    // arrays, auxv and the second copy of the executable name.
-    let size = args
-        .iter()
-        .chain(&envp)
-        .try_fold(512 + args[0].len(), |n, s| n.checked_add(s.len() + 9))
-        .ok_or(Errno::E2BIG)?;
-    if size > 4 * crate::arch::PAGE_SIZE {
-        return Err(Errno::E2BIG);
-    }
-    let mut vm = thread.vm.lock();
+    let space = thread.exec_space();
+    let mut vm = space.lock();
     let name = split_path(&pathname)?.1;
-    let (stack_top, elf_entry) = Thread::create_memory(&inode, name, args, envp, &mut vm, &creds)?;
+    let cmdline = crate::process::Process::arguments(&args);
+    let (stack_top, elf_entry) =
+        Thread::create_memory(&inode, &pathname, args, envp, &mut vm, &creds)?;
     creds.uid.saved = creds.uid.effective;
     creds.gid.saved = creds.gid.effective;
     proc.creds = creds;
     if auth {
-        proc.opened_files.retain(|&fd, _| fd < 3);
         proc.umask = 0o077;
     }
     // exec preserves ignored dispositions and the signal mask.
@@ -433,20 +598,28 @@ pub fn sys_execve(
     }
     {
         let mut inner = thread.inner.lock();
+        // set_tid_address points into the previous image. Even a valid
+        // mapping at that address now belongs to the new executable.
+        inner.clear_child_tid = 0;
         inner.saved_signals.clear();
         inner.sigaltstack = Default::default();
     }
 
     // Close files.
     proc.execed = true;
-    proc.exec_path = pathname.clone();
+    proc.cmdline = cmdline;
+    proc.name = name.into();
+    proc.exec_path = pathname;
     let should_close = proc
         .opened_files
         .iter()
-        .filter(|&(fd, file)| match file {
-            FileObject::File(file) => file.fd_cloexec,
-            FileObject::Socket(socket) => socket.cloexec(),
-            FileObject::Epoll(epoll) => epoll.epoll_cloexec,
+        .filter(|&(&fd, file)| {
+            (auth && fd >= 3)
+                || match file {
+                    FileObject::File(file) => file.fd_cloexec,
+                    FileObject::Socket(socket) => socket.cloexec(),
+                    FileObject::Epoll(epoll) => epoll.epoll_cloexec,
+                }
         })
         .map(|item| item.0)
         .copied()
@@ -457,6 +630,8 @@ pub fn sys_execve(
     });
 
     vm.validate();
+    thread.finish_exec(&mut proc, &space);
+    proc.event_bus.lock().set(Event::PROCESS_EXEC);
     drop(vm);
     drop(proc);
 

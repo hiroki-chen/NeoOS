@@ -25,14 +25,14 @@ pub fn sys_rt_sigaction(
         if matches!(Signal::from(args[0]), Signal::SIGSTOP | Signal::SIGKILL) {
             return Err(Errno::EINVAL);
         }
-        let ptr = thread.vm.lock().get_ptr::<SigAction>(args[1])?;
+        let ptr = thread.vm().lock().get_ptr::<SigAction>(args[1])?;
         Some(unsafe { ptr.read()? })
     } else {
         None
     };
     let mut process = thread.parent.lock();
     if args[2] != 0 {
-        let ptr = thread.vm.lock().get_mut_ptr::<SigAction>(args[2])?;
+        let ptr = thread.vm().lock().get_mut_ptr::<SigAction>(args[2])?;
         unsafe { ptr.write(process.actions[signo])? };
     }
     if let Some(action) = new {
@@ -163,7 +163,7 @@ pub fn sys_rt_sigprocmask(
     }
     let current = thread.inner.lock().sigmask;
     let new = if set != 0 {
-        let ptr = thread.vm.lock().get_ptr::<SigSet>(set)?;
+        let ptr = thread.vm().lock().get_ptr::<SigSet>(set)?;
         let requested = unsafe { ptr.read()? };
         Some(match how {
             SIG_BLOCK => SigSet(current.0 | requested.0),
@@ -175,7 +175,7 @@ pub fn sys_rt_sigprocmask(
         None
     };
     if oldset != 0 {
-        let ptr = thread.vm.lock().get_mut_ptr::<SigSet>(oldset)?;
+        let ptr = thread.vm().lock().get_mut_ptr::<SigSet>(oldset)?;
         unsafe { ptr.write(current)? };
     }
     if let Some(mask) = new {
@@ -190,7 +190,7 @@ pub async fn sys_rt_sigsuspend(thread: &Thread, set: u64, size: u64) -> KResult<
     if size as usize != core::mem::size_of::<SigSet>() {
         return Err(Errno::EINVAL);
     }
-    let ptr = thread.vm.lock().get_ptr::<SigSet>(set)?;
+    let ptr = thread.vm().lock().get_ptr::<SigSet>(set)?;
     let mask = unsafe { ptr.read()? };
     {
         let mut inner = thread.inner.lock();

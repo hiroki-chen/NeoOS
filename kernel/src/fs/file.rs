@@ -18,7 +18,7 @@ use crate::{
     function, kwarn,
     memory::KernelFrameAllocator,
     mm::{
-        callback::{FileArenaCallback, INodeWrapper},
+        callback::{FileArenaCallback, FileMapMode},
         Arena, ArenaType,
     },
     net::Socket,
@@ -43,13 +43,6 @@ bitflags! {
             const SYNC = 0b100000;
             const DIRECT = 0b1000000;
         }
-}
-
-/// Minimum `file-like` trait.
-pub trait ReadAsFile: Clone + Sync + Send + 'static {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize>;
-
-    fn inode(&self) -> u64;
 }
 
 /// flock - apply or remove an advisory lock on an open file.
@@ -212,16 +205,25 @@ impl File {
             return Err(Errno::EACCES);
         }
 
+        let mode = if area.flags as u64 & crate::sys::MAP_SHARED == 0 {
+            FileMapMode::Private
+        } else if options.contains(FileOpenOption::WRITE) {
+            FileMapMode::SharedWritable
+        } else {
+            FileMapMode::SharedReadOnly
+        };
         let thread = current().unwrap();
-        let mut vm = thread.vm.lock();
+        let space = thread.vm();
+        let mut vm = space.lock();
         vm.add(Arena {
             range: area.start_vaddr as u64..area.end_vaddr as u64,
             flags: prot.into(),
             callback: Box::new(FileArenaCallback {
-                file: INodeWrapper(self.inode.clone()),
+                file: self.inode.clone(),
+                mode,
                 mem_start: area.start_vaddr as _,
                 file_start: area.offset as _,
-                file_end: (area.offset + area.end_vaddr - area.start_vaddr) as _,
+                file_end: (area.offset + (area.end_vaddr - area.start_vaddr)) as _,
                 frame_allocator: KernelFrameAllocator,
             }),
             // Heap ?!

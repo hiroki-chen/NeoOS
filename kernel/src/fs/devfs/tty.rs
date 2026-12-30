@@ -486,7 +486,8 @@ impl TtyInode {
             return Err(Errno::EFAULT);
         }
         let thread = current()?;
-        let vm = thread.vm.lock();
+        let space = thread.vm();
+        let vm = space.lock();
         if matches!(cmd, TCGETS | TIOCGWINSZ) {
             vm.get_mut_slice::<u8>(addr, len)
                 .map_err(|_| Errno::EFAULT)?;

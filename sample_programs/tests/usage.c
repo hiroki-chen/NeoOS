@@ -24,6 +24,40 @@ static long cpu_us(void) {
     return t.tv_sec * 1000000L + t.tv_nsec / 1000;
 }
 
+// Mix resident and untouched pages in both a stack and a private mapping.
+// Protection changes before first touch must survive a subsequent fork.
+static int private_pages(void) {
+    volatile unsigned char stack[128 * 1024];
+    volatile unsigned char *p = mmap(NULL, 4 * 1024 * 1024, PROT_NONE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    CHECK(mprotect((void *)p, 4 * 1024 * 1024, PROT_READ | PROT_WRITE) == 0);
+    stack[0] = 17;
+    p[0] = 23;
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        if (stack[0] != 17 || p[0] != 23 || p[3 * 1024 * 1024] != 0)
+            _exit(1);
+        stack[0] = 31;
+        p[0] = 37;
+        p[3 * 1024 * 1024] = 41;
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(stack[0] == 17 && p[0] == 23 && p[3 * 1024 * 1024] == 0);
+    CHECK(munmap((void *)(p + 1), 1) == -1 && errno == EINVAL);
+    CHECK(munmap((void *)p, 0) == -1 && errno == EINVAL);
+    p[4096] = 53;
+    p[8192] = 59;
+    CHECK(munmap((void *)(p + 4096), 1) == 0);
+    CHECK(mprotect((void *)(p + 4096), 4096, PROT_READ) == -1 && errno == ENOMEM);
+    CHECK(p[0] == 23 && p[8192] == 59);
+    CHECK(munmap((void *)p, 4 * 1024 * 1024) == 0);
+    return 0;
+}
+
 int main(void) {
     volatile unsigned char *p = mmap(NULL, 4097, PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -62,7 +96,13 @@ int main(void) {
         do {
             for (int i = 0; i < 50000; i++) acc = 33 * acc + i;
         } while (cpu_us() - first < 30000);
-        for (int i = 0; i < 250; ++i) syscall(SYS_getpid);
+        // A fast host may finish the first batch before an accounting
+        // tick. Bound the retries so a broken system clock still fails.
+        for (int batch = 0; batch < 256; ++batch) {
+            for (int i = 0; i < 250; ++i) syscall(SYS_getpid);
+            if (getrusage(RUSAGE_SELF, &ru) != 0) _exit(1);
+            if (micros(ru.ru_stime) > 0) break;
+        }
         _exit(0);
     }
     memset(&ru, 0xab, sizeof(ru));
@@ -76,6 +116,7 @@ int main(void) {
     CHECK(micros(children.ru_stime) == micros(ru.ru_stime));
     CHECK(times(&after) >= 0 && after.tms_cutime + after.tms_cstime >= 2);
     CHECK(wait4(pid, &status, WNOHANG, &ru) == -1 && errno == ECHILD);
+    CHECK(private_pages() == 0);
     printf("usage test PASSED (user %ld us, sys %ld us)\n",
            micros(children.ru_utime), micros(children.ru_stime));
     return 0;

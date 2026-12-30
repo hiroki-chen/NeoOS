@@ -32,7 +32,7 @@ pub fn sys_getrandom(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<
 
     // Short reads bound work between scheduling points for large requests.
     let len = (args[1] as usize).min(32 * 1024);
-    let buf = thread.vm.lock().get_mut_slice::<u8>(args[0], len)?;
+    let buf = thread.vm().lock().get_mut_slice::<u8>(args[0], len)?;
     crate::random::fill(buf);
     Ok(len)
 }
@@ -58,7 +58,8 @@ pub fn sys_arch_prctl(
 
     let code = syscall_registers[0];
     let addr = syscall_registers[1];
-    let vm = thread.vm.lock();
+    let space = thread.vm();
+    let vm = space.lock();
 
     match code {
         ARCH_SET_FS | ARCH_SET_GS if addr >= crate::arch::USER_MEM_TOP => Err(Errno::EPERM),
@@ -97,7 +98,7 @@ pub fn sys_uname(
 ) -> KResult<usize> {
     let buf = syscall_registers[0];
 
-    let buf_ptr = thread.vm.lock().get_mut_ptr(buf)?;
+    let buf_ptr = thread.vm().lock().get_mut_ptr(buf)?;
 
     unsafe {
         buf_ptr.write(Utsname::default_uname())?;
@@ -117,6 +118,7 @@ pub fn sys_sysinfo(thread: &Arc<Thread>, addr: u64) -> KResult<usize> {
     let procs = crate::process::thread::THREAD_TABLE.read().len();
     let info = SysInfo {
         uptime: tick_microsecond().as_secs() as i64,
+        loads: crate::process::usage::load_averages(),
         totalram: total as u64,
         freeram: free as u64,
         procs: procs.min(u16::MAX as usize) as u16,
@@ -124,7 +126,7 @@ pub fn sys_sysinfo(thread: &Arc<Thread>, addr: u64) -> KResult<usize> {
         ..SysInfo::default()
     };
     let dst = thread
-        .vm
+        .vm()
         .lock()
         .get_mut_slice::<u8>(addr, size)
         .map_err(|_| Errno::EFAULT)?;
@@ -144,7 +146,8 @@ pub fn sys_gettimeofday(
 
     let time = realtime()?;
 
-    let vm = thread.vm.lock();
+    let space = thread.vm();
+    let vm = space.lock();
     if tz != 0 {
         unsafe {
             vm.get_mut_ptr(tz)?.write(Timezone {
@@ -176,7 +179,7 @@ pub fn sys_time(
 
     let tloc = syscall_registers[0];
     if tloc != 0 {
-        let p_tloc = thread.vm.lock().get_mut_ptr(tloc)?;
+        let p_tloc = thread.vm().lock().get_mut_ptr(tloc)?;
         unsafe {
             p_tloc.write(Time {
                 time: time.as_secs() as _,
@@ -199,7 +202,7 @@ pub fn sys_clock_gettime(
     };
     unsafe {
         thread
-            .vm
+            .vm()
             .lock()
             .get_mut_ptr(syscall_registers[1])?
             .write(timespec(time))?;
@@ -239,7 +242,7 @@ pub async fn sys_nanosleep(
     if request == 0 {
         return Err(Errno::EFAULT);
     }
-    let ts = unsafe { thread.vm.lock().get_ptr::<Timespec>(request)?.read()? };
+    let ts = unsafe { thread.vm().lock().get_ptr::<Timespec>(request)?.read()? };
     if ts.tv_sec > i64::MAX as u64 || ts.tv_nsec >= 1_000_000_000 {
         return Err(Errno::EINVAL);
     }
@@ -261,7 +264,7 @@ pub async fn sys_nanosleep(
             if !absolute && remaining != 0 {
                 unsafe {
                     thread
-                        .vm
+                        .vm()
                         .lock()
                         .get_mut_ptr(remaining)?
                         .write(timespec(left))?;
@@ -349,7 +352,7 @@ pub fn sys_rlimit(thread: &Thread, syscall: u64, args: [u64; SYSCALL_REGS_NUM]) 
     // Copy input before writing anything. prlimit64 permits aliased buffers
     // and unaligned addresses. Faults must run outside the VM lock.
     let new = if input != 0 {
-        let bytes = thread.vm.lock().get_slice::<[u8; 16]>(input, 1)?;
+        let bytes = thread.vm().lock().get_slice::<[u8; 16]>(input, 1)?;
         let bytes = bytes[0];
         Some([
             u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
@@ -359,7 +362,7 @@ pub fn sys_rlimit(thread: &Thread, syscall: u64, args: [u64; SYSCALL_REGS_NUM]) 
         None
     };
     if output != 0 {
-        thread.vm.lock().get_mut_slice::<u8>(output, 16)?;
+        thread.vm().lock().get_mut_slice::<u8>(output, 16)?;
     }
     let target = if pid == 0 || pid == thread.id {
         thread.parent.clone()
@@ -421,7 +424,7 @@ pub fn sys_itimer(thread: &Thread, syscall: u64, regs: [u64; SYSCALL_REGS_NUM]) 
         let timer = if regs[1] == 0 {
             (0, 0)
         } else {
-            let src = thread.vm.lock().get_slice::<[i64; 4]>(regs[1], 1)?;
+            let src = thread.vm().lock().get_slice::<[i64; 4]>(regs[1], 1)?;
             let [a, b, c, d] = src[0];
             (micros(a, b)?, micros(c, d)?)
         };
@@ -430,7 +433,7 @@ pub fn sys_itimer(thread: &Thread, syscall: u64, regs: [u64; SYSCALL_REGS_NUM]) 
     if output == 0 && new.is_some() {
         alarm::exchange(&thread.parent, new);
     } else {
-        let dst = thread.vm.lock().get_mut_slice::<[u64; 4]>(output, 1)?;
+        let dst = thread.vm().lock().get_mut_slice::<[u64; 4]>(output, 1)?;
         let (interval, left) = alarm::exchange(&thread.parent, new);
         dst[0] = [
             interval / SECOND,

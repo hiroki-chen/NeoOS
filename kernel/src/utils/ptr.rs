@@ -124,57 +124,47 @@ where
 }
 
 impl Ptr<u8> {
-    /// Reads a C-stryle string into the kernel and converts it to a Rust-style one.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let ptr = 0xdeadbeef as *const u8;
-    /// let s = Ptr::new(ptr as *mut u8).read_c_string().expect("failed to read!");
-    /// ```
-    pub fn read_c_string(&self) -> KResult<String> {
-        let ptr = self.ptr as *const u8;
-        if ptr.is_null() {
-            Ok("".to_string())
-        } else {
-            let mut s = Vec::new();
-            for i in 0.. {
-                let byte = unsafe { copy_from_user(ptr.add(i)) }?;
-                if byte == 0 {
-                    break;
-                }
-                s.push(byte);
+    /// The limit includes the terminating NUL. Never scan beyond the budget
+    /// while collecting a string from a potentially unterminated user buffer.
+    fn read_c_string(&self, limit: usize) -> KResult<String> {
+        let mut bytes = Vec::new();
+        for offset in 0..limit {
+            let addr = self.as_ptr().wrapping_add(offset);
+            let byte = unsafe { copy_from_user(addr) }.map_err(|_| Errno::EFAULT)?;
+            if byte == 0 {
+                return String::from_utf8(bytes).map_err(|_| Errno::EFAULT);
             }
-
-            String::from_utf8(s).map_err(|_| Errno::EFAULT)
+            bytes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+            bytes.push(byte);
         }
+        Err(Errno::E2BIG)
     }
 
-    /// Reads a C-stryle string array (i.e., const char* arr[]) into the kernel and converts it to a [`Vec<String>`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let ptr = 0xdeadbeef as *const u8;
-    /// let s = Ptr::new(ptr as *mut u8).read_c_string_array().expect("failed to read!");
-    /// println!("the array is {:?}", s);
-    /// ```
-    pub fn read_c_string_array(&self) -> KResult<Vec<String>> {
+    /// Charge strings, NULs and their pointer slots to one argv/envp budget.
+    pub fn read_c_string_array(
+        &self,
+        remaining: &mut usize,
+        max_string: usize,
+    ) -> KResult<Vec<String>> {
+        let mut strings = Vec::new();
         if self.is_null() {
-            return Ok(Vec::new());
-        } else {
-            let mut res = Vec::new();
-            let ptr = self.ptr as *const *const u8;
-
-            for i in 0.. {
-                let str_ptr = unsafe { copy_from_user(ptr.add(i)) }?;
-                if str_ptr.is_null() {
-                    break;
-                }
-                res.push(Ptr::new(str_ptr as _).read_c_string()?);
+            return Ok(strings);
+        }
+        const WORD: usize = core::mem::size_of::<usize>();
+        // Read as bytes so an unaligned user pointer array is valid too.
+        let mut cursor = self.as_ptr().cast::<[u8; WORD]>();
+        loop {
+            let bytes = unsafe { copy_from_user(cursor) }.map_err(|_| Errno::EFAULT)?;
+            let addr = usize::from_ne_bytes(bytes);
+            if addr == 0 {
+                return Ok(strings);
             }
-
-            Ok(res)
+            let available = remaining.checked_sub(WORD).ok_or(Errno::E2BIG)?;
+            let s = Ptr::new(addr as u64).read_c_string(available.min(max_string))?;
+            *remaining = available - (s.len() + 1);
+            strings.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+            strings.push(s);
+            cursor = cursor.wrapping_add(1);
         }
     }
 }

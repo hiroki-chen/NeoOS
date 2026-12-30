@@ -197,7 +197,9 @@ mod arch {
         pub unsafe fn restore(flags: usize) {
             IRQ.with(|i| i.set(flags))
         }
+        pub fn wait() {}
         pub mod ipi {
+            pub fn wake_cpu(_: usize) {}
             pub enum IpiType {
                 Sched,
             }
@@ -425,7 +427,7 @@ fn scheduler_skips_sleepers_and_preserves_wake_during_poll() {
         },
         task::Poll,
     };
-    arch::cpu::CPU_NUM.call_once(|| 1);
+    arch::cpu::CPU_NUM.call_once(|| 2);
     let sched = scheduler::Scheduler::new(Box::new(scheduler::Fifo::new()));
     sched.init();
     let polls = Arc::new(AtomicUsize::new(0));
@@ -437,6 +439,7 @@ fn scheduler_skips_sleepers_and_preserves_wake_during_poll() {
             }
             Poll::Pending
         }),
+        Arc::new(AtomicUsize::new(0)),
         None,
     );
     let other = Arc::new(AtomicUsize::new(0));
@@ -448,6 +451,7 @@ fn scheduler_skips_sleepers_and_preserves_wake_during_poll() {
                 scheduler::wait_for_interrupt().await;
             }
         },
+        Arc::new(AtomicUsize::new(0)),
         None,
     );
     // A poll that wakes itself stays runnable without another interrupt.
@@ -463,6 +467,81 @@ fn scheduler_skips_sleepers_and_preserves_wake_during_poll() {
     }
     assert_eq!(polls.load(SeqCst), 2);
     assert_eq!(other.load(SeqCst), 8);
+}
+
+#[test]
+fn scheduler_publishes_each_cpu_queue_once() {
+    use arch::cpu::{CPU, CPU_NUM};
+    use std::sync::{atomic::AtomicUsize, Arc};
+
+    CPU_NUM.call_once(|| 2);
+    let sched = scheduler::Scheduler::new(Box::new(scheduler::Fifo::new()));
+    sched.init();
+    std::thread::scope(|scope| {
+        for cpu in 0..2 {
+            let sched = &sched;
+            scope.spawn(move || {
+                CPU.set(cpu);
+                for _ in 0..128 {
+                    let target = 1 - cpu;
+                    sched.spawn(
+                        async move { assert_eq!(CPU.get(), target) },
+                        Arc::new(AtomicUsize::new(target)),
+                        None,
+                    );
+                }
+            });
+        }
+    });
+    // Repeating initialization must preserve work already queued remotely.
+    sched.init();
+    for cpu in 0..2 {
+        CPU.set(cpu);
+        for _ in 0..128 {
+            assert!(sched.start_schedule());
+        }
+        assert!(!sched.start_schedule());
+    }
+    CPU.set(0);
+}
+
+#[test]
+fn scheduler_moves_a_yielding_task_to_the_selected_cpu_once() {
+    use arch::cpu::{CPU, CPU_NUM};
+    use std::{
+        future::poll_fn,
+        sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Arc,
+        },
+        task::Poll,
+    };
+    CPU_NUM.call_once(|| 2);
+    let sched = scheduler::Scheduler::new(Box::new(scheduler::Fifo::new()));
+    sched.init();
+    let target = Arc::new(AtomicUsize::new(0));
+    let selected = target.clone();
+    sched.spawn(
+        poll_fn(move |cx| {
+            if selected.load(SeqCst) == 0 {
+                assert_eq!(CPU.get(), 0);
+                selected.store(1, SeqCst);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                assert_eq!(CPU.get(), 1);
+                Poll::Ready(())
+            }
+        }),
+        target,
+        None,
+    );
+    assert!(sched.start_schedule());
+    assert!(!sched.start_schedule());
+    CPU.set(1);
+    assert!(sched.start_schedule());
+    assert!(!sched.start_schedule());
+    CPU.set(0);
 }
 
 #[test]

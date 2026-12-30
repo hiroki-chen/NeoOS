@@ -36,6 +36,15 @@ pub fn sys_mmap(
     if length == 0 || (flags & MAP_FIXED != 0 && !is_page_aligned(addr)) {
         return Err(Errno::EINVAL);
     }
+    if flags & MAP_ANONYMOUS == 0 {
+        let offset = syscall_registers[5];
+        if !is_page_aligned(offset) {
+            return Err(Errno::EINVAL);
+        }
+        if offset.checked_add(length).is_none() {
+            return Err(Errno::EOVERFLOW);
+        }
+    }
     if flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED != 0 {
         return Err(Errno::ENOSYS);
     }
@@ -53,7 +62,14 @@ pub fn sys_mmap(
     let mut proc = thread.parent.lock();
 
     if flags & MAP_FIXED == 0 {
-        addr = page_frame_number(thread.vm.lock().cur_heap_end() + PAGE_SIZE as u64 - 1);
+        let space = thread.vm();
+        let vm = space.lock();
+        addr = page_frame_number(vm.cur_heap_end() + PAGE_SIZE as u64 - 1);
+        if !crate::memory::check_within_user(addr, length as usize)
+            || !vm.is_free(addr, length as usize)
+        {
+            return Err(Errno::ENOMEM);
+        }
     }
     // Check the complete range before removing a fixed mapping or walking
     // page tables. No user mapping may enter the noncanonical gap.
@@ -62,13 +78,13 @@ pub fn sys_mmap(
     }
 
     if flags & MAP_FIXED != 0 {
-        thread.vm.lock().remove_addr(addr, length as _)?;
+        thread.vm().lock().remove_addr(addr, length as _)?;
     }
 
     if flags & MAP_ANONYMOUS != 0 {
         let callback = Box::new(UserArenaCallback::new(KernelFrameAllocator));
 
-        thread.vm.lock().add(Arena {
+        thread.vm().lock().add(Arena {
             range: addr..addr + length,
             flags: prot.into(),
             callback,
@@ -93,7 +109,6 @@ pub fn sys_mmap(
                 offset: offset as _,
             };
 
-            kinfo!("{addr:#x}");
             file.mmap(&area).map(|_| addr as usize)
         } else {
             Err(Errno::EINVAL)
@@ -107,6 +122,17 @@ pub fn sys_munmap(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
+    let [addr, length, ..] = syscall_registers;
+    let length = length
+        .checked_next_multiple_of(PAGE_SIZE as u64)
+        .ok_or(Errno::EINVAL)?;
+    if length == 0
+        || !is_page_aligned(addr)
+        || !crate::memory::check_within_user(addr, length as usize)
+    {
+        return Err(Errno::EINVAL);
+    }
+    thread.vm().lock().remove_addr(addr, length as usize)?;
     Ok(0)
 }
 
@@ -134,15 +160,11 @@ pub fn sys_mprotect(
         return Err(Errno::EINVAL);
     }
 
-    let mut vm = thread.vm.lock();
-    let arena = vm
-        .iter_mut()
-        // Now we assume that some arena must "contain" the mprotected area.
-        .find(|arena| arena.subset_of(addr..addr + len))
-        .ok_or(Errno::ENOMEM)?;
-
-    arena.flags = ArenaFlags::from(prot);
-
+    let end = (addr + len).next_multiple_of(PAGE_SIZE as u64);
+    thread
+        .vm()
+        .lock()
+        .protect(addr..end, ArenaFlags::from(prot))?;
     Ok(0)
 }
 
@@ -157,7 +179,8 @@ pub fn sys_brk(
     let addr = syscall_registers[0];
 
     // Check if `addr` is within the valid range.
-    let vm = thread.vm.lock();
+    let space = thread.vm();
+    let vm = space.lock();
     let cur_end = vm.cur_heap_end();
 
     // Only handle `brk(NULL)` request.

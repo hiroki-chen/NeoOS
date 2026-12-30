@@ -162,12 +162,18 @@ its foreground process group.
 `socketpair(AF_UNIX, ...)` supports unnamed stream, datagram and sequenced
 packet pairs. Pathname sockets and descriptor passing are unsupported.
 
+`eventfd` and `eventfd2` support nonblocking counters and semaphore mode.
+The Git HTTPS helper uses a counter to wake libcurl. Git also uses musl
+threads while receiving a pack. NeoOS implements the shared-process
+`clone` flags used by musl, per-thread TLS, and process-local `FUTEX_WAIT`
+and `FUTEX_WAKE`. An `execve` with live sibling threads returns `EBUSY`.
+
 ## Process time
 
 `wait4`, `getrusage`, `times` and the CPU clocks use the calibrated x86
 timestamp counter. Only time spent running a task contributes to its CPU
-time. The kernel accounts for reaped descendants once. Each process has
-one thread, so process and thread CPU clocks currently agree. Resource
+time. The kernel accounts for reaped descendants once. The process and
+thread CPU clocks both report process-wide totals, including sibling threads. Resource
 counters other than CPU time are returned as zero.
 
 `alarm`, `getitimer` and `setitimer` share one `ITIMER_REAL` timer per process.
@@ -212,7 +218,12 @@ Removal waits for in-flight handlers, so a handler must defer its own
 removal to task context.
 
 The network driver list uses the same publication scheme. A poll sees a
-consistent set of devices.
+consistent set of devices. A thread pins its address-space binding just
+long enough to clone the handle. A successful vfork child exec replaces
+the borrowed binding and releases the old one before waking the parent.
+The memory manager still serializes page-table changes. The scheduler
+publishes its per-CPU queue array once at boot and only locks the selected
+queue.
 
 ## Networking
 

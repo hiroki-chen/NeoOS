@@ -78,6 +78,30 @@ pub fn send_startup_ipi(dst: u64) {
     lapic.set_icr(icr);
 }
 
+/// The timer broadcasts a wakeup without a callback or completion counter.
+/// Keep this path independent of the kernel heap.
+pub fn wake_other_cpus() {
+    let this_cpu = cpu_id();
+    let lock = LOCAL_APIC.read();
+    let lapic = lock.get(&this_cpu).unwrap();
+    for cpu in CPUS.iter().filter_map(|slot| slot.get()) {
+        if cpu.cpu_id != this_cpu {
+            lapic.send_ipi(cpu.cpu_id as _, IpiType::WakeUp as _);
+        }
+    }
+}
+
+/// Kick a queue after making a remote task runnable. No callback or
+/// acknowledgement is needed, including when the target is already awake.
+pub fn wake_cpu(target: usize) {
+    let current = cpu_id();
+    if target != current {
+        if let Some(apic) = LOCAL_APIC.read().get(&current) {
+            apic.send_ipi(target as u8, IpiType::WakeUp as u8);
+        }
+    }
+}
+
 /// This function sends the callback `cb` to `target` if `target` is not [`None`]; otherwise, all cores will receive an
 /// IPI. Also, `sync` denotes whether we should wait all cores to finish their IPI jobs. If so, we give a hint
 /// [`core::hint::spin_loop`] to the invoker and put it to wait state.

@@ -381,6 +381,9 @@ pub fn send_signal_locked(process: &mut Process, dest: i64, info: SigInfo) {
 /// handler's mask, including the current signal unless SA_NODEFER is set.
 pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
     let mut process = thread.parent.lock();
+    if process.exited() {
+        return true;
+    }
     let Some(index) = pending(&process, thread) else {
         return false;
     };
@@ -452,7 +455,7 @@ fn install_handler(
         },
         info,
     };
-    let dest = thread.vm.lock().get_mut_ptr::<SigFrame>(sp).ok()?;
+    let dest = thread.vm().lock().get_mut_ptr::<SigFrame>(sp).ok()?;
     unsafe {
         dest.write(frame).ok()?;
     }

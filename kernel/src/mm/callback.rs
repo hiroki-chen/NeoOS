@@ -2,15 +2,14 @@
 
 use core::{fmt::Debug, marker::PhantomData};
 
-use alloc::{boxed::Box, format, sync::Arc};
+use alloc::{boxed::Box, sync::Arc};
 use rcore_fs::vfs::INode;
 use x86_64::VirtAddr;
 
 use crate::{
     arch::{mm::paging::PageTableBehaviors, PAGE_SIZE},
     error::{fserror_to_kerror, KResult},
-    fs::file::ReadAsFile,
-    memory::{page_frame_number, FrameAlloc},
+    memory::{page_frame_number, FrameAlloc, KernelFrameAllocator},
 };
 
 use super::{check_permission, AccessType, ArenaFlags};
@@ -30,10 +29,9 @@ pub trait ArenaCallback: Debug + Send + Sync + 'static {
 
     fn unmap(&self, page_table: &mut dyn PageTableBehaviors, addr: VirtAddr);
 
-    /// Kernel interrupt handler -> kernel::handle_page_fault -> thread.vm::handle_page_fault ->
-    /// arena::callback::handle_page_fault (this interface).
-    fn handle_page_fault(&self, page_table: &mut dyn PageTableBehaviors, addr: u64) -> bool {
-        self.do_handle_page_fault(page_table, addr, AccessType::all())
+    /// Sparse anonymous ranges need no PTE until their first access.
+    fn sparse(&self) -> bool {
+        false
     }
 
     fn do_handle_page_fault(
@@ -41,14 +39,20 @@ pub trait ArenaCallback: Debug + Send + Sync + 'static {
         page_table: &mut dyn PageTableBehaviors,
         addr: u64,
         access_type: AccessType,
+        _flags: &ArenaFlags,
     ) -> bool;
 
-    fn inode(&self) -> u64 {
-        0
+    fn file_backed(&self) -> bool {
+        false
     }
 
-    fn shared(&self) -> bool {
-        false
+    /// File offset, device and inode for /proc/<pid>/maps.
+    fn mapping(&self, _start: u64) -> (u64, usize, usize) {
+        (0, 0, 0)
+    }
+
+    fn shared_file(&self) -> Option<&FileArenaCallback> {
+        None
     }
 }
 
@@ -58,14 +62,22 @@ impl Clone for Box<dyn ArenaCallback> {
     }
 }
 
-/// The callback for a file that allocates memory and maps it into the memory.
+/// Retain the original open permissions across close, fork and mprotect.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FileMapMode {
+    Private,
+    SharedReadOnly,
+    SharedWritable,
+}
+
 #[derive(Clone)]
-pub struct FileArenaCallback<F, A> {
-    pub file: F,
+pub struct FileArenaCallback {
+    pub file: Arc<dyn INode>,
+    pub mode: FileMapMode,
     pub mem_start: u64,
     pub file_start: u64,
     pub file_end: u64,
-    pub frame_allocator: A,
+    pub frame_allocator: KernelFrameAllocator,
 }
 
 /// The callback for virtual memory mappings like `mmap` would do.
@@ -121,11 +133,12 @@ where
     }
 }
 
-impl<F, A> FileArenaCallback<F, A>
-where
-    F: ReadAsFile,
-    A: FrameAlloc,
-{
+impl FileArenaCallback {
+    pub fn offset(&self, addr: u64) -> u64 {
+        page_frame_number(self.file_start)
+            + (page_frame_number(addr) - page_frame_number(self.mem_start))
+    }
+
     /// After a new entry is created, we need to copy the file to that entry.
     pub fn fill_data(
         &self,
@@ -134,21 +147,15 @@ where
     ) -> KResult<usize> {
         // Destination virtual memory region.
         let dst = page_table.get_page_slice_mut(addr)?;
-        // Prepare source buffer. Memory offset + file base.
-        // We always copy a page, so there is a need to round up the address.
-        let file_offset = page_frame_number(addr.as_u64()) + self.file_start - self.mem_start;
-
-        // This function still contain some minor bug. Fix it.
-        let read_size = (self.file_end as isize - file_offset as isize)
-            // If the read_size becomes zero, it usually happens when the file size is smaller than the memory
-            // size for some sectiosn like .bss or .data.
-            // .max((self.file_end - self.file_start) as _)
-            .min(PAGE_SIZE as isize)
-            .max(0) as usize;
-
+        let file_offset = self.offset(addr.as_u64());
+        let len = self
+            .file_end
+            .saturating_sub(file_offset)
+            .min(PAGE_SIZE as u64) as usize;
         let read_size = self
             .file
-            .read_at(file_offset as usize, &mut dst[..read_size])?;
+            .read_at(file_offset as usize, &mut dst[..len])
+            .map_err(fserror_to_kerror)?;
         if read_size != PAGE_SIZE {
             dst[read_size..].fill(0);
         }
@@ -157,26 +164,22 @@ where
     }
 }
 
-#[derive(Clone)]
-pub struct INodeWrapper(pub Arc<dyn INode>);
-
-impl ReadAsFile for INodeWrapper {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
-        self.0.read_at(offset, buf).map_err(fserror_to_kerror)
+impl ArenaCallback for FileArenaCallback {
+    fn file_backed(&self) -> bool {
+        true
     }
 
-    fn inode(&self) -> u64 {
-        self.0.metadata().unwrap().inode as _
+    fn shared_file(&self) -> Option<&FileArenaCallback> {
+        (self.mode != FileMapMode::Private).then_some(self)
     }
-}
 
-impl<F, A> ArenaCallback for FileArenaCallback<F, A>
-where
-    F: ReadAsFile,
-    A: FrameAlloc,
-{
-    fn inode(&self) -> u64 {
-        self.file.inode()
+    fn mapping(&self, start: u64) -> (u64, usize, usize) {
+        let (dev, ino) = self
+            .file
+            .metadata()
+            .map(|m| (m.dev, m.inode))
+            .unwrap_or_default();
+        (self.offset(start), dev, ino)
     }
 
     fn clone_as_box(&self) -> Box<dyn ArenaCallback> {
@@ -190,15 +193,16 @@ where
         addr: VirtAddr,
         flags: &ArenaFlags,
     ) {
-        let src_entry = src.get_entry(addr).expect(&format!(
-            "failed to get entry from the source page table @ {addr:#x}"
-        ));
+        let src_entry = src
+            .get_entry(addr)
+            .unwrap_or_else(|err| panic!("failed to access page at {addr:#x}: {err:?}"));
         // Check if the source entry is ok.
-        if src_entry.present() && flags.writable {
-            // If ok, we can directly copy the page table entry from the source page table.
-            let src_buf = src.get_page_slice_mut(addr).expect(&format!(
-                "failed to get entry from the source page table @ {addr:#x}"
-            ));
+        // A private image can contain relocations even on read-only pages:
+        // the loader writes them before applying RELRO with mprotect.
+        if src_entry.present() {
+            let src_buf = src
+                .get_page_slice_mut(addr)
+                .unwrap_or_else(|err| panic!("failed to access page at {addr:#x}: {err:?}"));
             let frame = self
                 .frame_allocator
                 .alloc()
@@ -213,15 +217,12 @@ where
 
             // Then copy the data into frame.
             dst.get_page_slice_mut(addr)
-                .expect(&format!(
-                    "failed to get entry from the source page table @ {addr:#x}",
-                ))
+                .unwrap_or_else(|err| panic!("failed to access page at {addr:#x}: {err:?}"))
                 .copy_from_slice(src_buf);
             // FIXME: Notify other cores (?): slow and some bug
             // tlb_broadcast(None, Some(addr));
         } else {
-            // Map to 0x0 and copy from the file instead because the source page table entry is now allowed
-            // for us to touch. This is delayed mapping.
+            // Untouched pages can still be faulted in from the file.
             self.map(dst, addr, flags);
         }
     }
@@ -263,6 +264,7 @@ where
         page_table: &mut dyn PageTableBehaviors,
         addr: u64,
         access_type: AccessType,
+        _flags: &ArenaFlags,
     ) -> bool {
         let entry = match page_table.get_entry(VirtAddr::new(addr)) {
             Ok(e) => e,
@@ -311,7 +313,7 @@ where
     }
 }
 
-impl<F, A> Debug for FileArenaCallback<F, A> {
+impl Debug for FileArenaCallback {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
@@ -366,6 +368,7 @@ where
         page_table: &mut dyn PageTableBehaviors,
         addr: u64,
         access_type: AccessType,
+        _flags: &ArenaFlags,
     ) -> bool {
         let entry = match page_table.get_entry(VirtAddr::new(addr)) {
             Ok(e) => e,
@@ -423,6 +426,7 @@ where
         entry.set_user(flags.user_accessible);
         entry.set_mmio(flags.mmio);
         entry.update();
+        page_table.get_page_slice_mut(addr).unwrap().fill(0);
     }
 
     fn unmap(&self, page_table: &mut dyn PageTableBehaviors, addr: VirtAddr) {
@@ -459,6 +463,7 @@ where
         page_table: &mut dyn PageTableBehaviors,
         addr: u64,
         access_type: AccessType,
+        _flags: &ArenaFlags,
     ) -> bool {
         kerror!("trying to use dummy callback @ {addr:#x}");
         false
@@ -481,6 +486,10 @@ where
         Box::new(self.clone())
     }
 
+    fn sparse(&self) -> bool {
+        true
+    }
+
     fn clone_and_map(
         &self,
         dst: &mut dyn PageTableBehaviors,
@@ -488,58 +497,34 @@ where
         addr: VirtAddr,
         flags: &ArenaFlags,
     ) {
-        let src_entry = src.get_entry(addr).expect(&format!(
-            "failed to get entry from the source page table @ {addr:#x}"
-        ));
-        // Check if the source entry is ok.
-        if src_entry.present() {
-            // If ok, we can directly copy the page table entry from the source page table.
-            let src_buf = src.get_page_slice_mut(addr).expect(&format!(
-                "failed to get entry from the source page table @ {addr:#x}"
-            ));
-            let frame = self
-                .frame_allocator
-                .alloc()
-                .expect("failed to allocate new frame");
-            // Maps `addr` to `frame`
-            let dst_entry = dst.map(addr, frame);
-            // Apply the memory attribute from the source manager.
-            dst_entry.set_writable(flags.writable);
-            dst_entry.set_execute(!flags.non_executable);
-            dst_entry.set_user(flags.user_accessible);
-            dst_entry.update();
-
-            // Then copy the data into frame.
-            dst.get_page_slice_mut(addr)
-                .expect(&format!(
-                    "failed to get entry from the source page table @ {addr:#x}",
-                ))
-                .copy_from_slice(src_buf);
-        } else {
-            self.map(dst, addr, flags);
+        if !src.get_entry(addr).is_ok_and(|e| e.present()) {
+            return;
         }
+        let frame = self
+            .frame_allocator
+            .alloc()
+            .expect("failed to allocate new frame");
+        let entry = dst.map(addr, frame);
+        entry.set_writable(flags.writable);
+        entry.set_execute(!flags.non_executable);
+        entry.set_user(flags.user_accessible);
+        entry.update();
+        dst.get_page_slice_mut(addr)
+            .unwrap()
+            .copy_from_slice(src.get_page_slice_mut(addr).unwrap());
     }
 
-    fn map(&self, page_table: &mut dyn PageTableBehaviors, addr: VirtAddr, flags: &ArenaFlags) {
-        // Temporarily map `addr` into a dummy physical address and set `present` bit to be 0 to cause a deliberate
-        // page fault that we deal with in `do_handle_page_fault`.
-        let entry = page_table.map(addr, phys!(0));
-        entry.set_present(false);
-        entry.update();
+    fn map(&self, _page_table: &mut dyn PageTableBehaviors, _addr: VirtAddr, _flags: &ArenaFlags) {
+        // The arena itself describes untouched zero pages.
     }
 
     fn unmap(&self, page_table: &mut dyn PageTableBehaviors, addr: VirtAddr) {
-        match page_table.get_entry(addr) {
-            Ok(entry) => {
-                if entry.present() {
-                    let _ = self.frame_allocator.dealloc(entry.target().as_u64());
-                } else {
-                    entry.set_present(true);
-                }
-
+        if let Ok(entry) = page_table.get_entry(addr) {
+            if entry.present() {
+                let frame = entry.target();
                 page_table.unmap(addr);
+                self.frame_allocator.dealloc(frame.as_u64()).unwrap();
             }
-            Err(_) => kwarn!("Trying to unmap a non-existing page table entry"),
         }
     }
 
@@ -548,48 +533,29 @@ where
         page_table: &mut dyn PageTableBehaviors,
         addr: u64,
         access_type: AccessType,
+        flags: &ArenaFlags,
     ) -> bool {
-        let entry = match page_table.get_entry(VirtAddr::new(addr)) {
-            Ok(e) => e,
-            Err(errno) => return false,
-        };
-
-        if entry.present() {
-            match check_permission(&access_type, entry) {
-                true => return true,
-                false => {
-                    kerror!(
-                        "entry exists but access type violation was found. Access type: {:#x?}, fault address is {:#x}",
-                        access_type,
-                        addr,
-                    );
-                    return false;
-                }
+        let page = VirtAddr::new(page_frame_number(addr));
+        if let Ok(entry) = page_table.get_entry(page) {
+            if entry.present() {
+                return check_permission(&access_type, entry);
             }
         }
-
-        // Allocate a new physical frame for this page table entry.
-        let frame = match self.frame_allocator.alloc() {
-            Ok(f) => f,
-            Err(errno) => {
-                kerror!(
-                    "failed to allocate frame for page table entry. Error: {:?}",
-                    errno
-                );
-                return false;
-            }
+        if (access_type.contains(AccessType::USER) && !flags.user_accessible)
+            || (access_type.contains(AccessType::WRITE) && !flags.writable)
+            || (access_type.contains(AccessType::INSTRUCTION) && flags.non_executable)
+        {
+            return false;
+        }
+        let Ok(frame) = self.frame_allocator.alloc() else {
+            return false;
         };
-
-        // Map to this entry.
-        entry.set_target(frame);
-        entry.set_present(true);
+        let entry = page_table.map(page, frame);
+        entry.set_writable(flags.writable);
+        entry.set_execute(!flags.non_executable);
+        entry.set_user(flags.user_accessible);
         entry.update();
-
-        let data = page_table.get_page_slice_mut(VirtAddr::new(addr)).unwrap();
-        for d in data {
-            *d = 0;
-        }
-
+        page_table.get_page_slice_mut(page).unwrap().fill(0);
         true
     }
 }

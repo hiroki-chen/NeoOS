@@ -207,7 +207,7 @@ impl TtyInode {
     ) -> KResult<usize> {
         let put_int = |value: i32| crate::syscall::write_user_record(thread, arg, value);
         let get_int = || -> KResult<i32> {
-            let bytes = thread.vm.lock().get_slice::<u8>(arg, 4)?;
+            let bytes = thread.vm().lock().get_slice::<u8>(arg, 4)?;
             Ok(i32::from_ne_bytes(bytes.try_into().unwrap()))
         };
         if !master {

@@ -9,7 +9,6 @@ pub mod callback;
 
 use alloc::{
     boxed::Box,
-    format,
     string::{String, ToString},
     sync::Arc,
     vec::Vec,
@@ -82,23 +81,20 @@ impl From<Prot> for ArenaFlags {
 /// A wrapper struct for a future that requires a specific page table (CR3 value) to run. This enables page table switching
 /// between the kernel and the user space.
 ///
-/// This struct contains the future itself, a `Mutex` to allow for synchronization, the CR3 value of
-/// the required page table, and an `Arc` reference to the thread that will run the future.
+/// Resolve the thread's current CR3 on each poll. A vfork child's first
+/// successful exec replaces the address space it borrowed from its parent.
 pub struct FutureWithPageTable {
     future: Mutex<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
-    cr3: u64,
     thread: Arc<Thread>,
 }
 
 impl FutureWithPageTable {
     pub fn new(
         future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-        cr3: u64,
         thread: Arc<Thread>,
     ) -> Self {
         Self {
             future: Mutex::new(future),
-            cr3,
             thread,
         }
     }
@@ -111,16 +107,22 @@ impl Future for FutureWithPageTable {
         self: Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Self::Output> {
-        let old = unsafe { CURRENT_THREAD_PER_CPU[cpu_id()].replace(self.thread.clone()) };
-
-        set_page_table(self.cr3);
-        // The previous thread may own the last reference to its address
-        // space. Release it after switching CR3, before running the next task.
-        drop(old);
+        let cpu = cpu_id();
+        let previous = x86_64::registers::control::Cr3::read()
+            .0
+            .start_address()
+            .as_u64();
+        let cr3 = self.thread.vm().lock().page_table().cr3();
+        let old = unsafe { CURRENT_THREAD_PER_CPU[cpu].replace(self.thread.clone()) };
+        set_page_table(cr3);
         let mut task = self.future.lock();
-        self.thread.parent.lock().cpu.resume();
+        self.thread.parent.lock().cpu.resume(cpu);
         let result = task.as_mut().poll(cx);
         self.thread.parent.lock().cpu.pause();
+        // Release the active image before requeueing a detached vfork
+        // child on another CPU, or dropping the last owner of an exited VM.
+        set_page_table(previous);
+        unsafe { CURRENT_THREAD_PER_CPU[cpu] = old };
         result
     }
 }
@@ -184,6 +186,17 @@ pub enum ArenaType {
     Reserved,
 }
 
+/// Counts in native pages, excluding the reserved gap below the executable.
+#[derive(Default)]
+pub struct MemoryUsage {
+    pub size: u64,
+    pub resident: u64,
+    pub file_resident: u64,
+    pub stack: u64,
+    pub data: u64,
+    pub text: u64,
+}
+
 /// A continuous memory region.
 #[derive(Clone, Debug)]
 pub struct Arena {
@@ -219,14 +232,9 @@ impl Arena {
 
     /// Maps itself into `page_table`.
     pub fn map(&self, page_table: &mut dyn PageTableBehaviors) -> KResult<()> {
-        // Useless check.
-        // if !is_page_aligned(self.range.start) {
-        //     kwarn!("arena start point is not aligned to 4 KB.");
-        // }
-        // if !is_page_aligned(self.range.end.checked_sub(self.range.start).unwrap_or(1)) {
-        //     kwarn!("arena size is not 4KB aligned.");
-        // }
-
+        if self.callback.sparse() {
+            return Ok(());
+        }
         for page in Page::<Size4KiB>::range_inclusive(
             page!(self.range.start),
             page!(self.range.end.saturating_sub(1)),
@@ -241,6 +249,9 @@ impl Arena {
 
     /// Unmaps itself.
     pub fn unmap(&self, page_table: &mut dyn PageTableBehaviors) -> KResult<()> {
+        if self.ty == ArenaType::Reserved {
+            return Ok(());
+        }
         // if !is_page_aligned(self.range.start) {
         //     kerror!("map(): arena not aligned to 4 KB.");
         //     return Err(Errno::EINVAL);
@@ -309,28 +320,58 @@ where
         }
     }
 
-    /// Gets the memory layout of this mm struct accessed via `proc/pid/maps`.
-    pub fn get_maps(&self) -> KResult<String> {
-        let mut content = String::new();
-
-        for arena in self
-            .arena
-            .iter()
-            .filter(|&arena| arena.ty != ArenaType::Reserved)
-        {
-            let private_bit = if arena.callback.shared() { "-" } else { "p" };
-            let cur = format!(
-                "{:#016x}-{:#016x} {}{} {} {:>60}\n",
-                arena.range.start,
-                arena.range.end,
-                arena.flags.to_string(),
-                private_bit,
-                arena.callback.inode(),
-                arena.name,
-            );
-            content.push_str(&cur);
+    pub fn usage(&mut self) -> MemoryUsage {
+        let mut usage = MemoryUsage::default();
+        for arena in self.arena.iter().filter(|a| a.ty != ArenaType::Reserved) {
+            let start = page_frame_number(arena.range.start);
+            let end = arena.range.end.next_multiple_of(PAGE_SIZE as u64);
+            let pages = (end - start) / PAGE_SIZE as u64;
+            usage.size += pages;
+            if arena.ty == ArenaType::Stack {
+                usage.stack += pages;
+            } else if !arena.flags.non_executable {
+                usage.text += pages;
+            } else if arena.flags.writable {
+                usage.data += pages;
+            }
+            let file_backed = arena.callback.file_backed();
+            // Inspect present bits without touching demand-paged user data.
+            for addr in (start..end).step_by(PAGE_SIZE) {
+                if self
+                    .page_table
+                    .get_entry(x86_64::VirtAddr::new(addr))
+                    .is_ok_and(|e| e.present())
+                {
+                    usage.resident += 1;
+                    usage.file_resident += u64::from(file_backed);
+                }
+            }
         }
+        usage
+    }
 
+    pub fn get_maps(&self) -> KResult<String> {
+        use core::fmt::Write;
+        let mut content = String::new();
+        for arena in self.arena.iter().filter(|a| a.ty != ArenaType::Reserved) {
+            let start = page_frame_number(arena.range.start);
+            let end = arena.range.end.next_multiple_of(PAGE_SIZE as u64);
+            let (offset, dev, ino) = arena.callback.mapping(start);
+            let private = if arena.callback.shared_file().is_some() {
+                's'
+            } else {
+                'p'
+            };
+            writeln!(
+                content,
+                "{start:08x}-{end:08x} {}{private} {offset:08x} {:02x}:{:02x} {ino} {}",
+                arena.flags.to_string(),
+                (dev >> 8) & 0xfff,
+                dev & 0xff,
+                arena.name.replace('\n', "\\012")
+            )
+            .map_err(|_| Errno::EIO)?;
+        }
         Ok(content)
     }
 
@@ -386,22 +427,80 @@ where
     }
 
     pub fn cur_heap_end(&self) -> u64 {
-        let elf_end = self
-            .arena
+        // The interpreter lives directly below the stack. Start mappings
+        // after the main executable, never after the interpreter.
+        let base = self.heap_end.unwrap_or(0);
+        self.arena
             .iter()
             .rev()
-            .find(|&arena| arena.ty == ArenaType::Elf)
-            .unwrap();
-        let heap_end = self
-            .arena
-            .iter()
-            .rev()
-            .find(|&arena| arena.ty == ArenaType::Heap);
+            .find(|arena| arena.ty == ArenaType::Heap)
+            .map_or(base, |arena| base.max(arena.range.end))
+    }
 
-        match heap_end {
-            Some(arena) => arena.range.end,
-            None => elf_end.range.end,
+    /// Split on page boundaries without remapping the pages. File callbacks
+    /// retain the original base and offset for lazy faults on any fragment.
+    fn split_at(&mut self, addr: u64) {
+        if let Some(i) = self
+            .arena
+            .iter()
+            .position(|a| a.range.start < addr && addr < a.range.end)
+        {
+            let mut tail = self.arena[i].clone();
+            tail.range.start = addr;
+            self.arena[i].range.end = addr;
+            self.arena.insert(i + 1, tail);
         }
+    }
+
+    /// The dynamic linker protects just the RELRO pages after relocation.
+    /// Changing the entire data segment would also freeze writable globals
+    /// in children that rebuild their page tables at fork.
+    pub fn protect(&mut self, range: Range<u64>, flags: ArenaFlags) -> KResult<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let mut cursor = range.start;
+        for a in &self.arena {
+            if a.range.contains(&cursor) && a.ty != ArenaType::Reserved {
+                if flags.writable
+                    && a.callback
+                        .shared_file()
+                        .is_some_and(|file| file.mode == callback::FileMapMode::SharedReadOnly)
+                {
+                    return Err(Errno::EACCES);
+                }
+                cursor = a.range.end.min(range.end);
+                if cursor == range.end {
+                    break;
+                }
+            }
+        }
+        if cursor != range.end {
+            return Err(Errno::ENOMEM);
+        }
+        self.split_at(range.start);
+        self.split_at(range.end);
+        for a in &mut self.arena {
+            if !range.contains(&a.range.start) {
+                continue;
+            }
+            let sparse = a.callback.sparse();
+            for addr in a.range.clone().step_by(PAGE_SIZE) {
+                let entry = match self.page_table.get_entry(page!(addr).start_address()) {
+                    // Future faults will pick up the new arena flags.
+                    Ok(e) if sparse && !e.present() => continue,
+                    Err(_) if sparse => continue,
+                    Err(err) => return Err(err),
+                    Ok(e) => e,
+                };
+                entry.set_writable(flags.writable);
+                entry.set_execute(!flags.non_executable);
+                entry.set_user(flags.user_accessible);
+                entry.update();
+            }
+            a.flags = flags.clone();
+        }
+        Ok(())
     }
 
     /// Removes the memory region from the process manager (used to, e.g., map another address), if the address is valid;
@@ -595,24 +694,12 @@ where
         match self.arena.iter().find(|arena| arena.contains_addr(addr)) {
             Some(arena) => {
                 // Dispatch.
-                arena
-                    .callback
-                    .do_handle_page_fault(&mut self.page_table, addr, access_type)
-            }
-            None => {
-                kerror!("cannot find arena for this address @ {:#x}.", addr);
-                false
-            }
-        }
-    }
-
-    /// Receives the page fault handling request from the kernel.
-    pub fn handle_page_fault(&mut self, addr: u64) -> bool {
-        // Locate memory region where page fault occurs.
-        match self.arena.iter().find(|arena| arena.contains_addr(addr)) {
-            Some(arena) => {
-                // Dispatch to the handler.
-                arena.callback.handle_page_fault(&mut self.page_table, addr)
+                arena.callback.do_handle_page_fault(
+                    &mut self.page_table,
+                    addr,
+                    access_type,
+                    &arena.flags,
+                )
             }
             None => {
                 kerror!("cannot find arena for this address @ {:#x}.", addr);
@@ -639,6 +726,9 @@ where
         } = self;
 
         for item in self.arena.iter() {
+            if item.ty == ArenaType::Reserved {
+                continue;
+            }
             kdebug!("cloning area {item:#x?}");
 
             let page_start = page!(item.range.start);
@@ -738,7 +828,8 @@ where
 }
 
 pub fn check_permission(access_type: &AccessType, entry: &dyn EntryBehaviors) -> bool {
-    (!access_type.contains(AccessType::WRITE) || entry.writable())
+    (!access_type.contains(AccessType::INSTRUCTION) || entry.execute())
+        && (!access_type.contains(AccessType::WRITE) || entry.writable())
         && (!access_type.contains(AccessType::PRESENT) || entry.present())
         && (!access_type.contains(AccessType::USER) || entry.user())
 }

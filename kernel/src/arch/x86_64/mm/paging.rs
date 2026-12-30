@@ -2,7 +2,7 @@
 
 use core::{fmt::Debug, mem::ManuallyDrop};
 
-use alloc::{boxed::Box, format};
+use alloc::boxed::Box;
 use boot_header::{Header, MemoryDescriptor, MemoryType};
 use x86_64::{
     instructions::tlb::flush,
@@ -90,7 +90,8 @@ pub fn handle_page_fault(addr: u64, errno: u64) -> bool {
         access_type |= AccessType::INSTRUCTION;
     }
 
-    let mut vm = thread.vm.lock();
+    let space = thread.vm();
+    let mut vm = space.lock();
     vm.do_handle_page_fault(addr, access_type)
 }
 
@@ -451,7 +452,7 @@ impl PageTableBehaviors for KernelPageTable {
                     flags,
                     &mut PTFrameAllocator,
                 )
-                .expect(&format!("cannot map from {addr:#x} to {target:#x}"))
+                .unwrap_or_else(|err| panic!("cannot map from {addr:#x} to {target:#x}: {err:?}"))
                 .flush();
         }
 

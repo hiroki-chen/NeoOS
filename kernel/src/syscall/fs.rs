@@ -169,7 +169,7 @@ pub fn sys_dup3(
 /// A filename can live on a demand-paged executable mapping. Validate each
 /// page separately and release the VM lock before touching the bytes, since
 /// the page-fault handler needs the same lock to bring the page in.
-fn read_path(thread: &Thread, mut addr: u64) -> KResult<String> {
+pub(super) fn read_path(thread: &Thread, mut addr: u64) -> KResult<String> {
     const PATH_MAX: usize = 4096;
     let mut bytes = Vec::new();
     while bytes.len() < PATH_MAX {
@@ -179,7 +179,7 @@ fn read_path(thread: &Thread, mut addr: u64) -> KResult<String> {
             return Err(Errno::EFAULT);
         }
         let page = thread
-            .vm
+            .vm()
             .lock()
             .get_slice::<u8>(addr, n)
             .map_err(|_| Errno::EFAULT)?;
@@ -504,7 +504,7 @@ pub async fn sys_ioctl(
     let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
     const FIONBIO: u32 = 0x5421;
     if cmd as u32 == FIONBIO {
-        let enabled = thread.vm.lock().get_slice::<i32>(arg1, 1)?[0] != 0;
+        let enabled = thread.vm().lock().get_slice::<i32>(arg1, 1)?[0] != 0;
         match file {
             FileObject::Socket(mut socket) => socket.set_nonblocking(enabled)?,
             FileObject::File(file) => file
@@ -566,7 +566,7 @@ pub async fn sys_poll(
     let mut fds = if count == 0 {
         Vec::new()
     } else {
-        let input = thread.vm.lock().get_slice::<Pollfd>(addr, count)?;
+        let input = thread.vm().lock().get_slice::<Pollfd>(addr, count)?;
         input.to_vec()
     };
     loop {
@@ -585,7 +585,7 @@ pub async fn sys_poll(
         }
         if ready > 0 || until.is_some_and(|end| tick_microsecond() >= end) {
             if count > 0 {
-                let output = thread.vm.lock().get_mut_slice::<Pollfd>(addr, count)?;
+                let output = thread.vm().lock().get_mut_slice::<Pollfd>(addr, count)?;
                 for (out, fd) in output.iter_mut().zip(fds) {
                     out.revents = fd.revents;
                 }
@@ -611,7 +611,7 @@ pub async fn sys_read(
             let buf = if len == 0 {
                 &mut []
             } else {
-                thread.vm.lock().get_mut_slice::<u8>(buf, len)?
+                thread.vm().lock().get_mut_slice::<u8>(buf, len)?
             };
             s.read(buf).map(|(n, _)| n)
         })
@@ -620,7 +620,7 @@ pub async fn sys_read(
     let slice = if len == 0 {
         &mut []
     } else {
-        thread.vm.lock().get_mut_slice::<u8>(buf, len)?
+        thread.vm().lock().get_mut_slice::<u8>(buf, len)?
     };
     file.read(slice).await
 }
@@ -659,7 +659,7 @@ pub async fn sys_write(
             let buf = if len == 0 {
                 &[]
             } else {
-                thread.vm.lock().get_slice::<u8>(buf, len)?
+                thread.vm().lock().get_slice::<u8>(buf, len)?
             };
             super::write_socket(&**s, buf, None, 0)
         })
@@ -668,7 +668,7 @@ pub async fn sys_write(
     let slice = if len == 0 {
         &[]
     } else {
-        thread.vm.lock().get_slice::<u8>(buf, len)?
+        thread.vm().lock().get_slice::<u8>(buf, len)?
     };
     write_user(&file, slice, written).await
 }
@@ -698,7 +698,7 @@ pub async fn sys_readv(
         return Ok(0);
     }
     let vectors = thread
-        .vm
+        .vm()
         .lock()
         .get_slice::<IoVec>(iov_addr, iov_count as _)?;
     let capacity = vectors
@@ -821,7 +821,7 @@ pub async fn sys_sendfile(
     let count = syscall_registers[3];
 
     let src = thread.parent.lock().get_fd_ref(in_fd)?.clone();
-    if matches!(&src, FileObject::File(f) if f.ty == FileType::PIPE) {
+    if matches!(&src, FileObject::File(f) if f.ty.is_stream()) {
         return Err(Errno::EINVAL);
     }
     let dst = thread.parent.lock().get_fd_ref(out_fd)?.clone();
@@ -829,7 +829,7 @@ pub async fn sys_sendfile(
     let pos = if offset == 0 {
         None
     } else {
-        Some(unsafe { thread.vm.lock().get_mut_ptr::<u64>(offset)?.read()? })
+        Some(unsafe { thread.vm().lock().get_mut_ptr::<u64>(offset)?.read()? })
     };
     let n = match pos {
         None => src.read(&mut buf).await?,
@@ -839,7 +839,7 @@ pub async fn sys_sendfile(
     if let Some(p) = pos {
         unsafe {
             thread
-                .vm
+                .vm()
                 .lock()
                 .get_mut_ptr::<u64>(offset)?
                 .write(p + sent as u64)?;
@@ -876,7 +876,7 @@ pub fn sys_getcwd(
     // Check the pointer before use.
     let buf_ptr = Ptr::<u8>::new(
         thread
-            .vm
+            .vm()
             .lock()
             .get_mut_slice::<u8>(buf, cwd.len() + 1)?
             .as_ptr() as u64,
@@ -899,7 +899,8 @@ pub(crate) fn write_user_record<T>(thread: &Thread, addr: u64, value: T) -> KRes
         return Err(Errno::EFAULT);
     }
     {
-        let vm = thread.vm.lock();
+        let space = thread.vm();
+        let vm = space.lock();
         let mut pos = addr;
         while pos < end {
             let n = (PAGE_SIZE - pos as usize % PAGE_SIZE).min((end - pos) as usize);
@@ -1074,7 +1075,7 @@ pub fn sys_utimes(thread: &Thread, syscall: u64, regs: [u64; SYSCALL_REGS_NUM]) 
         let stride = if syscall == SYS_UTIME { 8 } else { 16 };
         // Validate both values before any mutation. Drop the VM lock
         // before copying from a potentially demand-paged mapping.
-        let bytes = thread.vm.lock().get_slice::<u8>(times, 2 * stride)?;
+        let bytes = thread.vm().lock().get_slice::<u8>(times, 2 * stride)?;
         for (entry, raw) in pair.iter_mut().zip(bytes.chunks_exact(stride)) {
             let sec = i64::from_ne_bytes(raw[..8].try_into().unwrap());
             let nsec = if syscall == SYS_UTIME {
@@ -1379,7 +1380,10 @@ pub async fn sys_pread(
         let dst = if count == 0 {
             &mut []
         } else {
-            thread.vm.lock().get_mut_slice::<u8>(buf, count as usize)?
+            thread
+                .vm()
+                .lock()
+                .get_mut_slice::<u8>(buf, count as usize)?
         };
         file.read_at(offset, dst).await
     } else {
@@ -1407,7 +1411,7 @@ pub fn sys_pwrite(
         let src = if count == 0 {
             &[]
         } else {
-            thread.vm.lock().get_slice::<u8>(buf, count as usize)?
+            thread.vm().lock().get_slice::<u8>(buf, count as usize)?
         };
         file.write_at(offset, src)
     } else {
@@ -1468,7 +1472,7 @@ pub fn sys_epoll_ctl(
                 data: 0,
             }
         } else {
-            let input = thread.vm.lock().get_ptr(event)?;
+            let input = thread.vm().lock().get_ptr(event)?;
             unsafe { input.read()? }
         };
 
@@ -1527,7 +1531,7 @@ pub async fn sys_epoll_pwait(
         }
         if !result.is_empty() {
             let output = thread
-                .vm
+                .vm()
                 .lock()
                 .get_mut_slice::<EpollEvent>(regs[1], result.len())?;
             output.clone_from_slice(&result);
@@ -1569,7 +1573,7 @@ pub fn sys_getdents64(
     }
     let entries = file.entries.as_ref().ok_or(Errno::ENOTDIR)?;
     let buf = thread
-        .vm
+        .vm()
         .lock()
         .get_mut_slice::<u8>(addr, count)
         .map_err(|_| Errno::EFAULT)?;
@@ -1795,7 +1799,7 @@ fn do_readlink(
             return Err(Errno::EINVAL);
         }
         thread
-            .vm
+            .vm()
             .lock()
             .get_mut_slice::<u8>(buf as u64, n)?
             .copy_from_slice(&path[..n]);
@@ -1804,7 +1808,7 @@ fn do_readlink(
     let inode = proc.read_inode_at(dirfd, pathname.as_str(), false)?;
     if inode.metadata().map_err(|_| Errno::EINVAL)?.type_ == rcore_fs::vfs::FileType::SymLink {
         let buf = thread
-            .vm
+            .vm()
             .lock()
             .get_mut_slice::<u8>(buf as u64, bufsiz as usize)?;
         let len = inode.read_at(0, buf).map_err(fserror_to_kerror)?;
