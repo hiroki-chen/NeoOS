@@ -243,3 +243,103 @@ fn packing_failure_does_not_consume_oids() {
     );
     assert_eq!(next, u64::MAX);
 }
+
+#[test]
+fn drec_hashed_key_checks_case_folded_and_case_sensitive_hashes() {
+    let make_raw = |name: &[u8], name_len_and_hash: u32| -> JDrecHashedKey {
+        let mut buf = [0u8; 255];
+        buf[..name.len()].copy_from_slice(name);
+        JDrecHashedKey {
+            hdr: JKey {
+                obj_id_and_type: ((APFS_TYPE_DIR_REC as u64) << OBJ_TYPE_SHIFT) | 2,
+            },
+            name_len_and_hash,
+            name: buf,
+        }
+    };
+    let make_with_hash = |name: &str, case_insensitive: bool| -> JDrecHashedKey {
+        let hash = JDrecHashedKey::compute_hash(name, case_insensitive);
+        make_raw(
+            name.as_bytes(),
+            (hash << J_DREC_HASH_SHIFT) | (name.len() as u32 + 1),
+        )
+    };
+
+    // Known Linux mkapfs vectors (case-insensitive).
+    let root = make_raw(b"root", 0xb671_e400 | 5);
+    let private_dir = make_raw(b"private-dir", 0xaca6_8c00 | 12);
+    assert_eq!(
+        (private_dir.name_len_and_hash & J_DREC_HASH_MASK) >> J_DREC_HASH_SHIFT,
+        0xaca6_8c00 >> 10
+    );
+    assert!(root.check());
+    assert!(root.check_hash(true));
+    assert!(root.check_hash(false));
+    assert!(private_dir.check());
+    assert!(private_dir.check_hash(true));
+    assert!(private_dir.check_hash(false));
+
+    // Case-insensitive volumes fold uppercase, NFD, and full case-folding cases.
+    let upper_root_ci = make_raw(b"ROOT", 0xb671_e400 | 5);
+    assert!(upper_root_ci.check());
+    assert!(upper_root_ci.check_hash(true));
+    assert!(!upper_root_ci.check_hash(false));
+
+    assert_eq!(
+        JDrecHashedKey::compute_hash("É", true),
+        JDrecHashedKey::compute_hash("e\u{301}", true)
+    );
+    assert_eq!(
+        JDrecHashedKey::compute_hash("Straße", true),
+        JDrecHashedKey::compute_hash("STRASSE", true)
+    );
+    assert_eq!(
+        JDrecHashedKey::compute_hash("µ", true),
+        JDrecHashedKey::compute_hash("μ", true)
+    );
+    assert_eq!(
+        JDrecHashedKey::compute_hash("ς", true),
+        JDrecHashedKey::compute_hash("Σ", true)
+    );
+
+    // Case-sensitive volumes preserve case while still normalizing NFD.
+    let upper_root_cs = make_with_hash("ROOT", false);
+    assert_ne!(
+        JDrecHashedKey::compute_hash("ROOT", false),
+        JDrecHashedKey::compute_hash("root", false)
+    );
+    assert!(upper_root_cs.check());
+    assert!(upper_root_cs.check_hash(false));
+    assert!(!upper_root_cs.check_hash(true));
+    assert_eq!(
+        JDrecHashedKey::compute_hash("É", false),
+        JDrecHashedKey::compute_hash("E\u{301}", false)
+    );
+
+    // Corrupted hashes, invalid lengths, missing NUL, invalid UTF-8, and wrong key types fail.
+    let bad_hash = make_raw(b"root", (0xb671_e400 ^ (1 << 10)) | 5);
+    assert!(!bad_hash.check());
+    assert!(!bad_hash.check_hash(true));
+    assert!(!bad_hash.check_hash(false));
+
+    let zero_len = make_raw(b"root", 0xb671_e400);
+    assert!(!zero_len.check());
+
+    let missing_nul = make_raw(b"rootX", 0xb671_e400 | 5);
+    assert!(!missing_nul.check());
+
+    let bad_utf8 = make_raw(
+        &[0xff, 0xfe],
+        (JDrecHashedKey::compute_hash("", true) << 10) | 3,
+    );
+    assert!(!bad_utf8.check());
+
+    let mut wrong_type = root.clone();
+    wrong_type.hdr.obj_id_and_type = ((APFS_TYPE_INODE as u64) << OBJ_TYPE_SHIFT) | 2;
+    assert!(!wrong_type.check());
+
+    let mut sb: ApfsSuperblock = unsafe { core::mem::zeroed() };
+    assert!(!sb.is_case_insensitive());
+    sb.apfs_incompatible_features = APFS_INCOMPAT_CASE_INSENSITIVE;
+    assert!(sb.is_case_insensitive());
+}
