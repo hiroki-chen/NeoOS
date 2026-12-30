@@ -254,6 +254,64 @@ sudo tar -xzmf /home/neo/neoos-tcc.tar.gz -C /
 tcc -v
 ```
 
+## Bootstrap GCC and G++ 9.5.0 inside NeoOS
+
+Start with working GCC and G++ 4.7.4 in `/usr/local/bin`, musl development
+files in `/usr`, and static GMP, MPFR and MPC under `~/gcc-bootstrap/deps`.
+From the host, run the [bootstrap script](../tools/build-gcc95.sh) as the
+ordinary guest user.
+
+```sh
+ssh -p 2222 neo@127.0.0.1 'bash -s' < tools/build-gcc95.sh
+```
+
+The script runs up to 36 parallel jobs. Set `JOBS` in the remote command
+(`'JOBS=8 bash -s'`) to reduce memory use. After an interruption, repeat
+the command to reuse the sources and build directory. Logs are in
+`~/gcc-bootstrap/obj-gcc95/build` in the guest.
+
+The first compiler builds GCC 9.5.0. GCC then rebuilds itself twice at
+`-O2` and compares the second and third stages. The script installs the
+static, single-threaded toolchain under `~/gcc-bootstrap/gcc95` and runs
+C11 and C++17 smoke tests. To use it in the current NeoOS shell while
+keeping the system compiler installed, run
+
+```sh
+export PATH="$HOME/gcc-bootstrap/gcc95/bin:$PATH"
+gcc -dumpfullversion
+g++ -dumpfullversion
+```
+
+### Rebuild GCC 9.5.0 with LTO and POSIX threads
+
+Wait for both smoke tests above to pass. Keep the extracted sources, the
+first GCC 9.5.0 installation and its arithmetic libraries. From the host, run
+
+```sh
+ssh -p 2222 neo@127.0.0.1 'bash -s' < tools/build-gcc95-lto.sh
+```
+
+The [script](../tools/build-gcc95-lto.sh) uses the first GCC 9.5.0 to build
+a compiler with POSIX threads and LTO. Stages 2 and 3 rebuild GCC itself
+with `-O2` and LTO. GNU Make compares the stage objects before installation.
+Up to 36 build jobs can run, and each LTO link uses up to eight workers.
+For a smaller guest use `'JOBS=8 LTO_JOBS=2 bash -s'` in the SSH command.
+To follow the build in a second guest shell, run
+
+```sh
+tail -f ~/gcc-bootstrap/obj-gcc95-lto/build/bootstrap.log
+```
+
+The final tests run a POSIX thread and link a C++17 `std::thread` program
+against a static archive containing a C object with only LTO intermediate
+code. To use the new toolchain in the guest, run
+
+```sh
+export PATH="$HOME/gcc-bootstrap/gcc95-lto/bin:$PATH"
+gcc -v
+g++ -std=c++17 -O2 -pthread -flto=2 main.cc -o main
+```
+
 ## Pseudoterminals and local IPC
 
 Opening `/dev/ptmx` allocates a locked slave under `/dev/pts`. Use musl
