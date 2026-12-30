@@ -69,6 +69,30 @@ const HEADER: usize = 56;
 const FOOTER: usize = 40;
 const BODY: usize = BLOCK_SIZE - HEADER;
 
+// The physical object map and extent-reference trees have uniform key and
+// value lengths, even though extent references use variable-format nodes.
+// Count their blocks before assigning physical addresses. Roots have a
+// footer, and internal nodes store child block numbers in place of values.
+pub(super) fn uniform_blocks(mut entries: usize, key: usize, value: usize, fixed: bool) -> usize {
+    let mut blocks = 1;
+    let mut value_size = value;
+    loop {
+        let stride = key + value_size + if fixed { 4 } else { 8 };
+        let capacity = BODY / stride;
+        let root = if fixed {
+            (BODY - FOOTER - 4 * capacity) / (key + value_size)
+        } else {
+            (BODY - FOOTER) / stride
+        };
+        if entries <= root.min(capacity) {
+            return blocks;
+        }
+        entries = entries.div_ceil(capacity);
+        blocks += entries;
+        value_size = 8;
+    }
+}
+
 struct Layout {
     xid: u64,
     subtype: u32,
@@ -266,4 +290,29 @@ pub(super) fn tree(
     blocks.push(layout.node(root_id, level, &items, Some(blocks.len() + 1))?);
     *next_id = next;
     Ok(blocks)
+}
+
+#[cfg(test)]
+#[test]
+fn physical_tree_sizes_match_packing_at_root_and_level_boundaries() {
+    for (key, value, fixed, subtype) in [(16, 16, true, 11), (8, 20, false, 15)] {
+        for count in [0, 1, 110, 111, 112, 113, 224, 225, 16000, 20000] {
+            let mut records = Records::default();
+            for i in 0..count {
+                records.append(&(i as u128).to_be_bytes()[16 - key..], &[0; 20][..value]);
+            }
+            let mut next = 2;
+            let nodes = tree(
+                records,
+                1,
+                1,
+                &mut next,
+                subtype,
+                true,
+                fixed.then_some((key, value)),
+            )
+            .unwrap();
+            assert_eq!(nodes.len(), uniform_blocks(count, key, value, fixed));
+        }
+    }
 }

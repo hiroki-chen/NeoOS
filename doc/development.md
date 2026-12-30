@@ -666,13 +666,20 @@ Targets can contain up to 3803 bytes plus the on-disk terminator.
 The native writer supports compatible Linux `mkapfs` single-volume
 containers from 400 MiB through 20 GiB, starting from an empty volume or a
 previous NeoOS checkpoint. It validates the checkpoint rings and all direct
-chunk-info blocks before writing. Two metadata regions of 7,015 blocks
-each alternate between checkpoints. A 400 MiB container has about 318 MiB
-for file data. A 20 GiB container has about 19.92 GiB. The boot archive
-and 1 GiB journal occupy additional disk space. Increasing the QCOW2 size alone
-moves the expected log location and leaves the container unchanged.
-Sparse files count at full size. Oversized trees and unsupported layouts
-keep their changes in the log.
+chunk-info blocks before writing. Small checkpoints alternate between two
+reserved metadata regions of 7,015 blocks each. Larger checkpoints place
+all metadata trees together in a contiguous free run in the data pool.
+The previous trees stay allocated until publication succeeds. If the trees
+shrink enough to fit a reserved region, the next checkpoint returns the
+old run to the data pool.
+
+With metadata in the reserved regions, a 400 MiB container has about
+318 MiB for file data and a 20 GiB container has about 19.92 GiB.
+The boot archive and 1 GiB journal occupy additional disk space. Increasing
+the QCOW2 size alone moves the expected log location and leaves the
+container unchanged. Sparse files count at full size. If no contiguous
+run fits the new trees, or the layout is unsupported, changes remain in
+the redo log. Check the log space separately from the root volume.
 
 When mounting a volume, the driver checks each hashed directory key against
 its on-disk length, UTF-8 name, terminator and the volume's case mode.

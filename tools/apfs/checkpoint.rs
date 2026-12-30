@@ -338,6 +338,97 @@ fn crash_at_checkpoint_publication() {
 
 #[test]
 #[ignore = "requires a fresh 128 or 400 MiB Linux mkapfs image named untitled"]
+fn oversized_catalog_replays_after_interrupted_publication_and_releases_space() {
+    use super::apfs::AppleFileSystemInode;
+
+    let disk = Disk::new();
+    let fs = disk.mount(true);
+    let capacity = fs.info().bavail;
+    let log_capacity = fs.journal_info().unwrap().blocks;
+    // Each inline target requires its own leaf. This exceeds the 7,015
+    // block slot without writing any file data into the allocation pool.
+    let target = "x".repeat(3200);
+    {
+        let root = fs.root_inode();
+        let dir = root
+            .as_any_ref()
+            .downcast_ref::<AppleFileSystemInode>()
+            .unwrap();
+        for i in 0..7020 {
+            dir.symlink(&format!("link{i}"), &target, 1000, 100)
+                .unwrap();
+        }
+        // Until publication the redo log holds the inline targets. The
+        // new metadata run must only reduce root space after publication.
+        assert!(fs.journal_info().unwrap().bavail < log_capacity);
+        assert_eq!(fs.info().bavail, capacity);
+        fs.sync().unwrap();
+        assert_eq!(disk.header(0), (1024, 2));
+    }
+    let remaining = fs.info().bavail;
+    assert!(remaining + 7015 < capacity);
+    assert_eq!(fs.journal_info().unwrap().bavail, log_capacity);
+    drop(fs);
+    let fs = disk.mount(true);
+    assert_eq!(fs.info().bavail, remaining);
+    assert_eq!(
+        contents(&fs.root_inode().find("link7019").unwrap()),
+        target.as_bytes()
+    );
+    fs.root_inode()
+        .create("new", FileType::File, 0o600)
+        .unwrap()
+        .write_at(0, b"data")
+        .unwrap();
+    let pending_free = fs.journal_info().unwrap().bfree;
+    assert!(pending_free < log_capacity);
+    assert_eq!(fs.info().bavail, remaining - 1);
+    // A 128 MiB container lacks room for two large generations. A larger
+    // container can stage the new one, but we interrupt its publication.
+    let two_fit = capacity > 2 * (capacity - fs.info().bavail);
+    if two_fit {
+        disk.state.lock().unwrap().fault = Fault::TearDescriptor;
+        assert_eq!(fs.sync(), Err(FsError::DeviceError));
+        assert_eq!(fs.journal_info().unwrap().bavail, 0);
+        disk.state.lock().unwrap().fault = Fault::None;
+    } else {
+        fs.sync().unwrap();
+        assert_eq!(fs.journal_info().unwrap().bavail, pending_free);
+    }
+    assert_eq!(fs.journal_info().unwrap().bfree, pending_free);
+    drop(fs);
+    let native = disk.mount(false).root_inode();
+    assert!(native.find("new").is_err());
+    assert_eq!(
+        contents(&native.find("link7019").unwrap()),
+        target.as_bytes()
+    );
+    drop(native);
+    let replayed = disk.mount(true);
+    assert_eq!(replayed.journal_info().unwrap().bavail, pending_free);
+    assert_eq!(replayed.info().bavail, remaining - 1);
+    let root = replayed.root_inode();
+    assert_eq!(contents(&root.find("new").unwrap()), b"data");
+    if two_fit {
+        root.fs().sync().unwrap();
+        assert_eq!(replayed.journal_info().unwrap().bavail, log_capacity);
+        assert_eq!(disk.header(0), (1024, 3));
+        assert_eq!(disk.header(1), (1024, 3));
+    }
+    for i in 6000..7020 {
+        root.unlink(&format!("link{i}")).unwrap();
+    }
+    root.fs().sync().unwrap();
+    assert_eq!(replayed.journal_info().unwrap().bavail, log_capacity);
+    assert_eq!(replayed.info().bavail, capacity - 1);
+    let fs = disk.mount(false);
+    assert_eq!(fs.info().bavail, capacity - 1);
+    assert!(fs.root_inode().find("link7019").is_err());
+    assert_eq!(contents(&fs.root_inode().find("new").unwrap()), b"data");
+}
+
+#[test]
+#[ignore = "requires a fresh 128 or 400 MiB Linux mkapfs image named untitled"]
 fn repeated_lookup_observes_directory_moves_and_name_reuse() {
     let disk = Disk::new();
     let root = disk.mount(true).root_inode();

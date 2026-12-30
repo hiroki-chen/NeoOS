@@ -646,7 +646,10 @@ impl FileSystem for AppleFileSystem {
 
     fn info(&self) -> FsInfo {
         let _transaction = self.transaction.read();
-        let blocks = self.superblock.read().nx_block_count as usize;
+        let (blocks, omap) = {
+            let nx = self.superblock.read();
+            (nx.nx_block_count as usize, nx.nx_omap_oid)
+        };
         let mut bfree = (self.spaceman.read().sm_dev[0].sm_free_count as usize).min(blocks);
         let volumes = self.volumn_lists.read();
         let files = volumes
@@ -683,7 +686,7 @@ impl FileSystem for AppleFileSystem {
                 .saturating_add(map.committed_data_blocks)
                 .min(blocks)
                 .saturating_sub(live);
-            bavail = checkpoint::available_blocks(blocks, bfree, live);
+            bavail = checkpoint::available_blocks(blocks, bfree, live, omap);
         }
         // APFS has no fixed inode table. Use one available block per new
         // inode as a conservative estimate and report the actual live count.

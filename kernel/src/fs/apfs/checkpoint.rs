@@ -31,6 +31,7 @@ const NX_OMAP: u64 = 20_000;
 const IP_BITMAP: u64 = 21_000;
 const IP_BASE: u64 = IP_BITMAP + 16;
 const CHECKPOINT_END: u64 = 65 + 5904;
+const SLOT_BLOCKS: u64 = (NX_OMAP - CHECKPOINT_END) / 2;
 const VOLUME: u64 = 0x402;
 const ROOT_TREE: u64 = 0x403;
 const BLOCKS_PER_CHUNK: u64 = B as u64 * 8;
@@ -204,10 +205,9 @@ impl Layout {
         let cibs = chunks.div_ceil(CHUNKS_PER_CIB);
         let pool_blocks = 3 * (chunks + cibs);
         let slot = u64::from(xid % 2 == 0);
-        // Only the rebuilt trees alternate. Both fit in the gap between
-        // the checkpoint ring and mkapfs's original NX object map.
-        let size = (NX_OMAP - CHECKPOINT_END) / 2;
-        let meta_start = CHECKPOINT_END + size * slot;
+        // Prefer alternating slots in the gap before mkapfs's NX object
+        // map. Larger trees use a free run selected after planning file data.
+        let meta_start = CHECKPOINT_END + SLOT_BLOCKS * slot;
         Ok(Self {
             xid,
             blocks,
@@ -215,7 +215,7 @@ impl Layout {
             cibs,
             pool_blocks,
             meta_start,
-            meta_end: meta_start + size,
+            meta_end: meta_start + SLOT_BLOCKS,
             ip_start: IP_BASE + slot * (chunks + cibs),
         })
     }
@@ -233,10 +233,15 @@ impl Layout {
     }
 }
 
-pub(super) fn available_blocks(blocks: usize, free: usize, live: usize) -> usize {
+pub(super) fn available_blocks(blocks: usize, free: usize, live: usize, omap: u64) -> usize {
     let Ok(layout) = Layout::new(blocks as u64, 1) else {
         return free;
     };
+    // When metadata lives in the data pool, spaceman counts the entire
+    // gap below the internal pool as free. File allocation skips that gap.
+    if omap >= layout.data_start() {
+        return free.saturating_sub((IP_BITMAP - CHECKPOINT_END) as usize);
+    }
     (blocks - layout.data_start() as usize)
         .saturating_sub(live)
         .min(free)
@@ -248,6 +253,29 @@ pub(super) fn available_blocks(blocks: usize, free: usize, live: usize) -> usize
 struct FreeSpace(Vec<core::ops::Range<u64>>);
 
 impl FreeSpace {
+    // File allocation consumes low addresses first. Place large checkpoints
+    // at the other end, keeping the legacy bank address unambiguous on mount.
+    fn take_metadata(&mut self, blocks: u64, legacy: u64) -> KResult<core::ops::Range<u64>> {
+        for (index, run) in self.0.iter_mut().enumerate() {
+            if run.end - run.start < blocks {
+                continue;
+            }
+            let mut start = run.end - blocks;
+            if start == legacy {
+                if start == run.start {
+                    continue;
+                }
+                start -= 1;
+            }
+            run.end = start;
+            if run.is_empty() {
+                self.0.remove(index);
+            }
+            return Ok(start..start + blocks);
+        }
+        Err(Errno::ENOSPC)
+    }
+
     fn take(&mut self, logical: usize, bytes: usize) -> KResult<Extent> {
         let run = self.0.last_mut().ok_or(Errno::ENOSPC)?;
         let blocks = (run.end - run.start).min((bytes / B) as u64);
@@ -687,10 +715,25 @@ impl Image {
     fn trees(&mut self, map: &mut FsMap, mut volume: Vec<u8>) -> KResult<()> {
         let (catalog, refs) = self.catalog(map)?;
         let xid = self.layout.xid;
-        let mut omap = Vec::new();
+        let nodes = pack::tree(catalog, xid, ROOT_TREE, &mut self.next_oid, 14, false, None)?;
+        // Four header objects, catalog, volume OMAP, extent references
+        // and the empty snapshot tree. Assign physical addresses only once.
+        let needed = 4
+            + nodes.len() as u64
+            + pack::uniform_blocks(nodes.len(), 16, 16, true) as u64
+            + pack::uniform_blocks(self.extents.len(), 8, 20, false) as u64
+            + 1;
+        if needed > SLOT_BLOCKS {
+            let run = self
+                .free
+                .take_metadata(needed, self.layout.legacy_bank().start)?;
+            self.layout.meta_start = run.start;
+            self.layout.meta_end = run.end;
+            self.next = run.start + 4;
+        }
+        let mut omap = Vec::with_capacity(nodes.len());
         let base = self.layout.meta_start;
-        for (oid, node) in pack::tree(catalog, xid, ROOT_TREE, &mut self.next_oid, 14, false, None)?
-        {
+        for (oid, node) in nodes {
             omap.push(omap_item(oid, xid, self.next));
             self.metadata.push((self.next, node));
             self.next += 1;
@@ -699,9 +742,7 @@ impl Image {
         let volmap = self.physical_tree(omap, 11)?;
         let extents = self.physical_tree(refs, 15)?;
         let snapshots = self.physical_tree(Vec::new(), 16)?;
-        if self.next > self.layout.meta_end {
-            return Err(Errno::ENOSPC);
-        }
+        check(self.next == base + needed && self.next <= self.layout.meta_end)?;
 
         let mut nx_next = base + 2;
         self.metadata.extend(pack::tree(
@@ -873,15 +914,26 @@ fn allocations(
         let end = base + 3 + metadata;
         check(end <= old.meta_end)?;
         mark(expected, base, end);
-    } else {
+    } else if base == old.legacy_bank().start {
         // A legacy bank has four header objects, then contiguous file
         // data, then tree nodes. Pin both metadata runs during migration.
         let bank = old.legacy_bank();
         let end = base + 3 + allocated;
-        check(base == bank.start && end <= bank.end)?;
+        check(end <= bank.end)?;
         bounds = base + 4..base + 4 + data_blocks;
         used.push(base..bounds.start);
         used.push(bounds.end..end);
+    } else {
+        // An oversized checkpoint occupies one contiguous run, including
+        // the three objects excluded from the volume allocation count.
+        // Pin it alongside the file extents and verify every spaceman bit.
+        let span = 3 + metadata;
+        check(
+            span > SLOT_BLOCKS
+                && base >= old.data_start()
+                && base.checked_add(span).is_some_and(|end| end <= old.blocks),
+        )?;
+        used.push(base..base + span);
     }
 
     let mut count = 0;
@@ -1030,6 +1082,10 @@ fn validate(
     mark(&mut expected, 0, CHECKPOINT_END);
     mark(&mut expected, IP_BITMAP, IP_BASE + old.pool_blocks);
     let space = allocations(old, base, u64_at(vol, 88), map, &mut expected)?;
+    if base >= old.data_start() && base != old.legacy_bank().start {
+        let end = base + 3 + u64_at(vol, 88) - map.committed_data_blocks as u64;
+        check(u64_at(vol, 152) == end - 1 && (base + 4..end - 1).contains(&u64_at(vol, 144)))?;
+    }
     let mut ip = vec![0; B];
     mark(&mut ip, first_cib - IP_BASE, first_cib - IP_BASE + old.cibs);
     let mut free = 0;
@@ -1156,7 +1212,7 @@ impl AppleFileSystem {
         check(if xid == 1 {
             base == NX_OMAP
         } else {
-            base == old.meta_start || base == old.legacy_bank().start
+            base == old.meta_start || (old.data_start()..=old.blocks - 4).contains(&base)
         })?;
         let vol = read_object(&self.device, base + 2)?;
         let mut sm = read_object(&self.device, 65 + data + 3)?;
@@ -1288,7 +1344,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_generations_stay_outside_the_data_pool() {
+    fn fixed_metadata_slots_stay_outside_the_data_pool() {
         assert!(Layout::new(32767, 1).is_err());
         assert!(Layout::new((MAX_CONTAINER / B) as u64 + 1, 1).is_err());
         for blocks in [
@@ -1307,6 +1363,39 @@ mod tests {
             assert_eq!(odd.data_start(), even.data_start());
             assert!(even.data_start() < blocks);
         }
+    }
+
+    #[test]
+    fn overflow_uses_only_contiguous_free_blocks_and_pins_the_published_run() {
+        let layout = Layout::new(102400, 4).unwrap();
+        let legacy = layout.legacy_bank().start;
+        let needed = SLOT_BLOCKS + 1;
+        let mut space = FreeSpace(vec![legacy..legacy + needed, 40000..40020]);
+        assert!(matches!(
+            space.take_metadata(needed, legacy),
+            Err(Errno::ENOSPC)
+        ));
+        space.0[0].start -= 1;
+        let run = space.take_metadata(needed, legacy).unwrap();
+        assert_eq!(run, legacy - 1..legacy - 1 + needed);
+        assert_eq!(space.0, vec![40000..40020]);
+
+        let mut bitmap = vec![0; B * layout.chunks as usize];
+        let map = FsMap::default();
+        let free = allocations(&layout, run.start, needed - 3, &map, &mut bitmap).unwrap();
+        assert_eq!(
+            free.0,
+            vec![run.end..layout.blocks, layout.data_start()..run.start]
+        );
+        assert!(allocations(
+            &layout,
+            layout.blocks - needed + 1,
+            needed - 3,
+            &map,
+            &mut bitmap
+        )
+        .is_err());
+        assert!(allocations(&layout, run.start, SLOT_BLOCKS - 3, &map, &mut bitmap).is_err());
     }
 
     #[test]
