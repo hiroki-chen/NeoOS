@@ -324,6 +324,7 @@ impl Thread {
             umask: lock.umask,
             limits: lock.limits,
             opened_files: lock.opened_files.clone(),
+            fd_dir: Weak::new(),
             wait_status: 0,
             stopped: false,
             job_status: None,
@@ -446,7 +447,7 @@ impl Thread {
         let end = base.checked_add(elf.memsize()?).ok_or(Errno::EINVAL)?;
         let mut limit = USER_STACK_START as u64;
         let interpreter = if let Some(path) = elf.get_interpreter()? {
-            let (ld, _) = super::walk(ROOT_INODE.clone(), path, true, creds)?;
+            let (ld, _, _) = super::walk(ROOT_INODE.clone(), "", path, true, creds)?;
             creds.check_exec(&ld.metadata().map_err(crate::error::fserror_to_kerror)?)?;
             let loader = ElfFile::load(&ld)?;
             limit = limit.checked_sub(loader.memsize()?).ok_or(Errno::EINVAL)?;
@@ -548,6 +549,7 @@ impl Thread {
                 limits: Default::default(),
                 name: name.into(),
                 opened_files: stdio,
+                fd_dir: Weak::new(),
                 wait_status: 0,
                 stopped: false,
                 job_status: None,

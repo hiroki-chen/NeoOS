@@ -10,13 +10,14 @@ use crate::{
     sync::{futex::Futexes, mutex::SpinLockNoInterrupt as Mutex},
 };
 use alloc::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
 use lazy_static::lazy_static;
-use rcore_fs::vfs::{FileType, INode};
+use rcore_fs::vfs::{FileType, INode, Metadata};
 use spin::RwLock;
 
 use event::EventBus;
@@ -99,7 +100,8 @@ pub struct Process {
     /// The name.
     pub name: String,
     /// Opened files.
-    pub opened_files: BTreeMap<u64, FileObject>,
+    pub(crate) opened_files: BTreeMap<u64, FileObject>,
+    pub(crate) fd_dir: Weak<crate::fs::proc::ProcInode>,
     /// Linux wait4 status (exit code in bits 8..15 or terminating signal in bits 0..6).
     pub wait_status: i32,
     pub stopped: bool,
@@ -154,6 +156,9 @@ impl Process {
     pub(crate) fn install_fd(&mut self, fd: u64, mut file: FileObject) {
         if let FileObject::Socket(socket) = &mut file {
             socket.set_fd(fd);
+        }
+        if let Some(dir) = self.fd_dir.upgrade() {
+            dir.set_fd(fd, &file);
         }
         self.opened_files.insert(fd, file);
     }
@@ -227,22 +232,50 @@ impl Process {
         follow: bool,
         creds: &credentials::Credentials,
     ) -> KResult<(Arc<dyn INode>, String)> {
+        self.lookup_at(dirfd, path, follow, creds)
+            .map(|(node, path, _)| (node, path))
+    }
+
+    /// Reuse metadata obtained during this walk only. A subsequent syscall
+    /// must observe changes to permissions, directory entries and file size.
+    pub(crate) fn resolve_with_metadata(
+        &self,
+        dirfd: u64,
+        path: &str,
+        follow: bool,
+    ) -> KResult<(Arc<dyn INode>, String, Metadata)> {
+        let (node, path, meta) = self.lookup_at(dirfd, path, follow, &self.creds)?;
+        let meta = match meta {
+            Some(meta) => meta,
+            None => node.metadata().map_err(fserror_to_kerror)?,
+        };
+        Ok((node, path, meta))
+    }
+
+    fn lookup_at(
+        &self,
+        dirfd: u64,
+        path: &str,
+        follow: bool,
+        creds: &credentials::Credentials,
+    ) -> KResult<(Arc<dyn INode>, String, Option<Metadata>)> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
         if path.starts_with('/') {
-            return walk(ROOT_INODE.clone(), path, follow, creds);
+            return walk(ROOT_INODE.clone(), "", path, follow, creds);
         }
         if dirfd as i32 == AT_FDCWD as i32 {
             return walk(
                 ROOT_INODE.clone(),
+                "",
                 &alloc::format!("{}/{}", self.cwd, path),
                 follow,
                 creds,
             );
         }
         match self.get_fd_ref(dirfd)? {
-            FileObject::File(dir) => walk(dir.inode(), path, follow, creds),
+            FileObject::File(dir) => walk(dir.inode(), &dir.path, path, follow, creds),
             _ => Err(Errno::ENOTDIR),
         }
     }
@@ -250,6 +283,9 @@ impl Process {
     #[inline]
     pub fn remove_file(&mut self, fd: u64) -> KResult<()> {
         self.opened_files.remove(&fd).ok_or(Errno::EBADF)?;
+        if let Some(dir) = self.fd_dir.upgrade() {
+            dir.remove_fd(fd);
+        }
         for file in self.opened_files.values() {
             if let FileObject::Epoll(epoll) = file {
                 epoll.events.lock().remove(&fd);
@@ -268,31 +304,42 @@ impl Process {
 /// symlink targets. The returned path is absolute when starting at the root.
 fn walk(
     mut node: Arc<dyn INode>,
+    base: &str,
     path: &str,
     follow: bool,
     creds: &credentials::Credentials,
-) -> KResult<(Arc<dyn INode>, String)> {
-    let mut pending = String::from(path);
+) -> KResult<(Arc<dyn INode>, String, Option<Metadata>)> {
+    let mut pending = Cow::Borrowed(path);
     let mut remaining = MAXIMUM_FOLLOW;
-    let mut canonical = String::new();
+    let mut canonical = String::with_capacity((base.len() + path.len() + 1).min(4096));
+    canonical.push_str(base.trim_end_matches('/'));
     loop {
         if pending.len() + canonical.len() > 4096 {
             return Err(Errno::ENAMETOOLONG);
         }
         let mut rest = pending.trim_start_matches('/');
         let mut link = None;
+        let mut current_meta: Option<Metadata> = None;
         while !rest.is_empty() {
-            let meta = node.metadata().map_err(fserror_to_kerror)?;
+            let meta = match current_meta.take() {
+                Some(meta) => meta,
+                None => node.metadata().map_err(fserror_to_kerror)?,
+            };
             if meta.type_ != FileType::Dir {
                 return Err(Errno::ENOTDIR);
             }
             creds.check(&meta, credentials::EXEC)?;
             let (name, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
             let next = node.find(name).map_err(fserror_to_kerror)?;
-            if (follow || !suffix.is_empty())
-                && next.metadata().map_err(fserror_to_kerror)?.type_ == FileType::SymLink
+            if follow || !suffix.is_empty() {
+                current_meta = Some(next.metadata().map_err(fserror_to_kerror)?);
+            }
+            if current_meta
+                .as_ref()
+                .is_some_and(|m| m.type_ == FileType::SymLink)
             {
                 remaining = remaining.checked_sub(1).ok_or(Errno::ELOOP)?;
+                crate::fs::proc::check_access(&*next, creds.root())?;
                 let mut buf = alloc::vec![0u8;4096];
                 let len = next.read_at(0, &mut buf).map_err(fserror_to_kerror)?;
                 if len == 0 {
@@ -318,18 +365,24 @@ fn walk(
             rest = suffix.trim_start_matches('/');
         }
         if let Some(target) = link {
-            pending = target;
+            pending = Cow::Owned(target);
             continue;
         }
-        if pending.ends_with('/')
-            && node.metadata().map_err(fserror_to_kerror)?.type_ != FileType::Dir
-        {
-            return Err(Errno::ENOTDIR);
+        if pending.ends_with('/') {
+            if current_meta.is_none() {
+                current_meta = Some(node.metadata().map_err(fserror_to_kerror)?);
+            }
+            if current_meta
+                .as_ref()
+                .is_some_and(|m| m.type_ != FileType::Dir)
+            {
+                return Err(Errno::ENOTDIR);
+            }
         }
         if canonical.is_empty() {
             canonical.push('/');
         }
-        return Ok((node, canonical));
+        return Ok((node, canonical, current_meta));
     }
 }
 
@@ -369,6 +422,9 @@ pub fn exit_process(process: &Arc<Mutex<Process>>, status: i32) {
     p.stopped = false;
     p.wait_status = status;
     p.opened_files.clear();
+    if let Some(dir) = p.fd_dir.upgrade() {
+        dir.clear_fds();
+    }
     if p.process_id == p.session.id {
         p.session.disconnect();
     }

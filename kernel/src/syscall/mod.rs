@@ -434,6 +434,8 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
                     syscall_number,
                     SYS_READ
                         | SYS_SPLICE
+                        | SYS_OPEN
+                        | SYS_OPENAT
                         | SYS_READV
                         | SYS_WRITE
                         | SYS_WRITEV
@@ -495,8 +497,8 @@ async fn do_handle_syscall(
         SYS_PWRITE64 => sys_pwrite(thread, ctx, syscall_registers),
         SYS_READ => sys_read(thread, ctx, syscall_registers).await,
         SYS_WRITE => sys_write(thread, written, syscall_registers).await,
-        SYS_OPEN => sys_open(thread, ctx, syscall_registers),
-        SYS_OPENAT => sys_openat(thread, ctx, syscall_registers),
+        SYS_OPEN => sys_open(thread, syscall_registers).await,
+        SYS_OPENAT => sys_openat(thread, syscall_registers).await,
         SYS_FTRUNCATE => sys_ftruncate(thread, syscall_registers),
         SYS_FSYNC | SYS_FDATASYNC => {
             sys_sync_file(
@@ -517,6 +519,7 @@ async fn do_handle_syscall(
         SYS_WRITEV => sys_writev(thread, written, syscall_registers).await,
         SYS_LSEEK => sys_lseek(thread, ctx, syscall_registers),
         SYS_CHDIR => sys_chdir(thread, ctx, syscall_registers),
+        SYS_FCHDIR => sys_fchdir(thread, syscall_registers[0]),
         SYS_REBOOT => sys_reboot(thread, syscall_registers).await,
         // Flush filesystem-wide allocation metadata as well as the root inode.
         SYS_SYNC => crate::fs::ROOT_INODE
@@ -598,6 +601,18 @@ async fn do_handle_syscall(
             let mode = syscall_registers[0] as u32 & 0o777;
             Ok(core::mem::replace(&mut thread.parent.lock().umask, mode) as usize)
         }
+        SYS_MKNOD => sys_mknodat(
+            thread,
+            crate::fs::AT_FDCWD as _,
+            syscall_registers[0],
+            syscall_registers[1],
+        ),
+        SYS_MKNODAT => sys_mknodat(
+            thread,
+            syscall_registers[0],
+            syscall_registers[1],
+            syscall_registers[2],
+        ),
         SYS_MKDIR => sys_mkdir(thread, ctx, syscall_registers),
         SYS_MKDIRAT => sys_mkdirat(thread, ctx, syscall_registers),
         SYS_FCNTL => sys_fnctl(thread, ctx, syscall_registers),

@@ -84,6 +84,15 @@ static int shell(void) {
 }
 
 int main(void) {
+    // Device nodes must not alias each other or the /dev/pts mount point.
+    const char *devices[] = {"/dev/ptmx", "/dev/tty", "/dev/urandom",
+                             "/dev/random", "/dev/zero", "/dev/ttyS0"};
+    struct stat nodes[sizeof(devices) / sizeof(devices[0])];
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {
+        CHECK(stat(devices[i], &nodes[i]) == 0 && S_ISCHR(nodes[i].st_mode));
+        for (size_t j = 0; j < i; j++)
+            CHECK(nodes[i].st_ino != nodes[j].st_ino);
+    }
     int m, s, m2, s2, child_status;
     char path[64], path2[64], buf[80];
     struct winsize size = { .ws_row=33, .ws_col=99 }, got;
@@ -99,6 +108,13 @@ int main(void) {
     CHECK(openpty(&m2, &s2, path2, NULL, NULL) == 0);
     CHECK(strcmp(path, path2) && stat(path, &st) == 0 && S_ISCHR(st.st_mode));
     CHECK(st.st_uid == geteuid() && st.st_gid == getegid());
+    // musl ttyname_r uses /proc/self/fd/<n> to identify the slave.
+    CHECK(ttyname_r(s, buf, sizeof(buf)) == 0 && !strcmp(buf, path));
+    int slave_copy = dup(s);
+    CHECK(slave_copy >= 0 && ttyname_r(slave_copy, buf, sizeof(buf)) == 0 && !strcmp(buf, path));
+    CHECK(close(slave_copy) == 0);
+    snprintf(buf, sizeof(buf), "/proc/self/fd/%d", slave_copy);
+    CHECK(lstat(buf, &st) == -1 && errno == ENOENT);
     CHECK(statfs("/dev/pts", &fs) == 0 && fs.f_type == 0x1cd1);
     CHECK(ioctl(s, TIOCGWINSZ, &got) == 0 && got.ws_row == 33 && got.ws_col == 99);
     CHECK(write(m, "hi", 2) == 2 && !ready(s, 0));

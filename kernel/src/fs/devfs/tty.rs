@@ -1,6 +1,6 @@
 //! Teletypewriter. TTY is a virtual terminal that provides a text-based interface for interacting with the system.
 
-use core::{any::Any, future::Future, pin::Pin, time::Duration};
+use core::{any::Any, future::Future, pin::Pin, sync::atomic::Ordering, time::Duration};
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use bitflags::bitflags;
@@ -10,6 +10,7 @@ use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, T
 use crate::{
     arch::{interrupt::timer::tick_microsecond, io::write_serial},
     error::{Errno, KResult},
+    fs::INODE_COUNT,
     process::scheduler::wait_for_interrupt,
     process::{search_by_group_id, thread::current},
     signal::{send_signal, SigInfo, Signal, SIG_IGN},
@@ -21,6 +22,10 @@ pub use pty::{open, Pty, Session};
 
 lazy_static! {
     pub static ref TTY: Arc<TtyInode> = Arc::new(TtyInode::new());
+    // MountFS keys /dev/pts by inode. A fixed tty or ptmx number can
+    // alias that mount point when the number of CPUs in sysfs changes.
+    static ref TTY_INODE: usize = INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize;
+    static ref PTMX_INODE: usize = INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize;
 }
 
 const TCGETS: u32 = 0x5401;
@@ -710,7 +715,7 @@ impl INode for TtyInode {
     fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
         Ok(Metadata {
             dev: 1,
-            inode: 13,
+            inode: *TTY_INODE,
             size: 0,
             blk_size: 0,
             blocks: 0,

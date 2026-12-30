@@ -2,10 +2,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(expr)                                                        \
@@ -37,12 +40,98 @@ static int read_proc(const char *path, char *buf, size_t size) {
   return 0;
 }
 
-int main(void) {
+// A lazily resolved link must keep its inode number until close, and
+// another open using the same descriptor must point at the new file.
+static int check_fd_links(void) {
+  int fd = open("/dev/null", O_RDONLY);
+  CHECK(fd >= 0);
+  char path[64], target[64];
+  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  struct stat first, again;
+  CHECK(lstat(path, &first) == 0 && S_ISLNK(first.st_mode));
+  CHECK(lstat(path, &again) == 0 && first.st_ino == again.st_ino);
+  CHECK(readlink(path, target, sizeof target) == 9 && !memcmp(target, "/dev/null", 9));
+  CHECK(close(fd) == 0);
+  CHECK(lstat(path, &again) == -1 && errno == ENOENT);
+  CHECK(open("/dev/zero", O_RDONLY) == fd);
+  CHECK(readlink(path, target, sizeof target) == 9 && !memcmp(target, "/dev/zero", 9));
+  CHECK(close(fd) == 0);
+  return 0;
+}
+
+static int check_proc(const char *arg0) {
+  char text[4096], path[96], expected[96];
+  struct stat st;
+  CHECK(lstat("/proc/self", &st) == 0 && S_ISLNK(st.st_mode));
+  ssize_t n = readlink("/proc/self", text, sizeof(text) - 1);
+  CHECK(n > 0);
+  text[n] = 0;
+  CHECK(atoi(text) == getpid());
+  CHECK(getcwd(path, sizeof(path)));
+  n = readlink("/proc/self/cwd", text, sizeof(text) - 1);
+  CHECK(n > 0);
+  text[n] = 0;
+  CHECK(!strcmp(text, path));
+  CHECK(readlink("/proc/self/exe", text, sizeof(text)) > 0);
+  CHECK(read_proc("/proc/self/cmdline", text, sizeof(text)) == 0);
+  CHECK(!strcmp(text, arg0));
+  snprintf(path, sizeof(path), "/proc/%d/status", getpid());
+  CHECK(read_proc(path, text, sizeof(text)) == 0);
+  snprintf(expected, sizeof(expected), "\nPid:\t%d\nPPid:\t%d\n", getpid(), getppid());
+  CHECK(strstr(text, expected) && strstr(text, "State:\tR"));
+  CHECK(strstr(text, "VmSize:") && strstr(text, "VmRSS:") && strstr(text, "Threads:\t1\n"));
+  CHECK(read_proc("/proc/self/stat", text, sizeof(text)) == 0);
+  CHECK(atoi(text) == getpid());
+  char *fields = strrchr(text, ')');
+  CHECK(fields && !strncmp(fields, ") R ", 4) && atoi(fields + 4) == getppid());
+  int count = 2;
+  for (char *f = strtok(fields + 1, " \n"); f; f = strtok(NULL, " \n"))
+    ++count;
+  CHECK(count == 52);
+  CHECK(read_proc("/proc/self/statm", text, sizeof(text)) == 0);
+  unsigned long size, resident;
+  CHECK(sscanf(text, "%lu %lu", &size, &resident) == 2);
+  CHECK(resident > 0 && resident <= size);
+  CHECK(read_proc("/proc/self/maps", text, sizeof(text)) == 0);
+  unsigned long start, end, offset, ino;
+  unsigned major, minor;
+  char perms[5];
+  CHECK(sscanf(text, "%lx-%lx %4s %lx %x:%x %lu", &start, &end, perms,
+               &offset, &major, &minor, &ino) == 7);
+  CHECK(start < end && !(start % 4096) && !(end % 4096) && ino);
+  CHECK(strstr(text, "[stack]") && strstr(text, "r-xp"));
+
+  // An open snapshot must survive reaping, while a new lookup must fail.
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child)
+    _exit(0);
+  snprintf(path, sizeof(path), "/proc/%d/status", child);
+  int fd = open(path, O_RDONLY);
+  CHECK(fd >= 0 && waitpid(child, NULL, 0) == child);
+  CHECK(access(path, F_OK) == -1 && errno == ENOENT);
+  n = read(fd, text, sizeof(text) - 1);
+  CHECK(n > 0 && close(fd) == 0);
+  text[n] = 0;
+  snprintf(expected, sizeof(expected), "\nPid:\t%d\n", child);
+  CHECK(strstr(text, expected));
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  CHECK(argc > 0 && check_proc(argv[0]) == 0);
+  CHECK(check_fd_links() == 0);
   char text[2048];
   CHECK(read_proc(mounts, text, sizeof(text)) == 0);
   CHECK(strstr(text, " / ") && strstr(text, " /proc "));
   CHECK(read_proc("/proc/self/mounts", text, sizeof(text)) == 0);
   CHECK(strstr(text, " / "));
+  CHECK(read_proc("/proc/self/mountinfo", text, sizeof(text)) == 0);
+  CHECK(strstr(text, " / /proc ro - proc proc ro\n"));
+  CHECK(read_proc("/proc/uptime", text, sizeof(text)) == 0);
+  CHECK(strchr(text, '.') && strchr(text, ' '));
+  CHECK(read_proc("/proc/stat", text, sizeof(text)) == 0);
+  CHECK(!strncmp(text, "cpu ", 4) && strstr(text, "\ncpu0 "));
 
   struct sysinfo ram;
   CHECK(sysinfo(&ram) == 0);
@@ -52,6 +141,7 @@ int main(void) {
   CHECK(sscanf(text, "MemTotal: %lu kB", &kb) == 1);
   CHECK(kb == ram.totalram * ram.mem_unit / 1024);
   CHECK(strstr(text, "MemFree:") && strstr(text, "MemAvailable:"));
+  CHECK(strstr(text, "AnonPages:") && strstr(text, "Mapped:"));
 
   struct statfs path, fd;
   CHECK(statfs("/", &path) == 0);

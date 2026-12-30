@@ -610,6 +610,7 @@ pub fn sys_execve(
     proc.cmdline = cmdline;
     proc.name = name.into();
     proc.exec_path = pathname;
+    crate::fs::proc::PROC_FS.refresh(&proc);
     let should_close = proc
         .opened_files
         .iter()

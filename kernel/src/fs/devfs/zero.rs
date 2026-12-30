@@ -44,7 +44,7 @@ impl INode for ZeroINode {
     fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
         Ok(Metadata {
             dev: 1,
-            inode: 1,
+            inode: self.id as usize,
             size: 0,
             blk_size: 0,
             blocks: 0,

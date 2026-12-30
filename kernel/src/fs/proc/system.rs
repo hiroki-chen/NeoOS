@@ -1,0 +1,145 @@
+//! System-wide statistics. No process locks are taken during path lookup.
+use super::{mounts, String, PROC_ID, SYS_ID};
+use crate::{
+    arch::cpu::{cpuid, CPU_NUM},
+    fs::devfs::{DEVICE_ID, DEVPTS_ID},
+    process::usage::{cpu_ticks, uptime_ticks},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use alloc::format;
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static PROCESSES: AtomicU64 = AtomicU64::new(0);
+static LAST_PID: AtomicU64 = AtomicU64::new(0);
+pub(super) fn registered(pid: u64) {
+    PROCESSES.fetch_add(1, Ordering::Relaxed);
+    LAST_PID.store(pid, Ordering::Relaxed);
+}
+
+pub(super) fn loadavg() -> String {
+    use crate::process::{scheduler, thread::THREAD_TABLE, usage};
+    let mut line = String::new();
+    for load in usage::load_averages() {
+        let hundredths = (load * 100 + 32768) >> 16;
+        let _ = write!(line, "{}.{:02} ", hundredths / 100, hundredths % 100);
+    }
+    let _ = writeln!(
+        line,
+        "{}/{} {}",
+        scheduler::runnable(),
+        THREAD_TABLE.read().len(),
+        LAST_PID.load(Ordering::Relaxed)
+    );
+    line
+}
+
+fn cpus() -> usize {
+    CPU_NUM.get().copied().unwrap_or(1)
+}
+
+pub(super) fn uptime() -> String {
+    let now = uptime_ticks();
+    let idle = (0..cpus()).map(|i| cpu_ticks(i, now)[2]).sum::<u64>();
+    format!(
+        "{}.{:02} {}.{:02}\n",
+        now / 100,
+        now % 100,
+        idle / 100,
+        idle % 100
+    )
+}
+
+pub(super) fn stat() -> String {
+    let now = uptime_ticks();
+    let mut per_cpu = String::new();
+    let (mut user, mut sys, mut idle) = (0, 0, 0);
+    for id in 0..cpus() {
+        let [u, s, i] = cpu_ticks(id, now);
+        let _ = writeln!(per_cpu, "cpu{id} {u} 0 {s} {i} 0 0 0 0 0 0");
+        user += u;
+        sys += s;
+        idle += i;
+    }
+    static BOOT: spin::Once<u64> = spin::Once::new();
+    let boot = BOOT.call_once(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(now / 100)
+    });
+    let count = PROCESSES.load(Ordering::Relaxed);
+    format!("cpu  {user} 0 {sys} {idle} 0 0 0 0 0 0\n{per_cpu}btime {boot}\nprocesses {count}\n")
+}
+
+pub(super) fn cpuinfo() -> String {
+    let id = cpuid();
+    let vendor = id.get_vendor_info();
+    let brand = id.get_processor_brand_string();
+    let features = id.get_feature_info();
+    let mut out = String::new();
+    for i in 0..cpus() {
+        let _ = writeln!(out, "processor\t: {i}");
+        if let Some(v) = &vendor {
+            let _ = writeln!(out, "vendor_id\t: {}", v.as_str());
+        }
+        if let Some(f) = &features {
+            let _ = writeln!(
+                out,
+                "cpu family\t: {}\nmodel\t\t: {}\nstepping\t: {}",
+                f.family_id(),
+                f.model_id(),
+                f.stepping_id()
+            );
+        }
+        if let Some(b) = &brand {
+            let _ = writeln!(out, "model name\t: {}", b.as_str().trim());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub(super) fn filesystems() -> String {
+    let mut out = String::new();
+    #[cfg(feature = "mount_apfs")]
+    out.push_str("\tapfs\n");
+    #[cfg(feature = "mount_sfs")]
+    out.push_str("\tsfs\n");
+    out.push_str("nodev\tproc\nnodev\tsysfs\nnodev\tdevfs\nnodev\tdevpts\n");
+    out
+}
+
+pub(super) fn mountinfo() -> String {
+    // Same fixed namespace and order as /proc/mounts. The sole nested
+    // mount is /dev/pts and device IDs agree with stat(2).
+    let mut out = String::new();
+    let mut dev_id = 1;
+    for (i, line) in mounts().lines().enumerate() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(path), Some(fs), Some(mode)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let id = i + 1;
+        let (parent, device) = match fs {
+            "devfs" => {
+                dev_id = id;
+                (1, DEVICE_ID)
+            }
+            "devpts" => (dev_id, DEVPTS_ID),
+            "proc" => (1, PROC_ID),
+            "sysfs" => (1, SYS_ID),
+            _ => (1, 0),
+        };
+        let _ = writeln!(
+            out,
+            "{id} {parent} 0:{device} / {path} {mode} - {fs} {source} {mode}"
+        );
+    }
+    out
+}

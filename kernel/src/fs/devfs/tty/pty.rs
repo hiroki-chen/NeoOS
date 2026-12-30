@@ -42,6 +42,17 @@ impl Session {
             .filter(|tty| tty.input.lock().sid == self.id)
     }
 
+    pub(crate) fn terminal_info(&self) -> (usize, i64) {
+        let Some(tty) = self.tty() else {
+            return (0, -1);
+        };
+        let dev = match tty.number {
+            Some(n) => make_rdev(136 + n / 256, n % 256),
+            None => make_rdev(5, 0),
+        };
+        (dev, tty.foreground() as i64)
+    }
+
     pub fn attach(&self, tty: &Arc<TtyInode>, group: u64) -> KResult<()> {
         let mut binding = self.terminal.lock();
         if let Some(old) = binding.upgrade() {
@@ -461,7 +472,7 @@ impl INode for Pty {
         let mut meta = TTY.metadata()?;
         match self {
             Self::Multiplexer | Self::Master(_) => {
-                meta.inode = 14;
+                meta.inode = *PTMX_INODE;
                 meta.rdev = make_rdev(5, 2);
             }
             Self::Node(tty) | Self::Slave(tty) => {

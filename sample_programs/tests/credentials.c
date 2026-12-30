@@ -61,7 +61,14 @@ static int child(void) {
     DENIED(syscall(SYS_tkill, getppid(), 0), EPERM);
     DENIED(syscall(SYS_tgkill, getppid(), getppid(), 0), EPERM);
     CHECK(kill(getpid(), 0) == 0);
+    // A mkdir -p walk can cross an existing root-owned parent (mode 0755).
+    DENIED(mkdir("shared/", 0755), EEXIST);
+    DENIED(mkdirat(AT_FDCWD, "private", 0755), EEXIST);
+    DENIED(mkdir("missing", 0755), EACCES);
+    DENIED(mkdir("hidden/.", 0755), EACCES);
+    DENIED(mkdir("hidden/missing", 0755), EACCES);
     DENIED(chdir("hidden"), EACCES);
+    DENIED(open("/proc/1/fd", O_RDONLY | O_DIRECTORY), EACCES);
     DENIED(access("hidden/../shared", F_OK), EACCES);
     DENIED(open("private", O_CREAT | O_TRUNC | O_WRONLY, 0600), EACCES);
     DENIED(chmod("private", 0777), EPERM);
@@ -69,6 +76,14 @@ static int child(void) {
     DENIED(open("new", O_CREAT | O_WRONLY, 0600), EACCES);
     DENIED(open("/dev/ttyS0", O_RDONLY), EACCES);
     DENIED(open("/proc/1/maps", O_RDONLY), EACCES);
+    DENIED(access("/proc/1/maps", R_OK), EACCES);
+    DENIED(open("/proc/1/cmdline", O_RDONLY), EACCES);
+    char linkbuf[64];
+    DENIED(readlink("/proc/1/exe", linkbuf, sizeof(linkbuf)), EACCES);
+    DENIED(open("/proc/1/cwd", O_RDONLY | O_DIRECTORY), EACCES);
+    CHECK(close(open("/proc/1/status", O_RDONLY)) == 0);
+    struct stat procst;
+    CHECK(stat("/proc/self", &procst) == 0 && procst.st_uid == geteuid() && procst.st_gid == getegid());
     CHECK(close(open("/proc/self/maps", O_RDONLY)) == 0);
     DENIED(link("private", "shared/link"), EPERM);
     DENIED(unlink("sticky/root"), EPERM);
@@ -112,7 +127,10 @@ static int child(void) {
     CHECK(slave && stat(slave, &st) == 0 && st.st_uid == 1000);
     fd = open(slave, O_RDWR | O_NOCTTY);
     CHECK(fd >= 0 && close(fd) == 0 && close(master) == 0);
-    execl("/bin/credentials_test", "credentials_test", "exec", (char *)NULL);
+    fd = open("/bin/credentials_test", O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    char *args[] = {"credentials_test", "exec", NULL};
+    fexecve(fd, args, environ);
     CHECK(0);
     return 1;
 }
@@ -123,6 +141,11 @@ int main(int argc, char **argv) {
     DENIED(syscall(0x7fffffffL), ENOSYS);
     char dir[] = "/tmp/credentials-XXXXXX";
     CHECK(mkdtemp(dir) && chmod(dir, 0755) == 0 && chdir(dir) == 0);
+    int saved_dir = open(".", O_RDONLY | O_DIRECTORY);
+    char cwd[128];
+    CHECK(saved_dir >= 0 && chdir("/") == 0 && fchdir(saved_dir) == 0);
+    CHECK(getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, dir));
+    CHECK(close(saved_dir) == 0);
     CHECK(mkdir("hidden", 0700) == 0 && mkdir("shared", 0700) == 0);
     CHECK(chown("shared", 0, 100) == 0 && chmod("shared", 02770) == 0);
     CHECK(mkdir("sticky", 0700) == 0 && chmod("sticky", 01777) == 0);

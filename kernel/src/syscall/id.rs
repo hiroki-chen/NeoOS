@@ -34,6 +34,7 @@ pub fn sys_identity(
                 let dst = thread.vm().lock().get_mut_slice::<u32>(addr, 1)?;
                 dst[0] = value;
             }
+            return Ok(0);
         }
         SYS_GETGROUPS => {
             let groups = creds.groups.clone();
@@ -67,5 +68,6 @@ pub fn sys_identity(
         }
         _ => return Err(Errno::ENOSYS),
     }
+    crate::fs::proc::PROC_FS.refresh(&proc);
     Ok(0)
 }

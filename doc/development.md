@@ -339,6 +339,28 @@ new superblock is durable.
 Metadata sizes reflect the latest checkpoint. APFS has no fixed inode table,
 so `df -i` estimates remaining inodes at one per available block.
 
+### Measuring pathname lookup
+
+In a release guest, run these commands from the directory containing
+lmbench's `lat_syscall`. The file tests require an existing, readable file.
+
+```sh
+file=$(mktemp /tmp/lmbench.XXXXXX)
+./lat_syscall -N 5 null
+./lat_syscall -N 5 read
+./lat_syscall -N 5 write
+./lat_syscall -N 5 stat "$file"
+./lat_syscall -N 5 fstat "$file"
+./lat_syscall -N 5 open "$file"
+rm -f "$file"
+```
+
+`stat` resolves the pathname on each iteration. `fstat` reuses an open
+descriptor. The `open` measurement includes `close`. Repeat with a deeper
+path to see the cost of walking directories. The one-byte `read` and
+`write` tests use `/dev/zero` and `/dev/null`, so they measure device
+syscall latency and tell you little about disk throughput.
+
 ## APFS persistence on Linux
 
 Linux image creation uses `mkapfs` or `mkfs.apfs` from apfsprogs.

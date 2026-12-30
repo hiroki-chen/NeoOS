@@ -661,7 +661,7 @@ impl Utsname {
         const SYSNAME: &[u8] = b"NeoOS";
         const RELEASE: &[u8] = b"0.1.0";
         const VERSION: &[u8] = b"1";
-        const MACHINE: &[u8] = b"QEMU_Simulator";
+        const MACHINE: &[u8] = b"x86_64";
         const DOMAIN: &[u8] = b"com.qemu.kernel.neoos";
 
         Self {

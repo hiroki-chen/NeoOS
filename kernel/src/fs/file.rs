@@ -100,7 +100,7 @@ pub enum Seek {
 pub struct File {
     /// The INode `File` points to.
     pub inode: Arc<dyn INode>,
-    /// The file path. (relative).
+    /// Canonical path at open time, or a synthetic descriptor name.
     pub path: String,
     /// File descriptor flags are miscellaneous attributes of a file descriptor. These flags are associated with particular
     /// file descriptors, so that if you have created duplicate file descriptors from a single opening of a file, each
@@ -125,9 +125,21 @@ impl File {
         open_option: FileOpenOption,
         ty: FileType,
     ) -> Self {
+        let is_dir =
+            matches!(inode.metadata(), Ok(meta) if meta.type_ == rcore_fs::vfs::FileType::Dir);
+        Self::opened(inode, path.to_string(), is_dir, fd_cloexec, open_option, ty)
+    }
+
+    pub(crate) fn opened(
+        inode: Arc<dyn INode>,
+        path: String,
+        is_dir: bool,
+        fd_cloexec: bool,
+        open_option: FileOpenOption,
+        ty: FileType,
+    ) -> Self {
         Self {
-            entries: if matches!(inode.metadata(), Ok(meta) if meta.type_ == rcore_fs::vfs::FileType::Dir)
-            {
+            entries: if is_dir {
                 match inode.list() {
                     Ok(entries) => Some(entries.into()),
                     Err(_) => None,
@@ -136,7 +148,7 @@ impl File {
                 None
             },
             inode,
-            path: path.to_string(),
+            path,
             fd_cloexec,
             file_option: Arc::new(RwLock::new(FileOption {
                 flock: Flock::NONE,
