@@ -60,7 +60,7 @@ fn variable_keys_keep_directory_and_multiple_extents() {
     let mut key = ((APFS_TYPE_DIR_REC as u64) << OBJ_TYPE_SHIFT | 2)
         .to_le_bytes()
         .to_vec();
-    key.extend(2u32.to_le_bytes());
+    key.extend(0x7bb4_9802u32.to_le_bytes()); // Hash of "f" and length including NUL.
     key.extend(b"f\0");
     let mut dir = vec![0; 18];
     dir[..8].copy_from_slice(&3u64.to_le_bytes());
@@ -84,7 +84,9 @@ fn variable_keys_keep_directory_and_multiple_extents() {
         add(i + 2, &key, &val);
     }
     let device: Arc<dyn Device> = Arc::new(Disk(Vec::new()));
-    let mut map = leaf.parse_as_fs_tree(&device, &ObjectMap::new()).unwrap();
+    let mut map = leaf
+        .parse_as_fs_tree(&device, &ObjectMap::new(), &volume(true))
+        .unwrap();
     let id = map.dir_record_map[&JDrecHashedKey::new(2, "f")].file_id;
     assert_eq!(id, 3);
     assert_eq!(map.file_extent_map.len(), 2);
@@ -272,16 +274,16 @@ fn drec_hashed_key_checks_case_folded_and_case_sensitive_hashes() {
         (private_dir.name_len_and_hash & J_DREC_HASH_MASK) >> J_DREC_HASH_SHIFT,
         0xaca6_8c00 >> 10
     );
-    assert!(root.check());
+    assert!(root.check(&volume(true)));
     assert!(root.check_hash(true));
     assert!(root.check_hash(false));
-    assert!(private_dir.check());
+    assert!(private_dir.check(&volume(true)));
     assert!(private_dir.check_hash(true));
     assert!(private_dir.check_hash(false));
 
     // Case-insensitive volumes fold uppercase, NFD, and full case-folding cases.
     let upper_root_ci = make_raw(b"ROOT", 0xb671_e400 | 5);
-    assert!(upper_root_ci.check());
+    assert!(upper_root_ci.check(&volume(true)));
     assert!(upper_root_ci.check_hash(true));
     assert!(!upper_root_ci.check_hash(false));
 
@@ -308,7 +310,7 @@ fn drec_hashed_key_checks_case_folded_and_case_sensitive_hashes() {
         JDrecHashedKey::compute_hash("ROOT", false),
         JDrecHashedKey::compute_hash("root", false)
     );
-    assert!(upper_root_cs.check());
+    assert!(upper_root_cs.check(&volume(false)));
     assert!(upper_root_cs.check_hash(false));
     assert!(!upper_root_cs.check_hash(true));
     assert_eq!(
@@ -318,28 +320,97 @@ fn drec_hashed_key_checks_case_folded_and_case_sensitive_hashes() {
 
     // Corrupted hashes, invalid lengths, missing NUL, invalid UTF-8, and wrong key types fail.
     let bad_hash = make_raw(b"root", (0xb671_e400 ^ (1 << 10)) | 5);
-    assert!(!bad_hash.check());
+    assert!(!bad_hash.check(&volume(true)));
     assert!(!bad_hash.check_hash(true));
     assert!(!bad_hash.check_hash(false));
 
     let zero_len = make_raw(b"root", 0xb671_e400);
-    assert!(!zero_len.check());
+    assert!(!zero_len.check(&volume(true)));
 
     let missing_nul = make_raw(b"rootX", 0xb671_e400 | 5);
-    assert!(!missing_nul.check());
+    assert!(!missing_nul.check(&volume(true)));
 
     let bad_utf8 = make_raw(
         &[0xff, 0xfe],
         (JDrecHashedKey::compute_hash("", true) << 10) | 3,
     );
-    assert!(!bad_utf8.check());
+    assert!(!bad_utf8.check(&volume(true)));
 
     let mut wrong_type = root.clone();
     wrong_type.hdr.obj_id_and_type = ((APFS_TYPE_INODE as u64) << OBJ_TYPE_SHIFT) | 2;
-    assert!(!wrong_type.check());
+    assert!(!wrong_type.check(&volume(true)));
 
+    assert!(!volume(false).is_case_insensitive());
+    assert!(volume(true).is_case_insensitive());
+}
+
+fn volume(case_insensitive: bool) -> ApfsSuperblock {
     let mut sb: ApfsSuperblock = unsafe { core::mem::zeroed() };
-    assert!(!sb.is_case_insensitive());
-    sb.apfs_incompatible_features = APFS_INCOMPAT_CASE_INSENSITIVE;
-    assert!(sb.is_case_insensitive());
+    if case_insensitive {
+        sb.apfs_incompatible_features = APFS_INCOMPAT_CASE_INSENSITIVE;
+    }
+    sb
+}
+
+// Exercise the catalog parser with the exact key length from the node TOC.
+fn parse_drec(tail: &[u8], ci: bool) -> KResult<FsMap> {
+    let mut leaf = node(BTreeNodeFlags::BTNODE_LEAF, 1);
+    let mut key = ((APFS_TYPE_DIR_REC as u64) << OBJ_TYPE_SHIFT | 2)
+        .to_le_bytes()
+        .to_vec();
+    key.extend(tail);
+    let data = &mut leaf.btn_data;
+    for (i, n) in [0u16, key.len() as u16, 18, 18].into_iter().enumerate() {
+        data[2 * i..2 * i + 2].copy_from_slice(&n.to_le_bytes());
+    }
+    data[8..8 + key.len()].copy_from_slice(&key);
+    let end = data.len();
+    data[end - 18..end - 10].copy_from_slice(&3u64.to_le_bytes());
+    data[end - 2] = DrecFlags::DT_REG.bits() as u8;
+    let device: Arc<dyn Device> = Arc::new(Disk(Vec::new()));
+    leaf.parse_as_fs_tree(&device, &ObjectMap::new(), &volume(ci))
+}
+
+fn drec(field: u32, name: &[u8]) -> Vec<u8> {
+    [field.to_le_bytes().as_slice(), name].concat()
+}
+
+#[test]
+fn catalog_checks_hash_in_the_volume_mode_only() {
+    for (ci, field) in [(true, 0xb671_e405), (false, 0x5c30_cc05)] {
+        let key = drec(field, b"ROOT\0");
+        let fs = parse_drec(&key, ci).unwrap();
+        assert!(fs
+            .dir_record_map
+            .contains_key(&JDrecHashedKey::new(2, "ROOT")));
+        assert!(matches!(parse_drec(&key, !ci), Err(Errno::EINVAL)));
+    }
+    let root = 0xb671_e405;
+    assert!(parse_drec(&drec(root, b"root\0"), true).is_ok());
+    for bit in J_DREC_HASH_SHIFT..32 {
+        let key = drec(root ^ (1 << bit), b"root\0");
+        assert!(matches!(parse_drec(&key, true), Err(Errno::EINVAL)));
+    }
+}
+
+#[test]
+fn catalog_checks_original_directory_key_length_and_terminator() {
+    for tail in [
+        vec![0; 3],
+        drec(0xb671_e405, b"root"),
+        drec(0xb671_e405, b"root\0\0"),
+        drec(0xb671_e405, b"rootX"),
+        drec(0xb671_e405, b"ro\0t\0"),
+        drec(0xb671_e405, b"roo\xff\0"),
+        drec(0xffff_fc01, b"\0"),
+        drec(0, b""),
+        drec(256, &[0; 256]),
+    ] {
+        assert!(matches!(parse_drec(&tail, true), Err(Errno::EINVAL)));
+    }
+    let name = "x".repeat(254);
+    let field = (JDrecHashedKey::compute_hash(&name, true) << J_DREC_HASH_SHIFT) | 255;
+    let mut bytes = name.into_bytes();
+    bytes.push(0);
+    assert!(parse_drec(&drec(field, &bytes), true).is_ok());
 }

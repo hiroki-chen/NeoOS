@@ -163,8 +163,8 @@ pub trait BTreeKey: Clone + Eq + Ord + PartialEq + PartialOrd + Sized {
 
     fn ty(&self) -> KeyType;
 
-    /// Checks the type.
-    fn check(&self) -> bool {
+    /// Validate against the owning volume, including its filename policy.
+    fn check(&self, _volume: &ApfsSuperblock) -> bool {
         true
     }
 }
@@ -586,9 +586,7 @@ pub struct JDrecKey {
     pub name: [u8; 4000],
 }
 
-/// The key half of a directory entry record hashed.
-///
-/// Not sure if we really need this thing, but we keep it here for future usage (perhaps)?
+/// A hashed directory key. Only the declared name bytes are stored on disk.
 #[derive(Clone)]
 #[repr(C, packed)]
 pub struct JDrecHashedKey {
@@ -615,6 +613,30 @@ pub(super) fn push_folded_utf32_le(c: char, bytes: &mut Vec<u8>) {
 }
 
 impl JDrecHashedKey {
+    fn from_record(hdr: JKey, tail: &[u8], volume: &ApfsSuperblock) -> KResult<Self> {
+        let (field, raw) = tail.split_first_chunk::<4>().ok_or(Errno::EINVAL)?;
+        let name_len_and_hash = u32::from_le_bytes(*field);
+        let mut name = [0; 255];
+        // Check the original slice first. Zero padding a truncated record
+        // would otherwise supply a missing terminator.
+        if !(2..=name.len()).contains(&raw.len())
+            || raw.len() != (name_len_and_hash & J_DREC_LEN_MASK) as usize
+            || raw.last() != Some(&0)
+        {
+            return Err(Errno::EINVAL);
+        }
+        name[..raw.len()].copy_from_slice(raw);
+        let key = Self {
+            hdr,
+            name_len_and_hash,
+            name,
+        };
+        if !key.check(volume) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(key)
+    }
+
     pub fn new(id: u64, name: &str) -> Self {
         Self {
             hdr: JKey {
@@ -654,7 +676,7 @@ impl JDrecHashedKey {
 
         let hash = (self.name_len_and_hash & J_DREC_HASH_MASK) >> J_DREC_HASH_SHIFT;
         let name_len = (self.name_len_and_hash & J_DREC_LEN_MASK) as usize;
-        if name_len == 0 || name_len > self.name.len() || self.name[name_len - 1] != 0 {
+        if !(2..=self.name.len()).contains(&name_len) || self.name[name_len - 1] != 0 {
             return false;
         }
 
@@ -1033,7 +1055,7 @@ impl BTreeKey for ObjectMapKey {
 }
 
 impl BTreeKey for JDrecKey {
-    fn check(&self) -> bool {
+    fn check(&self, _volume: &ApfsSuperblock) -> bool {
         self.hdr.get_type() == APFS_TYPE_DIR_REC
     }
 
@@ -1047,7 +1069,7 @@ impl BTreeKey for JDrecKey {
 }
 
 impl BTreeKey for JInodeKey {
-    fn check(&self) -> bool {
+    fn check(&self, _volume: &ApfsSuperblock) -> bool {
         self.hdr.get_type() == APFS_TYPE_INODE
     }
 
@@ -1061,10 +1083,8 @@ impl BTreeKey for JInodeKey {
 }
 
 impl BTreeKey for JDrecHashedKey {
-    fn check(&self) -> bool {
-        // Without volume flags, accept either case-insensitive (folded) or
-        // case-sensitive (unfolded) APFS dentry hashes.
-        self.check_hash(true) || self.check_hash(false)
+    fn check(&self, volume: &ApfsSuperblock) -> bool {
+        self.check_hash(volume.is_case_insensitive())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1077,7 +1097,7 @@ impl BTreeKey for JDrecHashedKey {
 }
 
 impl BTreeKey for JPhysExtKey {
-    fn check(&self) -> bool {
+    fn check(&self, _volume: &ApfsSuperblock) -> bool {
         self.hdr.get_type() == APFS_TYPE_EXTENT
     }
 
@@ -1091,7 +1111,7 @@ impl BTreeKey for JPhysExtKey {
 }
 
 impl BTreeKey for JFileExtentKey {
-    fn check(&self) -> bool {
+    fn check(&self, _volume: &ApfsSuperblock) -> bool {
         self.hdr.get_type() == APFS_TYPE_FILE_EXTENT
     }
 
@@ -1105,7 +1125,7 @@ impl BTreeKey for JFileExtentKey {
 }
 
 impl BTreeKey for JDirStatKey {
-    fn check(&self) -> bool {
+    fn check(&self, _volume: &ApfsSuperblock) -> bool {
         self.hdr.get_type() == APFS_TYPE_DIR_STATS
     }
 
@@ -1722,12 +1742,17 @@ impl BTreeNodePhysical {
         Ok(values)
     }
 
-    pub fn parse_as_fs_tree(&self, device: &Arc<dyn Device>, omap: &ObjectMap) -> KResult<FsMap> {
+    pub fn parse_as_fs_tree(
+        &self,
+        device: &Arc<dyn Device>,
+        omap: &ObjectMap,
+        volume: &ApfsSuperblock,
+    ) -> KResult<FsMap> {
         let mut fs_map = FsMap::default();
 
         self.level_traverse(device, Some(omap), |key, val| unsafe {
-            let prefix = key
-                .get(..core::mem::size_of::<JKey>())
+            let (prefix, tail) = key
+                .split_at_checked(core::mem::size_of::<JKey>())
                 .ok_or(Errno::EINVAL)?;
             let header = record::<JKey>(prefix, 0)?;
             match header.get_type() {
@@ -1756,7 +1781,7 @@ impl BTreeNodePhysical {
                     }
                 }
                 APFS_TYPE_DIR_REC => {
-                    let key = record::<JDrecHashedKey>(key, 255)?;
+                    let key = JDrecHashedKey::from_record(header, tail, volume)?;
                     let value = record::<JDrecVal>(val, DEFAULT_XF_LEN)?;
                     fs_map.dir_record_map.insert(key, value);
                 }
@@ -1884,7 +1909,8 @@ impl ApfsVolumn {
         .ov_paddr;
 
         // Read the file system tree.
-        let mut apfs_tree = read_fs_tree(device, apfs_root_addr, &apfs_omap.omap)?;
+        let mut apfs_tree =
+            read_fs_tree(device, apfs_root_addr, &apfs_omap.omap, &apfs_superblock)?;
         apfs_tree.committed_data_blocks = apfs_tree
             .file_extent_map
             .values()

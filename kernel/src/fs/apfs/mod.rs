@@ -1535,11 +1535,16 @@ pub fn read_omap(device: &Arc<dyn Device>, oid: Oid) -> KResult<Omap> {
     })
 }
 
-/// Reads the filesystem map for a given container/volumn into the memory.
-pub fn read_fs_tree(device: &Arc<dyn Device>, oid: Oid, omap: &ObjectMap) -> KResult<FsMap> {
+/// Read the catalog using the directory hash rules of its owning volume.
+pub fn read_fs_tree(
+    device: &Arc<dyn Device>,
+    oid: Oid,
+    omap: &ObjectMap,
+    volume: &ApfsSuperblock,
+) -> KResult<FsMap> {
     let buf = read_object(device, oid)?;
     let fs_tree = unsafe { &*(buf.as_ptr() as *const BTreeNodePhysical) }.clone();
-    fs_tree.parse_as_fs_tree(device, omap)
+    fs_tree.parse_as_fs_tree(device, omap, volume)
 }
 
 /// Reads a file object from the disk at a given address.
