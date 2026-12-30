@@ -262,9 +262,10 @@ The total excludes firmware and boot reservations. `MemAvailable` counts
 immediately free frames. Swap and reclaimable cache are currently zero.
 
 Use `df -h /` for the root volume and `df -a` to include virtual filesystems.
-On a default APFS image, available space is limited by the size of one
-checkpoint region. The space reserved for the next copy explains the gap
-between total, used and available. Pending writes count toward used space.
+APFS reports space available to file data after reserving the checkpoint
+ring, metadata regions and internal pool. Pending writes count toward
+used space. A checkpoint needs free blocks for the changed data until the
+new superblock is durable.
 Metadata sizes reflect the latest checkpoint. APFS has no fixed inode table,
 so `df -i` estimates remaining inodes at one per available block.
 
@@ -281,27 +282,119 @@ the current `NEOLOG01` label and older `NEOTAR01` images with a ustar
 archive followed by exactly 1 GiB of space. Plain volumes without a
 reservation keep changes in memory and report unsupported sync after edits.
 
-NeoOS flushes each record before publishing a checksummed log header.
-On the default Linux image, `sync`, `fsync` and `fdatasync` also commit a
-native APFS checkpoint when there are pending changes. At 75% log usage
-the next mutation attempts a checkpoint automatically. NeoOS writes a
-complete copy of the files and trees to a separate region, flushes it,
-publishes the new container superblock in the checkpoint ring, then
-flushes it before reusing log space. The layout follows the
+NeoOS groups file and metadata changes into redo log batches. Once a
+padded batch reaches 1 MiB the driver writes the whole batch, including
+the triggering record, and waits for its data transfers to complete.
+It can then release those snapshots. The current mount reads the staged
+bytes from disk. Recovery ignores them until publication. Multiple batches
+can share one commit header and two flushes. A file sync can yield once
+to other runnable tasks before taking the publication lock. The scheduler
+attempts writeback every 250 ms and retries when the filesystem is busy.
+A crash can lose uncommitted changes even for closed files and batches
+whose transfers completed.
+Use `fsync`, `fdatasync`, `O_SYNC` or `O_DSYNC` for immediate durability.
+The kernel flushes the batch before publishing and flushing its checksummed
+log header. If the device reports no space while staging records, the
+unpublished prefix can be retried. An I/O error during log publication
+blocks further changes and sync calls until remount. A failed file sync
+leaves previously acknowledged buffered writes visible to this mount.
+If the final flush fails, recovery may find either complete publication.
+An ordinary read
+only updates the in-memory access time if it predates the modification
+time or is at least 24 hours old.
+Explicit timestamp changes such as those made by tar enter the journal.
+
+The APFS block driver caches up to 16 MiB of disk reads in 4 KiB pages
+with up to 64 KiB of read-ahead. At boot, the AHCI driver reserves one
+contiguous DMA buffer of up to 1 MiB and falls back to smaller sizes
+down to 64 KiB on fragmented memory. If a second buffer of the same
+size is available and both the controller and disk support NCQ with
+two tags, the driver splits transfers of at least 128 KiB across two
+independent command tables and DMA buffers. Smaller transfers use DMA EXT.
+Set `NEOOS_AHCI_NCQ=0` at build time to force the single-command path,
+which can still prepare a second buffer during DMA. Check the boot log
+for `NCQ depth 2` or `NCQ depth 0`. A timeout or device error quarantines
+the port to prevent reuse of DMA memory still owned by the controller.
+
+Checkpoint reads stream native
+extents and journal records through separate buffers outside this cache.
+Contiguous checkpoint reads and writes use up to the DMA transfer limit.
+Journal and checkpoint writes invalidate overlapping read cache pages.
+The cache holds no dirty data.
+
+Each buffered write takes a kernel snapshot before acquiring the file and
+journal locks. It computes the CRC of full sectors as it copies each page.
+Only the header, short tail and CRC combination need the assigned log
+position. Pending reads use that snapshot. During staging the driver
+copies the header, payload and zero padding directly into successive AHCI
+transfers. The on-disk IEEE CRC-32 still covers all three parts except the
+checksum field. On x86-64 the driver uses PCLMULQDQ after per-CPU SSE
+initialization. It saves and restores the XMM registers and disables
+interrupts for at most one page of folding at a time. The scalar fallback
+reuses adjacent identical 512-byte chunks within a page. Replay independently
+checks each complete record with the original CRC.
+
+AHCI uses received FIS notifications as hints between register polls.
+Following [AHCI 1.3.1](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/serial-ata-ahci-spec-rev1-3-1.pdf#page=107),
+each queued tag matches its slot. Both PxCI and PxSACT must clear for
+both tags before the driver can reuse either buffer or issue FLUSH.
+The record flush must finish before the commit header is issued. Its
+own flush must finish before fsync returns.
+
+For a diagnostic build, set `NEOOS_APFS_IO_STATS=1` on the usual
+`cargo kbuild` or `cargo krun` command. Use a separate test image and
+keep logging at info level. Run `sync` in the guest after the timed
+workload to print up to 128 buffered samples. An `APFS_IO_LOST` message
+indicates dropped samples. Run `python3 tools/apfs/io_stats.py test/kernel.log`
+for P50 and P95 or add `--csv` for per-publication samples. Use `--min-bytes 1048576` to exclude small publications.
+Each `APFS_IO` line reports staging batches, WRITE records, payload bytes,
+record CRC time and both barrier latencies in microseconds, and AHCI slot
+status polls during staging and publication. Counts may include
+unrelated I/O on the same device. A batch can contain multiple files.
+Measure wall time separately with diagnostics disabled.
+
+On journaled APFS files, `O_DIRECT` reads bypass this cache and still see
+pending writes. Direct writes commit up to 4 MiB per call with a single
+publication of the journal header. The driver stages data in kernel
+memory so unaligned input works and file-backed buffers can fault safely.
+These transfers still use the journal and DMA buffer. Unlinked files and
+plain volumes use the existing volatile write path.
+
+On the default Linux image, a filesystem-wide `sync` or clean shutdown
+also commits a native APFS checkpoint when there are pending changes.
+File and directory sync calls only need the journal. At 75% log usage
+the next mutation attempts a checkpoint automatically. NeoOS keeps clean
+extents in place and allocates contiguous runs for modified blocks from
+the shared data area. Blocks in the published checkpoint remain pinned
+even after a truncate or unlink. The kernel stages new data and rebuilt
+trees, flushes them, publishes the container superblock in the checkpoint
+ring and flushes it before recycling the journal. The next checkpoint can
+reuse retired blocks. The layout follows the
 [Apple File System Reference](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf).
 On restart, NeoOS loads the latest valid checkpoint and replays only
 records for that transaction. Native APFS tools see the last checkpoint.
 Log reuse does not shrink the QCOW2 file.
 
-Native commits currently support the default 400 MiB Linux `mkapfs`
-single-volume layout, starting from an empty volume or a previous NeoOS
-checkpoint. The two alternating regions each hold about 159 MiB including
-metadata. Sparse files count at full size. Oversized trees, unsupported
+`ln -s` records the link name, owner and target together. A checkpoint
+stores its target in the embedded `com.apple.fs.symlink` attribute.
+Targets can contain up to 3803 bytes plus the on-disk terminator.
+
+The native writer supports compatible Linux `mkapfs` single-volume
+containers from 400 MiB through 20 GiB, starting from an empty volume or a
+previous NeoOS checkpoint. It validates the checkpoint rings and all direct
+chunk-info blocks before writing. Two metadata regions of 7,015 blocks
+each alternate between checkpoints. A 400 MiB container has about 318 MiB
+for file data. A 20 GiB container has about 19.92 GiB. The boot archive
+and 1 GiB journal occupy additional disk space. Increasing the QCOW2 size alone
+moves the expected log location and leaves the container unchanged.
+Sparse files count at full size. Oversized trees, unsupported
 layouts and incompatible filename folding keep their changes in the log.
 An unlinked file held open defers reclamation until a subsequent sync after
 close. A full log returns `ENOSPC`. Check `kernel.log` for replay, commit
 and deferral messages. Back up the stopped VM's QCOW2 disk before upgrading.
-Older kernels cannot replay the new log format after a native commit.
+The kernel accepts earlier journal records and converts legacy two-bank
+volumes on the next successful native commit. Older kernels cannot write
+checkpoints in the new layout. Avoid downgrading an upgraded disk.
 
 Try `echo saved > /note` and `sync` in the guest, then use `poweroff` and repeat
 the same `cargo krun` command. Run `cat /note` to verify the saved data.
@@ -325,6 +418,25 @@ cargo test --manifest-path tools/Cargo.toml -p apfs-tests -- --include-ignored
 cargo test --manifest-path tools/Cargo.toml -p apfs-tests --no-default-features -- --include-ignored
 apfsck "$NEOOS_APFS_IMAGE"
 ```
+
+To measure buffered writes and include the cost of the durability barrier,
+run the following in a release guest on a disposable disk. Use the same
+starting image for each kernel. Compare multiple runs and check the hash
+again after restarting the guest.
+
+```sh
+dd if=/dev/zero of=/dev/null bs=65536 count=64
+dd if=/dev/zero of=/tmp/t_mem bs=65536 count=16
+dd if=/dev/zero of=/tmp/t_mem bs=4096 count=256 conv=notrunc
+dd if=/dev/zero of=/tmp/t_mem bs=65536 count=16 conv=fsync
+sha256sum /tmp/t_mem
+```
+
+The expected SHA-256 is
+`30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58`.
+The host test `sequential_64k_writes_and_fsync_share_one_durable_publication`
+checks the device writes and flush order for every write, file sync and
+native checkpoint. Run it with the image tests above.
 
 ## Regression tests
 

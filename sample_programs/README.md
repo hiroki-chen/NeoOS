@@ -9,12 +9,13 @@ Run `cargo xtask samples` at the repository root. The command compiles the C pro
 * `nginx`: The optional nginx server, built separately with its own Makefile.
 * `tests` contains syscall tests. For new examples, use an unused disk name with `cargo krun --release --disk samples-v2.img`. Existing images retain their original binaries.
 
-Run `/bin/apfs_rw` in NeoOS to exercise cross-page writes, positioned I/O,
-truncation, sync and reopening. It replaces `/.neoos-apfs-test`. Exit QEMU
-with Ctrl+] then x. Boot the same disk again and run `/bin/apfs_rw --verify`
-to check the saved length, hole and tail bytes. On a default Linux xtask
-image, look for `APFS checkpoint` and `redo log recycled` in the first
-boot's `kernel.log` before starting QEMU again.
+Run `/bin/apfs_rw` as root in NeoOS to exercise cross-page writes, mapped
+input, truncation, explicit timestamps and journal sync. It replaces
+`/.neoos-apfs-test`. After the test passes, boot the same disk again
+and run `/bin/apfs_rw --verify` to check the saved modification time, length,
+hole and tail bytes. Use `sync` or a clean shutdown to also test native
+checkpoint publication. Look for `APFS checkpoint` and `redo log recycled`
+in the first boot's `kernel.log`.
 
 Run `/bin/sysinfo` to check the memory and filesystem counters used by
 BusyBox `free -h` and `df -h`. The test opens a demand-paged path, reads

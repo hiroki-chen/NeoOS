@@ -2,7 +2,7 @@
 
 use core::{
     arch::x86_64::{_fxrstor64, _fxsave64},
-    sync::atomic::AtomicUsize,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
@@ -25,6 +25,15 @@ use crate::{
 
 pub const CPU_STACK_SIZE: usize = 0x200;
 pub const MAX_CPU_NUM: usize = 0x100;
+
+// Keep the feature gate closed on CPUs which have not initialized SSE.
+static PCLMUL_READY: [AtomicBool; MAX_CPU_NUM] = [const { AtomicBool::new(false) }; MAX_CPU_NUM];
+
+pub(crate) fn pclmul_ready() -> bool {
+    PCLMUL_READY
+        .get(cpu_id())
+        .is_some_and(|ready| ready.load(Ordering::Acquire))
+}
 
 pub static CPU_FREQUENCY: Once<f64> = Once::new();
 static TSC_HZ: Once<u64> = Once::new();
@@ -301,8 +310,18 @@ pub fn die() -> ! {
     }
 }
 
+// Until all APs have initialized their own TSC_AUX, use the boot-time
+// APIC ID. CPUID otherwise causes a VM exit on every scheduler lookup.
+pub(super) static TSC_AUX_READY: AtomicBool = AtomicBool::new(false);
+
+#[inline]
 pub fn cpu_id() -> usize {
-    cpuid().get_feature_info().unwrap().initial_local_apic_id() as usize
+    if TSC_AUX_READY.load(Ordering::Acquire) {
+        let mut id = 0;
+        unsafe { core::arch::x86_64::__rdtscp(&mut id) };
+        return id as usize;
+    }
+    (core::arch::x86_64::__cpuid(1).ebx >> 24) as usize
 }
 
 pub fn cpu_frequency() -> u16 {
@@ -338,6 +357,9 @@ pub fn print_cpu_topology() {
 
 /// Initialize the Advanced Programmable Interrupt Controller.
 pub fn init_cpu() -> KResult<()> {
+    // RDTSCP is already required by the process and monotonic clocks.
+    const IA32_TSC_AUX: u32 = 0xc000_0103;
+    unsafe { x86_64::registers::model_specific::Msr::new(IA32_TSC_AUX).write(cpu_id() as u64) };
     init_apic()?;
 
     kinfo!(
@@ -347,6 +369,11 @@ pub fn init_cpu() -> KResult<()> {
 
     unsafe {
         enable_float_processing_unit();
+    }
+    if let Some(ready) = PCLMUL_READY.get(cpu_id()) {
+        let supported = cpu_feature_info().is_ok_and(|f| f.has_pclmulqdq() && f.has_sse2())
+            && !Cr0::read().contains(Cr0Flags::TASK_SWITCHED);
+        ready.store(supported, Ordering::Release);
     }
 
     Ok(())

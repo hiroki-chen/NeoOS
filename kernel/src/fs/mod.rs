@@ -79,6 +79,9 @@ lazy_static! {
     };
 }
 
+#[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
+pub(crate) static WRITEBACK_FS: spin::Once<Arc<apfs::AppleFileSystem>> = spin::Once::new();
+
 #[cfg(feature = "mount_apfs")]
 lazy_static! {
     pub static ref ROOT_INODE: Arc<dyn INode> = {
@@ -100,6 +103,7 @@ lazy_static! {
                 boot_archive::import(&*device, offset, &root).expect("APFS boot archive");
             }
             apfs.recover(offset).expect("NeoOS journal recovery failed");
+            WRITEBACK_FS.call_once(|| apfs.clone());
         }
         mount_root(apfs, "apfs", cfg!(feature = "apfs_write"))
     };

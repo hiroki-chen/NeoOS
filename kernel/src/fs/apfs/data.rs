@@ -17,7 +17,7 @@ pub(crate) enum DataError {
 
 type Result<T> = core::result::Result<T, DataError>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Extent {
     pub logical: usize,
     pub physical_block: u64,
@@ -35,6 +35,8 @@ pub(crate) struct FileData {
     extents: Vec<Extent>,
     /// Highest original byte (exclusive) still visible after truncation.
     base_len: usize,
+    /// The last retained block has old bytes past the new EOF.
+    trim_tail: bool,
     pub size: usize,
     /// Non-overlapping regions keyed by logical start, read before the base.
     ranges: BTreeMap<usize, DiskRange>,
@@ -57,10 +59,70 @@ impl FileData {
         Ok(Self {
             size,
             base_len: size,
+            trim_tail: false,
             extents,
             ranges: BTreeMap::new(),
             pages: BTreeMap::new(),
         })
+    }
+
+    /// Walk the original extents and the journal overlay once. Any byte
+    /// changed by a record makes its entire block a CoW destination.
+    /// A regrown partial block must be rebuilt to zero its old suffix.
+    pub(super) fn unchanged_extents(&self) -> Vec<Extent> {
+        let mut clean = Vec::new();
+        if !self.pages.is_empty() {
+            return clean;
+        }
+        let limit = if self.base_len == self.size && !self.trim_tail {
+            self.size.div_ceil(BLOCK_SIZE)
+        } else {
+            self.base_len / BLOCK_SIZE
+        };
+        let mut dirty = self
+            .ranges
+            .iter()
+            .map(|(&start, range)| start / BLOCK_SIZE..range.end.div_ceil(BLOCK_SIZE))
+            .peekable();
+        for extent in &self.extents {
+            let first = extent.logical / BLOCK_SIZE;
+            if first >= limit {
+                break;
+            }
+            let end = limit.min(first + extent.len / BLOCK_SIZE);
+            let mut keep = |start: usize, stop: usize| {
+                if start < stop && extent.physical_block != 0 {
+                    clean.push(Extent {
+                        logical: start * BLOCK_SIZE,
+                        physical_block: extent.physical_block + (start - first) as u64,
+                        len: (stop - start) * BLOCK_SIZE,
+                    });
+                }
+            };
+            let mut pos = first;
+            while let Some(range) = dirty.peek() {
+                if range.start >= end {
+                    break;
+                }
+                keep(pos, range.start);
+                pos = pos.max(range.end);
+                if pos > end {
+                    break;
+                }
+                dirty.next();
+            }
+            keep(pos, end);
+        }
+        clean
+    }
+
+    /// Only after publishing the NXSB can we retire the journal overlay.
+    pub(super) fn rebase(&mut self, extents: Vec<Extent>) {
+        self.extents = extents;
+        self.base_len = self.size;
+        self.trim_tail = false;
+        self.ranges.clear();
+        self.pages.clear();
     }
 
     fn read_base(
@@ -235,7 +297,10 @@ impl FileData {
     pub fn resize(&mut self, size: usize) {
         if size < self.size {
             self.discard_ranges(size, self.size);
-            self.base_len = self.base_len.min(size);
+            if size < self.base_len {
+                self.base_len = size;
+                self.trim_tail = size % BLOCK_SIZE != 0;
+            }
             let index = size / BLOCK_SIZE;
             let within = size % BLOCK_SIZE;
             if within != 0 {

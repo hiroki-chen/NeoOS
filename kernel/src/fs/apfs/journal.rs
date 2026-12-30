@@ -1,20 +1,37 @@
 //! NeoOS redo log in the extra GiB allocated by xtask, outside APFS.
-//! Append and flush the record, then publish the new committed length
+//! Append and flush a batch of records, then publish its committed length
 //! through the other checksummed header. Unpublished tail data is ignored.
 //! The native checkpoint XID determines which headers still need replay.
 //! Old records can be reused once the new APFS checkpoint is durable.
 use super::{AppleFileSystem, AppleFileSystemInode, Device, DrecFlags, JDrecVal, JOURNAL_SIZE};
 use crate::error::{Errno, KResult};
 use crate::{function, kinfo};
-use alloc::{sync::Arc, vec};
-use crc::{Crc, CRC_32_ISO_HDLC};
+use alloc::{sync::Arc, vec, vec::Vec};
+use crc::{Crc, Table, CRC_32_ISO_HDLC};
 use rcore_fs::vfs::{FileSystem, FileType, FsError, INode, Result as FsResult};
+
+#[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+#[path = "journal_stats.rs"]
+mod stats;
+#[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+use {
+    crate::arch::cpu::tsc,
+    stats::{status_polls, CommitStats},
+};
+
+#[cfg(target_arch = "x86_64")]
+#[path = "journal_crc.rs"]
+mod journal_crc;
 
 const SECTOR: usize = 512;
 const START: usize = 2 * SECTOR;
 pub(super) const MAX_RECORD: usize = 1024 * 1024;
+// Limit resident payloads to one transfer. Staging a full batch does
+// not publish it. A single fsync may cover several such batches.
+const BATCH: usize = 1024 * 1024;
 const HEADER: usize = 40;
-const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
+// Slicing-by-16 preserves all existing record and header checksums.
+static CRC: Crc<u32, Table<16>> = Crc::<u32, Table<16>>::new(&CRC_32_ISO_HDLC);
 // Version 1 is the original archive-based log, before native checkpoints.
 const LEGACY_MAGIC: &[u8; 8] = b"NEOCMT01";
 const MAGIC: &[u8; 8] = b"NEOCMT02";
@@ -28,13 +45,33 @@ pub(super) const UNLINK: u8 = 6;
 pub(super) const MOVE: u8 = 7;
 pub(super) const FILE_ATTR: u8 = 8;
 pub(super) const DIR_ATTR: u8 = 9;
+pub(super) const MKFIFO: u8 = 10;
+pub(super) const FIFO_ATTR: u8 = 11;
+pub(super) const SYMLINK: u8 = 12;
+pub(super) const SYMLINK_ATTR: u8 = 13;
+
+// Pending records in RAM can coexist with either Published or Staged.
+// The two intermediate barrier states are private to the journal writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Published,
+    Staged,
+    RecordsDurable,
+    HeaderWritten,
+    Failed,
+}
 
 pub(super) struct Journal {
     start: usize,
+    // Logical end including the unpublished suffix. FileData points at
+    // final physical addresses even while records are in memory.
     end: usize,
+    pending: Vec<Record>,
     next_slot: usize,
     xid: u64,
-    pub(super) failed: bool,
+    phase: Phase,
+    #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+    stats: CommitStats,
 }
 
 fn read(dev: &dyn Device, offset: usize, bytes: &mut [u8]) -> KResult<()> {
@@ -42,13 +79,6 @@ fn read(dev: &dyn Device, offset: usize, bytes: &mut [u8]) -> KResult<()> {
         return Err(Errno::EIO);
     }
     Ok(())
-}
-
-fn write(dev: &dyn Device, offset: usize, bytes: &[u8]) -> KResult<()> {
-    if dev.write_buf_at(offset, bytes)? != bytes.len() {
-        return Err(Errno::EIO);
-    }
-    dev.sync()
 }
 
 fn word(bytes: &[u8], at: usize) -> u64 {
@@ -66,6 +96,204 @@ fn seal(bytes: &mut [u8]) {
 
 fn valid(bytes: &[u8]) -> bool {
     bytes[..4] == checksum(bytes).to_le_bytes()
+}
+
+// Reflected, unfinalized IEEE CRC. Fixed-size chunks avoid per-byte
+// bounds checks in the hot loop on the freestanding scalar target.
+fn update_crc(mut state: u32, bytes: &[u8]) -> u32 {
+    let table = CRC.table();
+    let (groups, tail) = bytes.as_chunks::<16>();
+    for group in groups {
+        // Only the first word depends on the preceding iteration.
+        let mut rest = 0;
+        for i in 0..12 {
+            rest ^= table[i][group[15 - i] as usize];
+        }
+        let word = u32::from_le_bytes(group[..4].try_into().unwrap());
+        let [a, b, c, d] = (state ^ word).to_le_bytes();
+        state = rest
+            ^ table[12][d as usize]
+            ^ table[13][c as usize]
+            ^ table[14][b as usize]
+            ^ table[15][a as usize];
+    }
+    for &byte in tail {
+        state = (state >> 8) ^ table[0][(state as u8 ^ byte) as usize];
+    }
+    state
+}
+
+// For a fixed length, the XOR of two CRCs over identical bytes depends
+// only on the XOR of their incoming states. Precompute that transformation
+// for one sector, using the same reflected IEEE algorithm as the disk format.
+type Shift = [[u32; 256]; 4];
+static ADVANCE_SECTOR: Shift = shift_table::<SECTOR>();
+static ADVANCE_PADDING: Shift = shift_table::<{ SECTOR - HEADER }>();
+
+const fn shift_table<const N: usize>() -> Shift {
+    let mut table = [[0; 256]; 4];
+    let mut bit = 0;
+    while bit < 32 {
+        // digest_with_initial reflects the input. Remove the final XOR.
+        let mut crc = CRC.digest_with_initial((1u32 << bit).reverse_bits());
+        crc.update(&[0; N]);
+        let basis = !crc.finalize();
+        let half = 1 << (bit % 8);
+        let mut i = 0;
+        while i < half {
+            table[bit / 8][half + i] = table[bit / 8][i] ^ basis;
+            i += 1;
+        }
+        bit += 1;
+    }
+    table
+}
+
+fn advance(table: &Shift, delta: u32) -> u32 {
+    let [a, b, c, d] = delta.to_le_bytes();
+    table[0][a as usize] ^ table[1][b as usize] ^ table[2][c as usize] ^ table[3][d as usize]
+}
+
+// The payload remains in the exact-sized snapshot taken before locking.
+// Keeping headers and padding separate also avoids a second buddy block
+// for power-of-two writes. Only the DMA transfer joins the fragments.
+pub(super) struct Record {
+    header: [u8; HEADER],
+    pub(super) payload: Vec<u8>,
+    // CRC from a zero seed over the complete payload sectors, independent
+    // of the cursor that will be assigned under the journal lock.
+    sectors_crc: u32,
+    #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+    crc_cycles: u64,
+}
+
+impl Record {
+    pub(super) fn new(op: u8, id: u64, arg: u64, bytes: &[u8]) -> FsResult<Self> {
+        if bytes.len() > MAX_RECORD {
+            return Err(FsError::InvalidParam);
+        }
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| FsError::NoDeviceSpace)?;
+        // Fault in each user page once. Checksum the resident snapshot
+        // while hot, never the possibly changing source. These loops run
+        // before taking the transaction, inode and journal locks for writes.
+        #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+        let mut crc_cycles = 0;
+        let mut sectors_crc = 0;
+        for chunk in bytes.chunks(4096) {
+            let start = payload.len();
+            payload.extend_from_slice(chunk);
+            #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+            let begin = tsc();
+            let (blocks, _) = payload[start..].as_chunks::<SECTOR>();
+            #[cfg(target_arch = "x86_64")]
+            let accelerated = journal_crc::try_update(sectors_crc, blocks.as_flattened());
+            #[cfg(not(target_arch = "x86_64"))]
+            let accelerated: Option<u32> = None;
+            if let Some(state) = accelerated {
+                sectors_crc = state;
+            } else {
+                let mut previous = 0;
+                for i in 0..blocks.len() {
+                    let prior = if i == 0 { &[0; SECTOR] } else { &blocks[i - 1] };
+                    let incoming = sectors_crc;
+                    if (i != 0 || incoming == 0) && &blocks[i] == prior {
+                        // A zero sector with zero seed also has zero output.
+                        sectors_crc ^= advance(&ADVANCE_SECTOR, previous ^ incoming);
+                    } else {
+                        sectors_crc = update_crc(incoming, &blocks[i]);
+                    }
+                    previous = incoming;
+                }
+            }
+            #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+            {
+                crc_cycles += tsc().saturating_sub(begin);
+            }
+        }
+        let mut header = [0; HEADER];
+        header[4] = op;
+        header[8..16].copy_from_slice(&id.to_le_bytes());
+        header[16..24].copy_from_slice(&arg.to_le_bytes());
+        header[24..32].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        Ok(Self {
+            header,
+            payload,
+            sectors_crc,
+            #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+            crc_cycles,
+        })
+    }
+
+    fn len(&self) -> usize {
+        (HEADER + self.payload.len()).next_multiple_of(SECTOR)
+    }
+
+    fn pos(&self) -> usize {
+        word(&self.header, 32) as usize
+    }
+
+    fn padding(&self) -> &'static [u8] {
+        &[0; SECTOR][..self.len() - HEADER - self.payload.len()]
+    }
+
+    fn finalize(&mut self, pos: usize) {
+        self.header[32..40].copy_from_slice(&(pos as u64).to_le_bytes());
+        #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+        let begin = tsc();
+        let mut crc = update_crc(!0, &self.header[4..]);
+        // CRC(header || payload) = shifted header CRC XOR the payload
+        // CRC from a zero seed. No second pass over the full sectors.
+        let (blocks, tail) = self.payload.as_chunks::<SECTOR>();
+        for _ in 0..blocks.len() {
+            crc = advance(&ADVANCE_SECTOR, crc);
+        }
+        crc ^= self.sectors_crc;
+        if tail.is_empty() {
+            crc = advance(&ADVANCE_PADDING, crc);
+        } else {
+            crc = update_crc(crc, tail);
+            crc = update_crc(crc, self.padding());
+        }
+        self.header[..4].copy_from_slice(&(!crc).to_le_bytes());
+        #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+        {
+            self.crc_cycles += tsc().saturating_sub(begin);
+        }
+    }
+
+    fn parts(&self) -> [&[u8]; 3] {
+        [&self.header, &self.payload, self.padding()]
+    }
+}
+
+// Transfer boundaries need not coincide with record or fragment boundaries.
+// The producer holds only resident kernel slices, even on a short transfer.
+fn write_records(dev: &dyn Device, start: usize, records: &[Record]) -> KResult<()> {
+    let Some(first) = records.first() else {
+        return Ok(());
+    };
+    let len = records.iter().map(Record::len).sum();
+    let mut parts = records.iter().flat_map(Record::parts);
+    let mut src: &[u8] = &[];
+    let written = dev.write_gather_at(start + first.pos(), len, &mut |mut dst| {
+        while !dst.is_empty() {
+            if src.is_empty() {
+                src = parts.next().expect("journal record length");
+                continue;
+            }
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            src = &src[n..];
+            dst = &mut dst[n..];
+        }
+    })?;
+    if written != len {
+        return Err(Errno::EIO);
+    }
+    Ok(())
 }
 
 /// Only xtask disks explicitly reserve their tail for a redo log. Older
@@ -143,20 +371,55 @@ impl Journal {
         Ok(Some(Self {
             start,
             end,
+            pending: Vec::new(),
             next_slot,
             xid,
-            failed: false,
+            phase: Phase::Published,
+            #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+            stats: CommitStats::default(),
         }))
     }
 
+    pub(super) fn fail(&mut self) {
+        self.phase = Phase::Failed;
+    }
+
     fn publish(&mut self, dev: &dyn Device, end: usize) -> KResult<()> {
+        // All body requests have completed. The checkpoint reset is the
+        // only publication without a body, after the NXSB's own barrier.
+        #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+        let polls = status_polls();
+        if self.phase == Phase::Staged {
+            #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+            let begin = tsc();
+            dev.sync()?;
+            #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+            {
+                self.stats.first_barrier(tsc().saturating_sub(begin));
+            }
+            self.phase = Phase::RecordsDurable;
+        } else if self.phase != Phase::Published || end != START {
+            return Err(Errno::EIO);
+        }
         let mut commit = [0u8; SECTOR];
         let magic = if self.xid == 0 { LEGACY_MAGIC } else { MAGIC };
         commit[8..16].copy_from_slice(magic);
         commit[16..24].copy_from_slice(&(end as u64).to_le_bytes());
         commit[24..32].copy_from_slice(&self.xid.to_le_bytes());
         seal(&mut commit);
-        write(dev, self.start + self.next_slot * SECTOR, &commit)?;
+        if dev.write_buf_at(self.start + self.next_slot * SECTOR, &commit)? != SECTOR {
+            return Err(Errno::EIO);
+        }
+        self.phase = Phase::HeaderWritten;
+        #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+        let begin = tsc();
+        dev.sync()?;
+        #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+        if end != START {
+            self.stats
+                .published(self.xid, end, polls, tsc().saturating_sub(begin));
+        }
+        self.phase = Phase::Published;
         self.next_slot ^= 1;
         self.end = end;
         Ok(())
@@ -164,7 +427,7 @@ impl Journal {
 
     /// Keep enough headroom to finish the caller's write and metadata.
     pub(super) fn needs_checkpoint(&self) -> bool {
-        !self.failed && self.end >= JOURNAL_SIZE * 3 / 4
+        self.phase != Phase::Failed && self.end >= JOURNAL_SIZE * 3 / 4
     }
 
     pub(super) fn dirty(&self) -> bool {
@@ -174,7 +437,7 @@ impl Journal {
     /// Only call after flushing the new native checkpoint and switching all
     /// references off the retired log. Never erase the tail to reclaim it.
     pub(super) fn checkpointed(&mut self, dev: &dyn Device, xid: u64) -> FsResult<()> {
-        if self.failed || xid <= self.xid {
+        if self.phase != Phase::Published || !self.pending.is_empty() || xid <= self.xid {
             return Err(FsError::DeviceError);
         }
         self.xid = xid;
@@ -182,49 +445,98 @@ impl Journal {
         // leaving a fallback header pointing at overwritten data.
         for _ in 0..2 {
             if self.publish(dev, START).is_err() {
-                self.failed = true;
+                self.fail();
                 return Err(FsError::DeviceError);
             }
         }
         Ok(())
     }
 
-    fn append(
-        &mut self,
-        dev: &dyn Device,
-        op: u8,
-        id: u64,
-        arg: u64,
-        payload: &[u8],
-    ) -> FsResult<()> {
-        if self.failed {
+    pub(super) fn append(&mut self, dev: &dyn Device, mut record: Record) -> FsResult<usize> {
+        if self.phase == Phase::Failed {
             return Err(FsError::DeviceError);
         }
-        if payload.len() > MAX_RECORD {
-            return Err(FsError::InvalidParam);
-        }
-        let len = (HEADER + payload.len()).next_multiple_of(SECTOR);
-        let end = self.end + len;
+        let end = self.end + record.len();
         if end > JOURNAL_SIZE {
             return Err(FsError::NoDeviceSpace);
         }
-        let mut record = vec![0; len];
-        record[4] = op;
-        record[8..16].copy_from_slice(&id.to_le_bytes());
-        record[16..24].copy_from_slice(&arg.to_le_bytes());
-        record[24..32].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-        record[32..40].copy_from_slice(&(self.end as u64).to_le_bytes());
-        record[HEADER..HEADER + payload.len()].copy_from_slice(payload);
-        seal(&mut record);
-        if write(dev, self.start + self.end, &record)
-            .and_then(|()| self.publish(dev, end))
-            .is_err()
-        {
-            // The last flush may have reached disk. Never reuse this tail
-            // before remounting and inspecting the committed headers.
-            self.failed = true;
+        let physical = self.start + self.end + HEADER;
+        let first = self.pending.first().map_or(self.end, Record::pos);
+        self.pending
+            .try_reserve(1)
+            .map_err(|_| FsError::NoDeviceSpace)?;
+        record.finalize(self.end);
+        self.pending.push(record);
+        if end - first >= BATCH {
+            // Neither the cursor nor the inode may expose a triggering
+            // record on failure. Earlier buffered bytes remain readable.
+            if let Err(err) = self.stage(dev, &[]) {
+                self.pending.pop();
+                return Err(err);
+            }
+            self.pending.clear();
+        }
+        self.end = end;
+        Ok(physical)
+    }
+
+    pub(super) fn flush(&mut self, dev: &dyn Device) -> FsResult<()> {
+        self.flush_with(dev, &mut [])
+    }
+
+    /// Wait for all body DMA before releasing any pending snapshots.
+    /// A device can stage multiple transfers without intervening flushes.
+    fn stage(&mut self, dev: &dyn Device, frames: &[Record]) -> FsResult<()> {
+        #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+        let polls = status_polls();
+        let result = write_records(dev, self.start, &self.pending).and_then(|()| {
+            frames.iter().try_for_each(|record| {
+                write_records(dev, self.start, core::slice::from_ref(record))
+            })
+        });
+        match result {
+            Ok(()) => {
+                #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
+                self.stats.staged(polls, &self.pending, frames);
+                self.phase = Phase::Staged;
+                Ok(())
+            }
+            // No commit header has been issued. Retry the same suffix.
+            Err(Errno::ENOSPC) => Err(FsError::NoDeviceSpace),
+            Err(_) => {
+                self.fail();
+                Err(FsError::DeviceError)
+            }
+        }
+    }
+
+    /// One publication covers already staged batches, the remaining
+    /// memory suffix and any direct writes. Direct callers update their
+    /// inode only after the second barrier succeeds.
+    fn flush_with(&mut self, dev: &dyn Device, frames: &mut [Record]) -> FsResult<()> {
+        if self.phase == Phase::Failed {
             return Err(FsError::DeviceError);
         }
+        let mut end = self.end;
+        if !self.pending.is_empty() || !frames.is_empty() {
+            for record in frames.iter_mut() {
+                record.finalize(end);
+                end += record.len();
+            }
+            if end > JOURNAL_SIZE {
+                return Err(FsError::NoDeviceSpace);
+            }
+            self.stage(dev, frames)?;
+        } else if self.phase == Phase::Published {
+            return Ok(());
+        }
+        if self.publish(dev, end).is_err() {
+            // The last flush may have reached disk. Never recycle this
+            // suffix before recovery selects the durable header.
+            self.fail();
+            return Err(FsError::DeviceError);
+        }
+        self.pending.clear();
         Ok(())
     }
 
@@ -266,6 +578,56 @@ impl Journal {
     }
 }
 
+impl AppleFileSystemInode {
+    /// Keep individual frames readable by earlier kernels. Including each
+    /// header in the 1 MiB limit fits one full frame in one AHCI request.
+    pub fn write_direct_at(&self, offset: usize, buf: &[u8]) -> FsResult<usize> {
+        let data = self.data.as_ref().ok_or(FsError::NotFile)?;
+        if buf.is_empty() || !cfg!(feature = "apfs_write") || self.apfs.journal.read().is_none() {
+            return self.write_at(offset, buf);
+        }
+        let buf = &buf[..buf.len().min(4 * MAX_RECORD)];
+        offset.checked_add(buf.len()).ok_or(FsError::InvalidParam)?;
+        // Copy once, before locking. A source page fault can re-enter this
+        // inode. No user memory is referenced while the device is active.
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(buf.len().div_ceil(MAX_RECORD - HEADER))
+            .map_err(|_| FsError::NoDeviceSpace)?;
+        let mut logical = offset;
+        for chunk in buf.chunks(MAX_RECORD - HEADER) {
+            frames.push(Record::new(WRITE, self.id, logical as u64, chunk)?);
+            logical += chunk.len();
+        }
+        let transaction = self.apfs.mutation()?;
+        let inode = self.inode_inner.read();
+        if inode.nchildren_or_link == 0 {
+            // An unlinked open file has no persistent name to replay.
+            drop(inode);
+            drop(transaction);
+            return self.write_at(offset, buf);
+        }
+        let mut data = data.write();
+        let mut guard = self.apfs.journal.write();
+        let log = guard.as_mut().ok_or(FsError::DeviceError)?;
+        let mut physical = log.start + log.end + HEADER;
+        log.flush_with(&*self.apfs.device, &mut frames)?;
+        for record in &frames {
+            data.map_range(
+                word(&record.header, 16) as usize,
+                physical,
+                record.payload.len(),
+            )
+            .map_err(super::data_error)?;
+            physical += record.len();
+        }
+        self.apfs
+            .modified
+            .store(true, core::sync::atomic::Ordering::Release);
+        Ok(buf.len())
+    }
+}
+
 impl AppleFileSystem {
     pub fn recover(&self, container_end: usize) -> KResult<()> {
         if !cfg!(feature = "apfs_write") {
@@ -298,13 +660,21 @@ impl AppleFileSystem {
             let dir = || inode(id, DrecFlags::DT_DIR);
             let name = || core::str::from_utf8(data).map_err(|_| FsError::InvalidParam);
             match op {
-                CREATE | MKDIR => {
-                    let ty = if op == CREATE {
-                        FileType::File
-                    } else {
-                        FileType::Dir
+                CREATE | MKDIR | MKFIFO => {
+                    let ty = match op {
+                        CREATE => FileType::File,
+                        MKFIFO => FileType::NamedPipe,
+                        _ => FileType::Dir,
                     };
                     dir()?.create(name()?, ty, arg as u32)?;
+                }
+                SYMLINK => {
+                    let (entry, target) = name()?.split_once('\0').ok_or(FsError::InvalidParam)?;
+                    dir()?
+                        .as_any_ref()
+                        .downcast_ref::<AppleFileSystemInode>()
+                        .ok_or(FsError::DeviceError)?
+                        .symlink(entry, target, arg as u32, (arg >> 32) as u32)?;
                 }
                 WRITE => AppleFileSystemInode::map_disk_range(
                     &file()?,
@@ -312,14 +682,25 @@ impl AppleFileSystem {
                     physical,
                     data.len(),
                 )?,
-                FILE_ATTR | DIR_ATTR if data.len() == 24 => {
-                    let node = if op == FILE_ATTR { file()? } else { dir()? };
+                FILE_ATTR | DIR_ATTR | FIFO_ATTR | SYMLINK_ATTR
+                    if matches!(data.len(), 24 | 32) =>
+                {
+                    let node = match op {
+                        FILE_ATTR => file()?,
+                        FIFO_ATTR => inode(id, DrecFlags::DT_FIFO)?,
+                        SYMLINK_ATTR => inode(id, DrecFlags::DT_LNK)?,
+                        _ => dir()?,
+                    };
                     let mut meta = node.metadata()?;
                     meta.mode = arg as u16;
                     meta.uid = word(data, 0) as u32 as usize;
                     meta.gid = (word(data, 0) >> 32) as usize;
                     meta.mtime = super::get_timespec(word(data, 8));
                     meta.ctime = super::get_timespec(word(data, 16));
+                    // Older logs only carried mtime and ctime.
+                    if data.len() == 32 {
+                        meta.atime = super::get_timespec(word(data, 24));
+                    }
                     node.set_metadata(&meta)?;
                 }
                 RESIZE => file()?.resize(arg as usize)?,
@@ -342,13 +723,70 @@ impl AppleFileSystem {
         Ok(())
     }
 
-    pub(super) fn record(&self, op: u8, id: u64, arg: u64, data: &[u8]) -> FsResult<Option<usize>> {
+    // Each mapped range is contained in one record, hence entirely
+    // durable or entirely in the suffix. The caller pins the generation.
+    pub(super) fn read_pending(&self, pos: usize, dst: &mut [u8]) -> bool {
+        let guard = self.journal.read();
+        let Some(log) = guard.as_ref() else {
+            return false;
+        };
+        let Some(relative) = pos.checked_sub(log.start + HEADER) else {
+            return false;
+        };
+        let n = log
+            .pending
+            .partition_point(|record| record.pos() <= relative);
+        let Some(record) = log.pending[..n].last() else {
+            return false;
+        };
+        let offset = relative - record.pos();
+        let Some(bytes) = record
+            .payload
+            .get(offset..)
+            .and_then(|payload| payload.get(..dst.len()))
+        else {
+            return false;
+        };
+        dst.copy_from_slice(bytes);
+        true
+    }
+
+    pub(super) fn sync_journal(&self) -> FsResult<()> {
+        use core::sync::atomic::Ordering;
+        let _freeze = self.transaction.write();
         if let Some(log) = self.journal.write().as_mut() {
-            let physical = log.start + log.end + HEADER;
-            log.append(&*self.device, op, id, arg, data)?;
-            return Ok(Some(physical));
+            return log.flush(&*self.device);
         }
-        Ok(None)
+        if self.modified.load(Ordering::Acquire) {
+            return Err(FsError::NotSupported);
+        }
+        self.device.sync().map_err(|_| FsError::DeviceError)
+    }
+
+    /// Called from the scheduler loop, never from the timer interrupt.
+    /// Leave a busy filesystem for the next tick.
+    pub fn try_writeback(&self) -> bool {
+        let Some(_freeze) = self.transaction.try_write() else {
+            return false;
+        };
+        if let Some(log) = self
+            .journal
+            .write()
+            .as_mut()
+            .filter(|log| log.phase != Phase::Failed)
+        {
+            if let Err(FsError::DeviceError) = log.flush(&*self.device) {
+                kinfo!("APFS journal writeback failed, remount required");
+            }
+        }
+        true
+    }
+
+    pub(super) fn record(&self, op: u8, id: u64, arg: u64, data: &[u8]) -> FsResult<()> {
+        if let Some(log) = self.journal.write().as_mut() {
+            log.append(&*self.device, Record::new(op, id, arg, data)?)?;
+        }
+        Ok(())
     }
 }
 

@@ -3,11 +3,7 @@
 use alloc::sync::Arc;
 use rcore_fs::vfs::{INode, Timespec};
 
-use crate::{
-    error::KResult,
-    fs::InodeOpType,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use crate::{error::KResult, fs::InodeOpType, time::realtime};
 
 pub mod ptr;
 
@@ -40,17 +36,33 @@ pub static INODE_CHANGES: crate::sync::mutex::SpinLockNoInterrupt<()> =
 /// Updates the time of the inode.
 pub fn update_inode_time(inode: &Arc<dyn INode>, ty: InodeOpType) {
     let _guard = INODE_CHANGES.lock();
-    let Ok(mut metadata) = inode.metadata() else {
+    // Use the same clock as clock_gettime. Reading seven CMOS registers
+    // on every read/write forces fourteen port accesses under KVM.
+    let Ok(now) = realtime() else {
         return;
     };
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+    #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
+    if ty == InodeOpType::ACCESS {
+        if let Some(node) = inode
+            .as_any_ref()
+            .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>()
+        {
+            node.access_at(now);
+            return;
+        }
+    }
+    let Ok(mut metadata) = inode.metadata() else {
         return;
     };
     let ts = Timespec {
         sec: now.as_secs() as _,
-        nsec: now.subsec_nanos() as _,
+        // Keep the existing whole-second filesystem timestamp resolution.
+        nsec: 0,
     };
     if ty.contains(InodeOpType::ACCESS) {
+        if ty == InodeOpType::ACCESS && metadata.atime.sec == ts.sec {
+            return;
+        }
         metadata.atime = ts;
     }
     if ty.contains(InodeOpType::MODIFY) {

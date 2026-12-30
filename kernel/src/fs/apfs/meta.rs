@@ -1,6 +1,6 @@
 //! Defines some important metadata.
 
-use core::{any::Any, cmp::Ordering, ffi::CStr, fmt::Debug, panic, time::Duration};
+use core::{any::Any, cmp::Ordering, ffi::CStr, fmt::Debug, panic};
 
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -92,6 +92,9 @@ pub const APFS_TYPE_SNAP_METADATA: u8 = 1;
 pub const APFS_TYPE_EXTENT: u8 = 2;
 pub const APFS_TYPE_INODE: u8 = 3;
 pub const APFS_TYPE_XATTR: u8 = 4;
+pub(super) const SYMLINK_XATTR: &[u8] = b"com.apple.fs.symlink\0";
+pub(super) const SYMLINK_FLAGS: u16 = 0x02 | 0x04; // embedded, filesystem-owned
+pub const MAX_SYMLINK_TARGET: usize = 3804 - 1; // reserve the on-disk NUL
 pub const APFS_TYPE_SIBLING_LINK: u8 = 5;
 pub const APFS_TYPE_DSTREAM_ID: u8 = 6;
 pub const APFS_TYPE_CRYPTO_STATE: u8 = 7;
@@ -718,6 +721,8 @@ pub struct FsMap {
     pub file_extent_map: FileExtentMap,
     /// Blocks owned by data forks in the committed checkpoint, before replay.
     pub(super) committed_data_blocks: usize,
+    /// Inline symlink targets exclude the terminator used by APFS.
+    pub(super) symlinks: BTreeMap<u64, Arc<[u8]>>,
     pub(super) file_data: BTreeMap<u64, Arc<RwLock<FileData>>>,
     pub(super) unlinked: Vec<alloc::sync::Weak<RwLock<FileData>>>,
     /// An unhandled record (e.g. xattr) would be lost by a catalog rebuild.
@@ -1690,7 +1695,32 @@ impl BTreeNodePhysical {
             let prefix = key
                 .get(..core::mem::size_of::<JKey>())
                 .ok_or(Errno::EINVAL)?;
-            match record::<JKey>(prefix, 0)?.get_type() {
+            let header = record::<JKey>(prefix, 0)?;
+            match header.get_type() {
+                APFS_TYPE_XATTR
+                    if key.get(10..) == Some(SYMLINK_XATTR)
+                        && key[8..10] == (SYMLINK_XATTR.len() as u16).to_le_bytes()
+                        && val.starts_with(&SYMLINK_FLAGS.to_le_bytes()) =>
+                {
+                    let target = val
+                        .get(4..)
+                        .and_then(|v| v.strip_suffix(&[0]))
+                        .ok_or(Errno::EINVAL)?;
+                    if target.is_empty()
+                        || target.len() > MAX_SYMLINK_TARGET
+                        || target.contains(&0)
+                        || val[2..4] != ((target.len() + 1) as u16).to_le_bytes()
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    if fs_map
+                        .symlinks
+                        .insert(header.get_oid(), Arc::from(target))
+                        .is_some()
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                }
                 APFS_TYPE_DIR_REC => {
                     let key = record::<JDrecHashedKey>(key, 255)?;
                     let value = record::<JDrecVal>(val, DEFAULT_XF_LEN)?;
@@ -1718,6 +1748,16 @@ impl BTreeNodePhysical {
             Ok(())
         })?;
 
+        // Never discard a recognized attribute attached to a different file type.
+        for id in fs_map.symlinks.keys() {
+            let inode = fs_map
+                .inode_map
+                .get(&JInodeKey::new(*id))
+                .ok_or(Errno::EINVAL)?;
+            if inode.read().mode & S_IFMT != S_IFLNK {
+                return Err(Errno::EINVAL);
+            }
+        }
         Ok(fs_map)
     }
 }
@@ -1864,14 +1904,17 @@ impl INodeType {
 
 #[inline]
 pub fn get_timespec(time: u64) -> Timespec {
-    let duration = Duration::from_nanos(time);
+    // APFS stores signed Unix nanoseconds, including dates before 1970.
     Timespec {
-        sec: duration.as_secs() as _,
-        nsec: duration.subsec_nanos() as _,
+        sec: (time as i64).div_euclid(1_000_000_000),
+        nsec: (time as i64).rem_euclid(1_000_000_000) as i32,
     }
 }
 
 #[inline]
-pub fn get_timestamp(time: Timespec) -> Duration {
-    Duration::new(time.sec as u64, time.nsec as u32)
+pub fn get_timestamp(time: Timespec) -> rcore_fs::vfs::Result<u64> {
+    let nanos = i128::from(time.sec) * 1_000_000_000 + i128::from(time.nsec);
+    i64::try_from(nanos)
+        .map(|n| n as u64)
+        .map_err(|_| rcore_fs::vfs::FsError::InvalidParam)
 }

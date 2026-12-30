@@ -97,6 +97,8 @@ impl Options {
         if self.fs == FileSystem::Sfs {
             cmd.arg("--no-default-features");
             features.extend(["multiprocessor", "sfs", "mount_sfs", "raw_socket"]);
+        } else if env::var("NEOOS_APFS_IO_STATS").as_deref() == Ok("1") {
+            features.push("apfs_io_stats");
         }
         if !MAC {
             if !self.tcg {

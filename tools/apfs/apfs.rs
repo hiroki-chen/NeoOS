@@ -31,8 +31,12 @@ mod fs {
 }
 #[path = "../../kernel/src/fs/apfs/mod.rs"]
 pub mod apfs;
+#[path = "../../kernel/src/drivers/block/cache.rs"]
+mod cache;
 #[path = "../../kernel/src/error.rs"]
 mod error;
+#[path = "../../kernel/src/drivers/isomorphic_drivers/block/pipeline.rs"]
+mod pipeline;
 #[path = "../../kernel/src/utils/checksum.rs"]
 mod utils;
 
@@ -188,6 +192,7 @@ mod image {
             assert!(matches!(root.find(name), Err(FsError::EntryNotFound)));
         }
         root.unlink("copy").unwrap();
+        root.sync_all().unwrap();
         assert!(matches!(
             remount().find("copy"),
             Err(FsError::EntryNotFound)

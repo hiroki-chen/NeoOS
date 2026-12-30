@@ -11,7 +11,7 @@ use crate::{
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use bitflags::bitflags;
 use core::time::Duration;
-use rcore_fs::vfs::{FileType as Kind, FsError, INode};
+use rcore_fs::vfs::{FileType as Kind, FsError, INode, Timespec};
 
 use crate::{
     arch::{interrupt::SYSCALL_REGS_NUM, io::IoVec, PAGE_SIZE, QWORD_LEN},
@@ -45,6 +45,10 @@ bitflags! {
         /// append on each write
         const APPEND = 1 << 10;
         const NONBLOCK = 1 << 11;
+        // Linux O_SYNC includes O_DSYNC. Both publish the entire journal.
+        const DSYNC = 1 << 12;
+        const SYNC = (1 << 20) | (1 << 12);
+        const DIRECT = 1 << 14;
         const DIRECTORY = 1 << 16;
         const NOFOLLOW = 1 << 17;
         /// close on exec
@@ -64,6 +68,9 @@ impl Oflags {
             FileOpenOption::NON_BLOCKING,
             self.contains(Oflags::NONBLOCK),
         );
+        file_option.set(FileOpenOption::DSYNC, self.contains(Oflags::DSYNC));
+        file_option.set(FileOpenOption::SYNC, self.contains(Oflags::SYNC));
+        file_option.set(FileOpenOption::DIRECT, self.contains(Oflags::DIRECT));
         // O_RDONLY is zero, so contains(O_RDONLY) is true for every access mode.
         if !self.contains(Oflags::O_WRONLY) {
             file_option |= FileOpenOption::READ;
@@ -205,6 +212,7 @@ fn create_entry(
     name: &str,
     kind: Kind,
     mode: u64,
+    link: Option<&str>,
 ) -> KResult<Arc<dyn INode>> {
     if name.is_empty() || matches!(name, "." | "..") {
         return Err(Errno::EEXIST);
@@ -222,6 +230,20 @@ fn create_entry(
         } else {
             proc.creds.gid.effective as usize
         };
+        #[cfg(feature = "mount_apfs")]
+        if let (Some(target), Some(apfs)) = (
+            link,
+            parent
+                .as_any_ref()
+                .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>(),
+        ) {
+            if target.len() > crate::fs::apfs::meta::MAX_SYMLINK_TARGET {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            return apfs
+                .symlink(name, target, proc.creds.uid.effective, gid as u32)
+                .map_err(fserror_to_kerror);
+        }
         let mut bits = if kind == Kind::SymLink {
             0o777
         } else {
@@ -239,7 +261,13 @@ fn create_entry(
             meta.mode = (meta.mode & !0o7777) | bits;
             meta.uid = proc.creds.uid.effective as usize;
             meta.gid = gid;
-            node.set_metadata(&meta)
+            node.set_metadata(&meta)?;
+            if let Some(target) = link {
+                if node.write_at(0, target.as_bytes())? != target.len() {
+                    return Err(rcore_fs::vfs::FsError::DeviceError);
+                }
+            }
+            Ok(())
         });
         if let Err(error) = result {
             let _ = parent.unlink(name);
@@ -320,7 +348,7 @@ pub fn sys_openat(
         {
             let (dir, name) = split_path(&path)?;
             let parent = proc.read_inode_at(dir_fd, dir, true)?;
-            create_entry(&proc, &parent, name, Kind::File, mode)?
+            create_entry(&proc, &parent, name, Kind::File, mode, None)?
         }
         Err(err) => return Err(err),
     };
@@ -354,13 +382,32 @@ pub fn sys_ftruncate(thread: &Arc<Thread>, regs: [u64; SYSCALL_REGS_NUM]) -> KRe
     }
 }
 
-pub fn sys_sync_file(thread: &Arc<Thread>, fd: u64, data_only: bool) -> KResult<usize> {
-    let proc = thread.parent.lock();
-    match proc.get_fd_ref(fd)? {
-        FileObject::File(file) if data_only => file.sync_data().map(|()| 0),
-        FileObject::File(file) => file.sync_all().map(|()| 0),
-        _ => Err(Errno::EINVAL),
+pub async fn sys_sync_file(thread: &Arc<Thread>, fd: u64, data_only: bool) -> KResult<usize> {
+    // Pin the open inode across a possible handoff, even if a sibling
+    // closes or reuses fd. Never hold the process lock across disk I/O.
+    let inode = {
+        let proc = thread.parent.lock();
+        match proc.get_fd_ref(fd)? {
+            FileObject::File(file) if file.ty != FileType::PIPE => file.inode(),
+            _ => return Err(Errno::EINVAL),
+        }
+    };
+    #[cfg(all(feature = "apfs", feature = "apfs_write"))]
+    if crate::process::scheduler::runnable() > 1
+        && inode
+            .as_any_ref()
+            .is::<crate::fs::apfs::AppleFileSystemInode>()
+    {
+        // One scheduling opportunity for ready writers to join this
+        // publication. No timer delay and no handoff on a lone writer.
+        crate::process::Yield::default().await;
     }
+    let result = if data_only {
+        inode.sync_data()
+    } else {
+        inode.sync_all()
+    };
+    result.map(|()| 0).map_err(fserror_to_kerror)
 }
 
 pub fn sys_close(
@@ -937,6 +984,99 @@ pub fn sys_accessat(
     if mode & READ as u64 != 0 {
         check_maps(thread, &inode, creds.root())?;
     }
+    Ok(0)
+}
+
+/// x86-64 utime uses two time_t values. The other variants pass two
+/// timeval or timespec pairs, each with signed 64-bit fields.
+pub fn sys_utimes(thread: &Thread, syscall: u64, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    use super::{SYS_FUTIMESAT, SYS_UTIME, SYS_UTIMENSAT};
+
+    const UTIME_NOW: i64 = (1 << 30) - 1;
+    const UTIME_OMIT: i64 = (1 << 30) - 2;
+    let at = matches!(syscall, SYS_FUTIMESAT | SYS_UTIMENSAT);
+    let dirfd = if at { regs[0] } else { AT_FDCWD as _ };
+    let path = regs[at as usize];
+    let times = regs[1 + at as usize];
+    let flags = if syscall == SYS_UTIMENSAT { regs[3] } else { 0 };
+    if flags & !(AT_SYMLINK_NOFOLLOW | crate::sys::AT_EMPTY_PATH) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut pair = [[0, UTIME_NOW]; 2];
+    if times != 0 {
+        let stride = if syscall == SYS_UTIME { 8 } else { 16 };
+        // Validate both values before any mutation. Drop the VM lock
+        // before copying from a potentially demand-paged mapping.
+        let bytes = thread.vm.lock().get_slice::<u8>(times, 2 * stride)?;
+        for (entry, raw) in pair.iter_mut().zip(bytes.chunks_exact(stride)) {
+            let sec = i64::from_ne_bytes(raw[..8].try_into().unwrap());
+            let nsec = if syscall == SYS_UTIME {
+                0
+            } else {
+                let subsec = i64::from_ne_bytes(raw[8..].try_into().unwrap());
+                if syscall == SYS_UTIMENSAT {
+                    if !matches!(subsec, UTIME_NOW | UTIME_OMIT | 0..=999_999_999) {
+                        return Err(Errno::EINVAL);
+                    }
+                    subsec
+                } else {
+                    if !(0..1_000_000).contains(&subsec) {
+                        return Err(Errno::EINVAL);
+                    }
+                    subsec * 1000
+                }
+            };
+            *entry = [sec, nsec];
+        }
+    }
+    if pair.iter().all(|t| t[1] == UTIME_OMIT) {
+        return Ok(0);
+    }
+    // musl futimens(fd, times) calls utimensat(fd, NULL, times, 0).
+    let path = if at && path == 0 && dirfd as i32 != AT_FDCWD as i32 {
+        if flags != 0 {
+            return Err(Errno::EINVAL);
+        }
+        None
+    } else {
+        Some(read_path(thread, path)?)
+    };
+    let proc = thread.parent.lock();
+    let inode = match path {
+        Some(path) if !path.is_empty() || flags & crate::sys::AT_EMPTY_PATH == 0 => {
+            proc.read_inode_at(dirfd, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
+        }
+        Some(_) if dirfd as i32 == AT_FDCWD as i32 => proc.read_inode_at(dirfd, ".", true)?,
+        _ => match proc.get_fd_ref(dirfd)? {
+            FileObject::File(f) => f.inode(),
+            _ => return Err(Errno::EBADF),
+        },
+    };
+    let _guard = INODE_CHANGES.lock();
+    let mut meta = inode.metadata().map_err(fserror_to_kerror)?;
+    if !proc.creds.root() && !proc.creds.owns(&meta) {
+        if !pair.iter().all(|t| t[1] == UTIME_NOW) {
+            return Err(Errno::EPERM);
+        }
+        proc.creds.check(&meta, WRITE)?;
+    }
+    let clock = crate::time::realtime()?;
+    let now = Timespec {
+        sec: clock.as_secs() as i64,
+        nsec: clock.subsec_nanos() as i32,
+    };
+    let update = |[sec, nsec]: [i64; 2], old| match nsec {
+        UTIME_NOW => now,
+        UTIME_OMIT => old,
+        _ => Timespec {
+            sec,
+            nsec: nsec as i32,
+        },
+    };
+    meta.atime = update(pair[0], meta.atime);
+    meta.mtime = update(pair[1], meta.mtime);
+    meta.ctime = now;
+    inode.set_metadata(&meta).map_err(fserror_to_kerror)?;
     Ok(0)
 }
 
@@ -1526,10 +1666,17 @@ fn do_symlink(
     let (dirpath, filename) = split_path(&linkpath)?;
     let dir_inode = proc.read_inode_at(newdirfd, dirpath, true)?;
 
-    let symlink = create_entry(&proc, &dir_inode, filename, Kind::SymLink, 0o777)?;
-    symlink
-        .write_at(0, target.as_bytes())
-        .map_err(fserror_to_kerror)?;
+    if target.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    create_entry(
+        &proc,
+        &dir_inode,
+        filename,
+        Kind::SymLink,
+        0o777,
+        Some(&target),
+    )?;
     Ok(0)
 }
 
@@ -1557,7 +1704,7 @@ fn do_mkdir(thread: &Arc<Thread>, dirfd: u64, pathname: *const u8, mode: u64) ->
     let proc = thread.parent.lock();
 
     let dir_inode = proc.read_inode_at(dirfd, dirname, true)?;
-    create_entry(&proc, &dir_inode, filename, Kind::Dir, mode)?;
+    create_entry(&proc, &dir_inode, filename, Kind::Dir, mode, None)?;
     Ok(0)
 }
 

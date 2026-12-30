@@ -8,7 +8,62 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 
-type Record = (Vec<u8>, Vec<u8>);
+type Record<'a> = (&'a [u8], &'a [u8]);
+
+/// The buddy allocator linearly scans its free lists on deallocation.
+/// Retaining two heap objects per record made dropping a sorted catalog
+/// take minutes with interrupts disabled. Keep byte offsets into one buffer
+/// so sorting moves only indices and a whole level is freed at once.
+#[derive(Default)]
+pub(super) struct Records {
+    bytes: Vec<u8>,
+    entries: Vec<(usize, usize, usize)>,
+}
+
+impl Records {
+    pub(super) fn push(&mut self, (key, value): (Vec<u8>, Vec<u8>)) -> usize {
+        self.append(&key, &value)
+    }
+
+    fn append(&mut self, key: &[u8], value: &[u8]) -> usize {
+        let index = self.entries.len();
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(key);
+        let mid = self.bytes.len();
+        self.bytes.extend_from_slice(value);
+        self.entries.push((start, mid, self.bytes.len()));
+        index
+    }
+
+    pub(super) fn key(&self, index: usize) -> &[u8] {
+        let (start, mid, _) = self.entries[index];
+        &self.bytes[start..mid]
+    }
+
+    pub(super) fn sort_keys_by(&mut self, compare: impl Fn(&[u8], &[u8]) -> core::cmp::Ordering) {
+        self.entries.sort_unstable_by(|&(a, b, _), &(c, d, _)| {
+            compare(&self.bytes[a..b], &self.bytes[c..d])
+        });
+    }
+
+    fn slices(&self) -> Vec<Record<'_>> {
+        self.entries
+            .iter()
+            .map(|&(start, mid, end)| (&self.bytes[start..mid], &self.bytes[mid..end]))
+            .collect()
+    }
+}
+
+impl From<Vec<(Vec<u8>, Vec<u8>)>> for Records {
+    fn from(items: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
+        let mut records = Self::default();
+        for item in items {
+            records.push(item);
+        }
+        records
+    }
+}
+
 type Block = (u64, Vec<u8>);
 const HEADER: usize = 56;
 const FOOTER: usize = 40;
@@ -145,7 +200,7 @@ impl Layout {
 /// The caller supplies the tree's comparison order and reserves root_id.
 /// Allocate all other OIDs consecutively, returning the root last.
 pub(super) fn tree(
-    mut items: Vec<Record>,
+    items: impl Into<Records>,
     xid: u64,
     root_id: u64,
     next_id: &mut u64,
@@ -156,7 +211,9 @@ pub(super) fn tree(
     if fixed.is_some_and(|sizes| sizes != (16, 16)) || root_id == 0 || xid == 0 {
         return Err(Errno::EINVAL);
     }
+    let mut records = items.into();
     let mut longest = fixed.unwrap_or_default();
+    let mut items = records.slices();
     for (key, value) in &items {
         if key.is_empty()
             || value.is_empty()
@@ -182,7 +239,7 @@ pub(super) fn tree(
     let mut blocks = Vec::new();
     let mut next = *next_id;
     while layout.fit(&items, level, true) < items.len() {
-        let mut parents = Vec::new();
+        let mut parents = Records::default();
         let mut remaining = items.as_slice();
         while !remaining.is_empty() {
             let n = layout.fit(remaining, level, false);
@@ -194,14 +251,16 @@ pub(super) fn tree(
             }
             let (chunk, rest) = remaining.split_at(n);
             blocks.push(layout.node(next, level, chunk, None)?);
-            parents.push((chunk[0].0.clone(), next.to_le_bytes().to_vec()));
+            parents.append(chunk[0].0, &next.to_le_bytes());
             next = next.checked_add(1).ok_or(Errno::EOVERFLOW)?;
             remaining = rest;
         }
-        if level != 0 && parents.len() == items.len() {
+        if level != 0 && parents.entries.len() == items.len() {
             return Err(Errno::ENOSPC);
         }
-        items = parents;
+        drop(items);
+        records = parents;
+        items = records.slices();
         level += 1;
     }
     blocks.push(layout.node(root_id, level, &items, Some(blocks.len() + 1))?);

@@ -1,9 +1,15 @@
 // Exercise cross-page writes on the journaled NeoOS root.
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <unistd.h>
+#include <utime.h>
 
 #define CHECK(expr)                                                         \
   do {                                                                      \
@@ -19,6 +25,9 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "--verify")) {
     int saved = open(path, O_RDONLY);
     CHECK(saved >= 0);
+    struct stat st;
+    CHECK(fstat(saved, &st) == 0);
+    CHECK(st.st_mtim.tv_sec == 2345 && st.st_mtim.tv_nsec == 987654321);
     CHECK(lseek(saved, 0, SEEK_END) == 4097);
     char tail[5];
     CHECK(pread(saved, tail, sizeof(tail), 4092) == 5);
@@ -39,16 +48,53 @@ int main(int argc, char **argv) {
   CHECK(lseek(fd, 0, SEEK_CUR) == 4099);
   CHECK(pwrite(fd, "Z", 1, 4094) == 1);
   CHECK(lseek(fd, 0, SEEK_CUR) == 4099);
+  // The source page must fault in during the write, before the kernel
+  // can take the same inode's data and journal locks.
+  char *mapping = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+  CHECK(mapping != MAP_FAILED);
+  CHECK(pwrite(fd, mapping + 4093, 2, 4097) == 2);
+  CHECK(munmap(mapping, 4096) == 0);
+  CHECK(pread(fd, buf, 2, 4097) == 2 && !memcmp(buf, "hZ", 2));
   CHECK(ftruncate(fd, 4095) == 0);
   CHECK(fsync(fd) == 0);
   CHECK(close(fd) == 0);
 
-  fd = open(path, O_RDWR | O_APPEND);
-  CHECK(fd >= 0);
+  fd = open(path, O_RDWR | O_APPEND | O_DSYNC);
+  CHECK(fd >= 0 && (fcntl(fd, F_GETFL) & O_SYNC) == O_DSYNC);
   CHECK(write(fd, "ok", 2) == 2);
   CHECK(lseek(fd, -4, SEEK_END) == 4093);
   CHECK(read(fd, buf, sizeof(buf)) == 4);
   CHECK(memcmp(buf, "hZok", 4) == 0);
+  CHECK(close(fd) == 0);
+  fd = open(path, O_RDWR | O_SYNC | O_DIRECT);
+  CHECK(fd >= 0 && (fcntl(fd, F_GETFL) & (O_SYNC | O_DIRECT)) == (O_SYNC | O_DIRECT));
+  CHECK(pwrite(fd, "ok", 2, 4095) == 2);
+  CHECK(pread(fd, buf, 4, 4093) == 4 && !memcmp(buf, "hZok", 4));
+  CHECK(fcntl(fd, F_SETFL, 0) == 0);
+  CHECK((fcntl(fd, F_GETFL) & (O_SYNC | O_DIRECT)) == O_SYNC);
+  struct stat st;
+  CHECK(futimens(fd, NULL) == 0);
+  CHECK(syscall(SYS_utimensat, fd, NULL, (void *)1, 0) == -1 && errno == EFAULT);
+  struct utimbuf seconds = {111, 222};
+  CHECK(syscall(SYS_utime, path, &seconds) == 0);
+  CHECK(fstat(fd, &st) == 0 && st.st_atime == 111 && st.st_mtime == 222);
+  struct timeval micro[2] = {{333, 123}, {444, 456}};
+  CHECK(syscall(SYS_utimes, path, micro) == 0);
+  CHECK(fstat(fd, &st) == 0 && st.st_atim.tv_nsec == 123000);
+  micro[1].tv_usec = 789;
+  CHECK(syscall(SYS_futimesat, AT_FDCWD, path, micro) == 0);
+  CHECK(fstat(fd, &st) == 0 && st.st_mtim.tv_nsec == 789000);
+  struct timespec times[2] = {{1234, 456789}, {0, UTIME_OMIT}};
+  CHECK(utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW) == 0);
+  CHECK(fstat(fd, &st) == 0 && st.st_mtime == 444);
+  times[0].tv_nsec = UTIME_OMIT;
+  times[1] = (struct timespec){2345, 1000000000};
+  CHECK(futimens(fd, times) == -1 && errno == EINVAL);
+  times[1].tv_nsec = 987654321;
+  CHECK(futimens(fd, times) == 0);
+  CHECK(fstat(fd, &st) == 0);
+  CHECK(st.st_atim.tv_sec == 1234 && st.st_atim.tv_nsec == 456789);
+  CHECK(fdatasync(fd) == 0);
   CHECK(close(fd) == 0);
   puts("APFS musl syscall test PASSED");
   return 0;

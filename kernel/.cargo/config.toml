@@ -2,5 +2,6 @@
 target = "x86_64-unknown-none"
 
 [target.x86_64-unknown-none]
-# Never use SIMD in kernel code, including before FPU initialization.
+# Keep compiler-generated code scalar, including before FPU initialization.
+# The APFS CRC leaf saves its XMMs and runs only after per-CPU SSE setup.
 rustflags = ["-C", "force-frame-pointers=yes", "-C", "relocation-model=static", "-g", "--cfg", 'chacha20_backend="soft"']

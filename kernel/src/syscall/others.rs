@@ -14,7 +14,7 @@ use crate::{
     error::{Errno, KResult},
     process::thread::{Thread, ThreadContext},
     sys::{SysInfo, Time, Timespec, Timeval, Timezone, Utsname},
-    time::{SystemTime, UNIX_EPOCH},
+    time::realtime,
 };
 
 /// Both Linux random sources are ready before the first user process.
@@ -212,18 +212,6 @@ fn timespec(time: Duration) -> Timespec {
         tv_sec: time.as_secs(),
         tv_nsec: time.subsec_nanos() as u64,
     }
-}
-
-// The RTC supplies whole seconds only. Interpolate from one shared sample
-// using the calibrated counter, so successive clock_gettime calls have
-// subsecond precision (musl uses tv_nsec to distinguish DNS transactions).
-fn realtime() -> KResult<Duration> {
-    use crate::arch::cpu::{tsc, tsc_duration};
-    static BASE: spin::Once<(Duration, u64)> = spin::Once::new();
-    let &(epoch, start) = BASE.try_call_once(|| -> KResult<_> {
-        Ok((SystemTime::now().duration_since(UNIX_EPOCH)?, tsc()))
-    })?;
-    Ok(epoch.saturating_add(tsc_duration(tsc().saturating_sub(start))))
 }
 
 fn clock_now(id: u64) -> KResult<Duration> {

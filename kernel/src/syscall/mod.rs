@@ -491,11 +491,14 @@ async fn do_handle_syscall(
         SYS_OPEN => sys_open(thread, ctx, syscall_registers),
         SYS_OPENAT => sys_openat(thread, ctx, syscall_registers),
         SYS_FTRUNCATE => sys_ftruncate(thread, syscall_registers),
-        SYS_FSYNC | SYS_FDATASYNC => sys_sync_file(
-            thread,
-            syscall_registers[0],
-            syscall_number == SYS_FDATASYNC,
-        ),
+        SYS_FSYNC | SYS_FDATASYNC => {
+            sys_sync_file(
+                thread,
+                syscall_registers[0],
+                syscall_number == SYS_FDATASYNC,
+            )
+            .await
+        }
         SYS_CLOSE => sys_close(thread, ctx, syscall_registers),
         SYS_POLL | SYS_PPOLL => {
             sys_poll(thread, syscall_registers, syscall_number == SYS_PPOLL).await
@@ -580,6 +583,9 @@ async fn do_handle_syscall(
         ),
         SYS_CHMOD | SYS_FCHMOD | SYS_FCHMODAT | SYS_CHOWN | SYS_LCHOWN | SYS_FCHOWN
         | SYS_FCHOWNAT => sys_setattr(thread, syscall_number, syscall_registers),
+        SYS_UTIME | SYS_UTIMES | SYS_FUTIMESAT | SYS_UTIMENSAT => {
+            sys_utimes(thread, syscall_number, syscall_registers)
+        }
         SYS_UMASK => {
             let mode = syscall_registers[0] as u32 & 0o777;
             Ok(core::mem::replace(&mut thread.parent.lock().umask, mode) as usize)

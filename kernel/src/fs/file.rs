@@ -39,6 +39,9 @@ bitflags! {
             const APPEND = 0b0100;
             // async?
             const NON_BLOCKING = 0b1000;
+            const DSYNC = 0b10000;
+            const SYNC = 0b100000;
+            const DIRECT = 0b1000000;
         }
 }
 
@@ -219,7 +222,8 @@ impl File {
 
     pub fn set_option(&self, option: FileOpenOption) {
         let mut current = self.file_option.write();
-        let mutable = FileOpenOption::NON_BLOCKING | FileOpenOption::APPEND;
+        let mutable =
+            FileOpenOption::NON_BLOCKING | FileOpenOption::APPEND | FileOpenOption::DIRECT;
         current.open_option.remove(mutable);
         current.open_option.insert(option & mutable);
     }
@@ -278,7 +282,10 @@ impl File {
                     return Ok(0);
                 }
                 let offset = position.unwrap_or(options.offset as usize);
-                match self.inode.read_at(offset, buf).map_err(fserror_to_kerror) {
+                match self
+                    .read_inode(options.open_option, offset, buf)
+                    .map_err(fserror_to_kerror)
+                {
                     Ok(len) => {
                         if position.is_none() {
                             options.offset += len as u64;
@@ -304,6 +311,30 @@ impl File {
         self.write_inner(Some(offset), buf)
     }
 
+    #[cfg(feature = "apfs")]
+    fn direct_inode(&self, flags: FileOpenOption) -> Option<&super::apfs::AppleFileSystemInode> {
+        if !flags.contains(FileOpenOption::DIRECT) {
+            return None;
+        }
+        self.inode.as_any_ref().downcast_ref()
+    }
+
+    fn read_inode(&self, flags: FileOpenOption, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        #[cfg(feature = "apfs")]
+        if let Some(inode) = self.direct_inode(flags) {
+            return inode.read_direct_at(offset, buf);
+        }
+        self.inode.read_at(offset, buf)
+    }
+
+    fn write_inode(&self, flags: FileOpenOption, offset: usize, buf: &[u8]) -> Result<usize> {
+        #[cfg(feature = "apfs")]
+        if let Some(inode) = self.direct_inode(flags) {
+            return inode.write_direct_at(offset, buf);
+        }
+        self.inode.write_at(offset, buf)
+    }
+
     fn write_inner(&self, position: Option<usize>, buf: &[u8]) -> KResult<usize> {
         if self.ty == FileType::PIPE || self.pty().is_some() {
             return Err(Errno::ESPIPE);
@@ -326,15 +357,20 @@ impl File {
             return Err(Errno::EFBIG);
         }
         let len = self
-            .inode
-            .write_at(offset, buf)
+            .write_inode(options.open_option, offset, buf)
             .map_err(fserror_to_kerror)?;
         if position.is_none() && len != 0 {
             options.offset = (offset + len) as u64;
         }
+        let flags = options.open_option;
         drop(options);
         if len != 0 {
             update_inode_time(&self.inode, InodeOpType::MODIFY);
+            if flags.contains(FileOpenOption::SYNC) {
+                self.sync_all()?;
+            } else if flags.contains(FileOpenOption::DSYNC) {
+                self.sync_data()?;
+            }
         }
         Ok(len)
     }
@@ -445,6 +481,12 @@ impl File {
                     Oflags::O_RDONLY
                 };
                 flags.set(Oflags::APPEND, options.contains(FileOpenOption::APPEND));
+                flags.set(Oflags::DIRECT, options.contains(FileOpenOption::DIRECT));
+                if options.contains(FileOpenOption::SYNC) {
+                    flags.insert(Oflags::SYNC);
+                } else if options.contains(FileOpenOption::DSYNC) {
+                    flags.insert(Oflags::DSYNC);
+                }
                 flags.set(
                     Oflags::NONBLOCK,
                     options.contains(FileOpenOption::NON_BLOCKING),

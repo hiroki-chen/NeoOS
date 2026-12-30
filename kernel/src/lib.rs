@@ -89,12 +89,28 @@ pub fn kmain() -> ! {
 }
 
 pub fn cpu_idle() -> ! {
+    use arch::interrupt::timer::MONOTONIC_TICK;
+    use core::sync::atomic::Ordering;
+
+    let primary = cpu_id() == BSP_ID.get().copied().unwrap_or(0) as usize;
+    #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
+    let mut last_writeback = 0;
     loop {
-        if cpu_id() == BSP_ID.get().copied().unwrap_or(0) as usize {
+        let tick = MONOTONIC_TICK.load(Ordering::Relaxed);
+        if primary {
             fs::devfs::tty::TTY.service();
             net::service_io();
             process::alarm::service();
             process::scheduler::notify_waiters();
+        }
+        // Every 25 scheduler ticks (~250 ms), outside interrupt context.
+        // Retry a busy filesystem after the next scheduling opportunity.
+        #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
+        if primary
+            && tick.wrapping_sub(last_writeback) >= 25
+            && fs::WRITEBACK_FS.get().is_none_or(|fs| fs.try_writeback())
+        {
+            last_writeback = tick;
         }
         FIFO_SCHEDULER.start_schedule();
         x86_64::instructions::interrupts::enable_and_hlt();

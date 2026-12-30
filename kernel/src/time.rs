@@ -38,6 +38,18 @@ impl Instant {
     }
 }
 
+// The RTC supplies whole seconds only. Interpolate from one shared sample
+// using the calibrated counter, so successive clock_gettime calls have
+// subsecond precision (musl uses tv_nsec to distinguish DNS transactions).
+pub fn realtime() -> KResult<Duration> {
+    use crate::arch::cpu::{tsc, tsc_duration};
+    static BASE: spin::Once<(Duration, u64)> = spin::Once::new();
+    let &(epoch, start) = BASE.try_call_once(|| -> KResult<_> {
+        Ok((SystemTime::now().duration_since(UNIX_EPOCH)?, tsc()))
+    })?;
+    Ok(epoch.saturating_add(tsc_duration(tsc().saturating_sub(start))))
+}
+
 impl SystemTime {
     /// System time( date command) is rtc time, but date application may not go to HW to get the time from RTC.
     pub fn now() -> Self {

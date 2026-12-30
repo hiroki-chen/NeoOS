@@ -7,6 +7,7 @@
 use core::{
     future::Future,
     pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -31,6 +32,13 @@ use crate::{
 use super::thread::ThreadState;
 
 type RRTask = (Task, TaskInfo);
+
+// Running and ready tasks both count. State transitions are serialized by
+// the task's lock so repeated wakes only contribute once.
+static RUNNABLE: AtomicU64 = AtomicU64::new(0);
+pub fn runnable() -> u64 {
+    RUNNABLE.load(Ordering::Relaxed)
+}
 
 lazy_static! {
     static ref WAITERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
@@ -108,16 +116,16 @@ impl Task {
         matches!(state, ThreadState::WAITING)
     }
 
-    pub fn set_sleeping(&self) {
-        *self.state.lock() = ThreadState::SLEEPING;
-    }
-
     pub fn set_running(&self) {
         *self.state.lock() = ThreadState::RUNNING;
     }
 
     pub fn set_waiting(&self) {
-        *self.state.lock() = ThreadState::WAITING;
+        let mut state = self.state.lock();
+        if matches!(*state, ThreadState::SLEEPING) {
+            RUNNABLE.fetch_add(1, Ordering::Relaxed);
+        }
+        *state = ThreadState::WAITING;
     }
 }
 
@@ -335,6 +343,7 @@ impl Scheduler {
             self.algorithm.ty()
         );
 
+        RUNNABLE.fetch_add(1, Ordering::Relaxed);
         self.add_task(
             Arc::new(Task {
                 future: Mutex::new(Box::pin(future)),
@@ -382,9 +391,12 @@ impl Scheduler {
                 let mut state = task.state.lock();
                 if matches!(*state, ThreadState::RUNNING) {
                     *state = ThreadState::SLEEPING;
+                    RUNNABLE.fetch_sub(1, Ordering::Relaxed);
                 }
                 drop(state);
                 self.add_task(task.clone(), task_info);
+            } else {
+                RUNNABLE.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }

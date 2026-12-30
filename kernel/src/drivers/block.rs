@@ -12,17 +12,30 @@ use crate::{
 
 #[cfg(feature = "apfs")]
 use crate::fs::apfs::Device;
+#[cfg(feature = "apfs")]
+mod cache;
+#[cfg(feature = "apfs")]
+const _: () = assert!(cache::READ_AHEAD <= AHCI::<AhciProvider>::MIN_TRANSFER);
 
 use super::{
     isomorphic_drivers::{
-        block::ahci::{AHCI, BLOCK_SIZE},
+        block::{
+            ahci::{AHCI, BLOCK_SIZE},
+            sequential,
+        },
         provider::Provider,
     },
     Driver, Type, AHCI_UUID, BLOCK_DRIVERS, DRIVERS,
 };
 
+/// Count status polls (PxCI, PxIS and, for NCQ, PxSACT), not host VM exits.
+#[cfg(feature = "apfs_io_stats")]
+pub(crate) static STATUS_POLLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 pub trait BlockDriver: Driver {
     fn sectors(&self) -> usize;
+    fn transfer_size(&self) -> usize;
     fn flush(&self) -> bool;
     /// Read block.
     fn read_block(&self, _bid: usize, _buf: &mut [u8]) -> bool {
@@ -30,9 +43,13 @@ pub trait BlockDriver: Driver {
     }
 
     /// Write block.
-    fn write_block(&self, _bid: usize, _buf: &[u8]) -> bool {
-        panic!("write_block(): Not a driver");
+    fn write_block(&self, bid: usize, buf: &[u8]) -> bool {
+        self.write_block_with(bid, buf.len(), &mut sequential(buf))
     }
+
+    /// Fill consecutive transfers from resident kernel memory under the
+    /// device lock. The producer must not block, fault or re-enter the disk.
+    fn write_block_with(&self, bid: usize, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> bool;
 }
 
 struct AhciProvider;
@@ -41,14 +58,16 @@ impl Provider for AhciProvider {
     const PAGE_SIZE: usize = 0x1000;
 
     fn alloc_dma(size: usize) -> (usize, usize) {
-        let page_num = size / Self::PAGE_SIZE;
-        let phys_addr = match allocate_frame_contiguous(page_num, 0) {
-            Ok(addr) => addr,
-            Err(errno) => panic!(" cannot allocate dma. Errno: {:?}", errno),
-        }
-        .as_u64();
+        Self::try_alloc_dma(size).expect("cannot allocate AHCI DMA buffer")
+    }
 
-        (phys_to_virt(phys_addr) as usize, phys_addr as usize)
+    fn try_alloc_dma(size: usize) -> Option<(usize, usize)> {
+        let page_num = size / Self::PAGE_SIZE;
+        // Power-of-two alignment also keeps a transfer from crossing a
+        // 4 GiB physical boundary. Try a smaller buffer on fragmentation.
+        let align = page_num.trailing_zeros() as usize;
+        let phys_addr = allocate_frame_contiguous(page_num, align).ok()?.as_u64();
+        Some((phys_to_virt(phys_addr) as usize, phys_addr as usize))
     }
 
     fn dealloc_dma(vaddr: usize, size: usize) {
@@ -85,6 +104,9 @@ impl Driver for AhciDriver {
 }
 
 impl BlockDriver for AhciDriver {
+    fn transfer_size(&self) -> usize {
+        self.inner.lock().transfer_size()
+    }
     fn sectors(&self) -> usize {
         self.inner.lock().sectors
     }
@@ -96,13 +118,8 @@ impl BlockDriver for AhciDriver {
         bytes != 0
     }
 
-    fn write_block(&self, bid: usize, buf: &[u8]) -> bool {
-        let bytes = match buf.len() {
-            0..BLOCK_SIZE => 0,
-            _ => self.inner.lock().write_block(bid, buf),
-        };
-
-        bytes != 0
+    fn write_block_with(&self, bid: usize, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> bool {
+        self.inner.lock().write_block_with(bid, len, fill)
     }
 }
 
@@ -131,6 +148,8 @@ pub struct BlockDriverWrapper {
     driver: Arc<dyn BlockDriver>,
     #[cfg(feature = "apfs")]
     checkpoint_limit: usize,
+    #[cfg(feature = "apfs")]
+    cache: Mutex<cache::ReadCache>,
 }
 
 impl BlockDriverWrapper {
@@ -139,6 +158,8 @@ impl BlockDriverWrapper {
             driver,
             #[cfg(feature = "apfs")]
             checkpoint_limit: 0,
+            #[cfg(feature = "apfs")]
+            cache: Mutex::new(cache::ReadCache::new()),
         };
         #[cfg(all(feature = "apfs", feature = "mount_apfs", feature = "apfs_write"))]
         let wrapper = Self {
@@ -146,6 +167,21 @@ impl BlockDriverWrapper {
             ..wrapper
         };
         wrapper
+    }
+
+    #[cfg(feature = "apfs")]
+    fn write_sectors(
+        &self,
+        offset: usize,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> KResult<()> {
+        let mut cache = self.cache.lock();
+        cache.invalidate(offset, offset + len);
+        if !self.driver.write_block_with(offset / BLOCK_SIZE, len, fill) {
+            return Err(Errno::EIO);
+        }
+        Ok(())
     }
 
     /// Require both the Linux xtask container geometry and a recognized
@@ -160,7 +196,9 @@ impl BlockDriverWrapper {
         let block_size = u32::from_le_bytes(sector[36..40].try_into().ok()?) as usize;
         let count = u64::from_le_bytes(sector[40..48].try_into().ok()?) as usize;
         let end = block_size.checked_mul(count)?;
-        if block_size != AhciProvider::PAGE_SIZE || end != 400 * 1024 * 1024 {
+        if block_size != AhciProvider::PAGE_SIZE
+            || !(400 * 1024 * 1024..=crate::fs::apfs::MAX_CONTAINER).contains(&end)
+        {
             return None;
         }
         crate::fs::apfs::journal_start(self, end).ok()??;
@@ -196,43 +234,62 @@ impl Device for BlockDriverWrapper {
         self.checkpoint_limit > 0
     }
 
+    fn checkpoint_transfer_size(&self) -> usize {
+        self.driver.transfer_size()
+    }
+
+    fn read_checkpoint_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
+        let capacity = self.capacity().ok_or(Errno::EIO)?;
+        if offset % AhciProvider::PAGE_SIZE != 0
+            || buf.is_empty()
+            || buf.len() > self.checkpoint_transfer_size()
+            || buf.len() % AhciProvider::PAGE_SIZE != 0
+            || offset
+                .checked_add(buf.len())
+                .is_none_or(|end| end > capacity)
+            || !self.driver.read_block(offset / BLOCK_SIZE, buf)
+        {
+            return Err(Errno::EIO);
+        }
+        Ok(buf.len())
+    }
+
     fn write_checkpoint_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
         // Keep the recovery locator at block zero and the boot archive immutable.
         if offset == 0
             || offset % AhciProvider::PAGE_SIZE != 0
-            || buf.len() != AhciProvider::PAGE_SIZE
+            || buf.is_empty()
+            || buf.len() > self.checkpoint_transfer_size()
+            || buf.len() % AhciProvider::PAGE_SIZE != 0
             || offset
                 .checked_add(buf.len())
                 .is_none_or(|end| end > self.checkpoint_limit)
         {
             return Err(Errno::EROFS);
         }
-        if !self.driver.write_block(offset / BLOCK_SIZE, buf) {
-            return Err(Errno::EIO);
-        }
+        self.write_sectors(offset, buf.len(), &mut sequential(buf))?;
         Ok(buf.len())
     }
 
     fn read_buf_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
-        offset.checked_add(buf.len()).ok_or(Errno::EOVERFLOW)?;
+        let capacity = self.capacity().ok_or(Errno::EIO)?;
+        if offset.checked_add(buf.len()).ok_or(Errno::EOVERFLOW)? > capacity {
+            return Err(Errno::EIO);
+        }
         let mut done = 0;
-        // One DMA page per command, including partial first and last sectors.
-        let mut bounce =
-            alloc::vec![0; buf.len().min(AhciProvider::PAGE_SIZE).next_multiple_of(BLOCK_SIZE)];
         while done < buf.len() {
             let pos = offset + done;
-            let within = pos % BLOCK_SIZE;
-            let n = (buf.len() - done).min(bounce.len() - within);
-            let transfer = (within + n).next_multiple_of(BLOCK_SIZE);
-            // Only touch the caller's pages after dropping the AHCI lock.
-            // A page fault in a file-backed mapping can itself need this disk.
-            if !self
-                .driver
-                .read_block(pos / BLOCK_SIZE, &mut bounce[..transfer])
-            {
-                return Err(Errno::EIO);
-            }
-            buf[done..done + n].copy_from_slice(&bounce[within..within + n]);
+            let within = pos % cache::PAGE;
+            let base = pos - within;
+            let page = self
+                .cache
+                .lock()
+                .page(base, capacity, |data| {
+                    self.driver.read_block(base / BLOCK_SIZE, data)
+                })
+                .ok_or(Errno::EIO)?;
+            let n = (buf.len() - done).min(page.len() - within);
+            buf[done..done + n].copy_from_slice(&page[within..within + n]);
             done += n;
         }
         Ok(done)
@@ -242,7 +299,48 @@ impl Device for BlockDriverWrapper {
         self.driver.sectors().checked_mul(BLOCK_SIZE)
     }
 
+    fn read_direct_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
+        let size = self.capacity().ok_or(Errno::EIO)?;
+        if offset.checked_add(buf.len()).is_none_or(|end| end > size) {
+            return Err(Errno::EIO);
+        }
+        // A redo record starts with a 40-byte header. Read whole sectors
+        // into kernel memory, then copy after releasing the device lock.
+        // A fault in the caller's mapping may need this same AHCI device.
+        let limit = self.driver.transfer_size();
+        let span = (offset % BLOCK_SIZE + buf.len()).min(limit);
+        let mut bounce = alloc::vec::Vec::new();
+        let size = span.next_multiple_of(BLOCK_SIZE);
+        bounce.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
+        bounce.resize(size, 0);
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = offset + done;
+            let head = pos % BLOCK_SIZE;
+            let n = (buf.len() - done).min(limit - head);
+            let size = (head + n).next_multiple_of(BLOCK_SIZE);
+            if !self
+                .driver
+                .read_block(pos / BLOCK_SIZE, &mut bounce[..size])
+            {
+                return Err(Errno::EIO);
+            }
+            buf[done..done + n].copy_from_slice(&bounce[head..head + n]);
+            done += n;
+        }
+        Ok(done)
+    }
+
     fn write_buf_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
+        self.write_gather_at(offset, buf.len(), &mut sequential(buf))
+    }
+
+    fn write_gather_at(
+        &self,
+        offset: usize,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> KResult<usize> {
         // This backend accepts only journal sectors in the reserved tail.
         let size = self.capacity().ok_or(Errno::EIO)?;
         if offset
@@ -250,19 +348,15 @@ impl Device for BlockDriverWrapper {
                 .checked_sub(crate::fs::apfs::JOURNAL_SIZE)
                 .ok_or(Errno::EROFS)?
             || offset % BLOCK_SIZE != 0
-            || buf.len() % BLOCK_SIZE != 0
-            || offset.checked_add(buf.len()).is_none_or(|end| end > size)
+            || len % BLOCK_SIZE != 0
+            || offset.checked_add(len).is_none_or(|end| end > size)
         {
             return Err(Errno::EINVAL);
         }
-        let mut block = offset / BLOCK_SIZE;
-        for data in buf.chunks(AhciProvider::PAGE_SIZE) {
-            if !self.driver.write_block(block, data) {
-                return Err(Errno::EIO);
-            }
-            block += data.len() / BLOCK_SIZE;
+        if len != 0 {
+            self.write_sectors(offset, len, fill)?;
         }
-        Ok(buf.len())
+        Ok(len)
     }
 
     fn sync(&self) -> KResult<()> {
