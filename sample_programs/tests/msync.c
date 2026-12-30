@@ -79,7 +79,14 @@ int main(void) {
     CHECK(msync(p + 2 * P, P, MS_SYNC) == 0);
     CHECK(byte_at(ro, SIZE - 1) == 'i');
     CHECK(munmap(p, P) == 0 && munmap(p + 2 * P, P) == 0);
+    ERROR(truncate(path, -1), EINVAL);
+    ERROR(truncate(".", 0), EISDIR);
+    CHECK(truncate(path, 2 * P) == 0 && fstat(ro, &st) == 0 && st.st_size == 2 * P);
+    CHECK(truncate(path, SIZE) == 0 && byte_at(ro, SIZE - 1) == 0);
+    CHECK(syncfs(ro) == 0);
     CHECK(close(ro) == 0 && unlink(path) == 0);
+    ERROR(syncfs(ro), EBADF);
+    ERROR(truncate(path, 0), ENOENT);
     q = mmap(NULL, P, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(q != MAP_FAILED && msync(q, P, 0) == 0 && munmap(q, P) == 0);
     puts("msync test PASSED");

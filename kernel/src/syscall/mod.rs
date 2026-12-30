@@ -499,6 +499,7 @@ async fn do_handle_syscall(
         SYS_WRITE => sys_write(thread, written, syscall_registers).await,
         SYS_OPEN => sys_open(thread, syscall_registers).await,
         SYS_OPENAT => sys_openat(thread, syscall_registers).await,
+        SYS_TRUNCATE => sys_truncate(thread, syscall_registers),
         SYS_FTRUNCATE => sys_ftruncate(thread, syscall_registers),
         SYS_FSYNC | SYS_FDATASYNC => {
             sys_sync_file(
@@ -521,6 +522,7 @@ async fn do_handle_syscall(
         SYS_CHDIR => sys_chdir(thread, ctx, syscall_registers),
         SYS_FCHDIR => sys_fchdir(thread, syscall_registers[0]),
         SYS_REBOOT => sys_reboot(thread, syscall_registers).await,
+        SYS_SYNCFS => sys_syncfs(thread, syscall_registers[0]),
         // Flush filesystem-wide allocation metadata as well as the root inode.
         SYS_SYNC => crate::fs::ROOT_INODE
             .fs()
@@ -652,6 +654,7 @@ async fn do_handle_syscall(
         SYS_KILL | SYS_TKILL | SYS_TGKILL => sys_kill(thread, syscall_registers, syscall_number),
         SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(thread, ctx, syscall_registers),
         SYS_RT_SIGACTION => sys_rt_sigaction(thread, ctx, syscall_registers),
+        SYS_SIGALTSTACK => sys_sigaltstack(thread, ctx, syscall_registers),
         SYS_RT_SIGRETURN => sys_rt_sigreturn(thread, ctx, syscall_registers),
 
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID | SYS_SETUID | SYS_SETGID

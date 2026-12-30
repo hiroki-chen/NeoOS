@@ -10,7 +10,7 @@ use crate::{
     memory::{brk_hook, is_page_aligned, mmap_hook, page_frame_number, KernelFrameAllocator},
     mm::{callback::UserArenaCallback, Arena, ArenaFlags, ArenaType},
     process::thread::{Thread, ThreadContext},
-    sys::{Prot, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE},
+    sys::{Prot, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_TYPE},
 };
 
 /// mmap() creates a new mapping in the virtual address space of the calling process. The starting address for the new
@@ -45,17 +45,11 @@ pub fn sys_mmap(
             return Err(Errno::EOVERFLOW);
         }
     }
-    if flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED != 0 {
-        return Err(Errno::ENOSYS);
-    }
-
-    if (flags & MAP_SHARED == 0)
-        && (flags & MAP_PRIVATE == 0)
-        && (flags & MAP_FIXED == 0)
-        && (flags & MAP_SHARED_VALIDATE == 0)
-    {
-        // Flags must contain at least one of the above property.
-        return Err(Errno::EINVAL);
+    let kind = flags & MAP_TYPE;
+    match kind {
+        MAP_SHARED | MAP_PRIVATE => {}
+        MAP_SHARED_VALIDATE if flags & MAP_ANONYMOUS == 0 => {}
+        _ => return Err(Errno::EINVAL),
     }
 
     let prot = Prot::from_bits_truncate(prot);
@@ -82,14 +76,19 @@ pub fn sys_mmap(
     }
 
     if flags & MAP_ANONYMOUS != 0 {
-        let callback = Box::new(UserArenaCallback::new(KernelFrameAllocator));
+        let range = addr..addr + length;
+        let (callback, name) = if kind == MAP_SHARED {
+            (UserArenaCallback::shared(range.clone()), "[anon_shmem]")
+        } else {
+            (UserArenaCallback::new(KernelFrameAllocator), "[heap]")
+        };
 
         thread.vm().lock().add(Arena {
-            range: addr..addr + length,
+            range,
             flags: prot.into(),
-            callback,
+            callback: Box::new(callback),
             ty: ArenaType::Heap,
-            name: "[heap]".into(),
+            name: name.into(),
         });
 
         Ok(addr as _)

@@ -15,6 +15,7 @@ use num_enum::FromPrimitive;
 
 use crate::{
     arch::signal::SigContext,
+    error::{Errno, KResult},
     process::{
         thread::{Thread, ThreadContext, THREAD_TABLE},
         Process,
@@ -245,6 +246,38 @@ impl Default for SigStack {
     }
 }
 
+impl SigStack {
+    pub fn validate(mut self) -> KResult<Self> {
+        const MINSIGSTKSZ: usize = 2048;
+        match self.flags & !StackFlag::AUTODISARM.bits() {
+            f if f == StackFlag::DISABLE.bits() => return Ok(Self::default()),
+            0 => {}
+            _ => return Err(Errno::EINVAL),
+        }
+        if self.size < MINSIGSTKSZ {
+            return Err(Errno::ENOMEM);
+        }
+        if !crate::memory::check_within_user(self.sp as u64, self.size) {
+            return Err(Errno::EFAULT);
+        }
+        self._pad = 0;
+        Ok(self)
+    }
+
+    // Derive SS_ONSTACK from the interrupted SP, including after siglongjmp.
+    pub fn at_sp(&self, sp: u64) -> Self {
+        let mut stack = self.clone();
+        if self.sp < sp as usize && sp as usize - self.sp <= self.size {
+            stack.flags |= StackFlag::ONSTACK.bits();
+        }
+        stack
+    }
+
+    pub fn on_stack(&self) -> bool {
+        self.flags & StackFlag::ONSTACK.bits() != 0
+    }
+}
+
 pub fn ignored(signo: usize, action: SigAction) -> bool {
     action.sa_handler == SIG_IGN
         || (action.sa_handler == SIG_DFL
@@ -432,10 +465,11 @@ fn install_handler(
         let mask = inner.suspend_mask.take().unwrap_or(inner.sigmask);
         (mask, inner.sigaltstack.clone())
     };
-    let flags = StackFlag::from_bits_truncate(stack.flags);
+    let user = ctx.get_user_context();
+    let current = stack.at_sp(user.get_rsp());
+    let flags = StackFlag::from_bits_truncate(current.flags);
     let alternate = action.sa_flags.contains(SignalActionFlags::ONSTACK)
         && !flags.intersects(StackFlag::DISABLE | StackFlag::ONSTACK);
-    let user = ctx.get_user_context();
     // Keep the interrupted code's red zone intact and align as for a call.
     let top = if alternate {
         stack.sp.checked_add(stack.size)? as u64
@@ -443,13 +477,16 @@ fn install_handler(
         user.get_rsp().checked_sub(128)?
     };
     let sp = (top.checked_sub(core::mem::size_of::<SigFrame>() as u64)? & !15).checked_sub(8)?;
+    if (alternate || current.on_stack()) && sp < stack.sp as u64 {
+        return None;
+    }
     let signo = info.signo as usize;
     let frame = SigFrame {
         pretcode: action.sa_restorer as u64,
         ucontext: SigUcontext {
             uc_flags: 0,
             uc_link: 0,
-            uc_stack: stack.clone(),
+            uc_stack: current,
             uc_context: SigContext::from_uctx(user),
             uc_mask: mask,
         },
@@ -476,8 +513,8 @@ fn install_handler(
         mask,
         stack,
     });
-    if alternate {
-        inner.sigaltstack.flags |= StackFlag::ONSTACK.bits();
+    if alternate && flags.contains(StackFlag::AUTODISARM) {
+        inner.sigaltstack = SigStack::default();
     }
     if !action.sa_flags.contains(SignalActionFlags::NODEFER) {
         inner.sigmask.add_signal(signo);

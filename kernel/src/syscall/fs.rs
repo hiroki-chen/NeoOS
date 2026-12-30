@@ -407,6 +407,26 @@ pub async fn sys_openat(thread: &Arc<Thread>, regs: [u64; SYSCALL_REGS_NUM]) -> 
     Ok(fd as _)
 }
 
+pub fn sys_truncate(thread: &Thread, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    let size = usize::try_from(regs[1] as i64).map_err(|_| Errno::EINVAL)?;
+    let path = read_path(thread, regs[0])?;
+    let inode = {
+        let proc = thread.parent.lock();
+        let (inode, _, meta) = proc.resolve_with_metadata(AT_FDCWD as _, &path, true)?;
+        match meta.type_ {
+            Kind::Dir => return Err(Errno::EISDIR),
+            Kind::File => {}
+            _ => return Err(Errno::EINVAL),
+        }
+        proc.creds.check(&meta, WRITE)?;
+        crate::fs::proc::check_access(&*inode, proc.creds.root())?;
+        inode
+    };
+    inode.resize(size).map_err(fserror_to_kerror)?;
+    update_inode_time(&inode, InodeOpType::MODIFY);
+    Ok(0)
+}
+
 pub fn sys_ftruncate(thread: &Arc<Thread>, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
     let size = usize::try_from(regs[1] as i64).map_err(|_| Errno::EINVAL)?;
     let proc = thread.parent.lock();
@@ -968,17 +988,34 @@ pub(crate) fn write_user_record<T>(thread: &Thread, addr: u64, value: T) -> KRes
     Ok(0)
 }
 
+fn filesystem_inode(thread: &Thread, fd: u64) -> KResult<Arc<dyn INode>> {
+    match thread.parent.lock().get_fd_ref(fd)? {
+        FileObject::File(file) => Ok(file
+            .pipe()
+            .and_then(pipe::PipeEnd::backing)
+            .cloned()
+            .unwrap_or_else(|| file.inode())),
+        _ => Err(Errno::EBADF),
+    }
+}
+
+pub fn sys_syncfs(thread: &Thread, fd: u64) -> KResult<usize> {
+    // Pin the inode, then drop the process lock before a possible checkpoint.
+    let inode = filesystem_inode(thread, fd)?;
+    match inode.metadata().map_err(fserror_to_kerror)?.dev {
+        // Anonymous streams and direct tty descriptors have no disk backing.
+        pipe::DEVICE_ID
+        | eventfd::DEVICE_ID
+        | crate::fs::devfs::DEVICE_ID
+        | crate::fs::devfs::DEVPTS_ID => Ok(0),
+        _ => inode.fs().sync().map(|()| 0).map_err(fserror_to_kerror),
+    }
+}
+
 pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
     use rcore_fs::vfs::FileSystem;
     let inode = if by_fd {
-        match thread.parent.lock().get_fd_ref(regs[0])? {
-            FileObject::File(file) => file
-                .pipe()
-                .and_then(pipe::PipeEnd::backing)
-                .cloned()
-                .unwrap_or_else(|| file.inode()),
-            _ => return Err(Errno::EBADF),
-        }
+        filesystem_inode(thread, regs[0])?
     } else {
         let path = read_path(thread, regs[0])?;
         if path.is_empty() {

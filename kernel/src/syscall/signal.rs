@@ -7,7 +7,7 @@ use crate::{
         search_by_group_id, search_by_id, search_by_thread,
         thread::{Thread, ThreadContext},
     },
-    signal::{ignored, send_signal_locked, SigAction, SigInfo, SigSet, Signal},
+    signal::{ignored, send_signal_locked, SigAction, SigInfo, SigSet, SigStack, Signal},
     sys::{SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK},
 };
 
@@ -42,6 +42,37 @@ pub fn sys_rt_sigaction(
                 .sig_queue
                 .retain(|(info, _)| info.signo as usize != signo);
         }
+    }
+    Ok(0)
+}
+
+pub fn sys_sigaltstack(
+    thread: &Thread,
+    ctx: &mut ThreadContext,
+    args: [u64; SYSCALL_REGS_NUM],
+) -> KResult<usize> {
+    let [set, old, ..] = args;
+    let current = thread
+        .inner
+        .lock()
+        .sigaltstack
+        .at_sp(ctx.get_user_context().get_rsp());
+    let new = if set != 0 {
+        let ptr = thread.vm().lock().get_ptr::<SigStack>(set)?;
+        let stack = unsafe { ptr.read()? };
+        if current.on_stack() {
+            return Err(Errno::EPERM);
+        }
+        Some(stack.validate()?)
+    } else {
+        None
+    };
+    if old != 0 {
+        let ptr = thread.vm().lock().get_mut_ptr::<SigStack>(old)?;
+        unsafe { ptr.write(current)? };
+    }
+    if let Some(stack) = new {
+        thread.inner.lock().sigaltstack = stack;
     }
     Ok(0)
 }

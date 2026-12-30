@@ -72,7 +72,9 @@ impl From<Prot> for ArenaFlags {
     fn from(value: Prot) -> Self {
         Self {
             writable: value.contains(Prot::PROT_WRITE),
-            user_accessible: value.contains(Prot::PROT_READ),
+            // x86-64 needs the user bit for any access, including write-only
+            // requests. PROT_NONE leaves it clear.
+            user_accessible: value.intersects(Prot::PROT_READ | Prot::PROT_WRITE | Prot::PROT_EXEC),
             non_executable: !value.contains(Prot::PROT_EXEC),
             mmio: 0,
         }
@@ -253,6 +255,10 @@ impl Arena {
         if self.ty == ArenaType::Reserved {
             return Ok(());
         }
+        if let Some(shared) = self.callback.shared_anon() {
+            shared.unmap(page_table, self.range.clone());
+            return Ok(());
+        }
         // if !is_page_aligned(self.range.start) {
         //     kerror!("map(): arena not aligned to 4 KB.");
         //     return Err(Errno::EINVAL);
@@ -358,14 +364,16 @@ where
             let start = page_frame_number(arena.range.start);
             let end = arena.range.end.next_multiple_of(PAGE_SIZE as u64);
             let (offset, dev, ino) = arena.callback.mapping(start);
-            let private = if arena.callback.shared_file().is_some() {
+            let sharing = if arena.callback.shared_file().is_some()
+                || arena.callback.shared_anon().is_some()
+            {
                 's'
             } else {
                 'p'
             };
             writeln!(
                 content,
-                "{start:08x}-{end:08x} {}{private} {offset:08x} {:02x}:{:02x} {ino} {}",
+                "{start:08x}-{end:08x} {}{sharing} {offset:08x} {:02x}:{:02x} {ino} {}",
                 arena.flags.to_string(),
                 (dev >> 8) & 0xfff,
                 dev & 0xff,
@@ -732,6 +740,11 @@ where
             }
             kdebug!("cloning area {item:#x?}");
 
+            // Shared anonymous PTEs can be rebuilt lazily in the child.
+            if let Some(shared) = item.callback.shared_anon() {
+                shared.fork(item.range.clone());
+                continue;
+            }
             let page_start = page!(item.range.start);
             let page_end = page!(item.range.end.saturating_sub(1));
 

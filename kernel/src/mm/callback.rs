@@ -1,15 +1,16 @@
 //! Implements the underlying operations by `Arena`.
 
-use core::{fmt::Debug, marker::PhantomData};
+use core::{fmt::Debug, marker::PhantomData, ops::Range};
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
 use rcore_fs::vfs::INode;
-use x86_64::VirtAddr;
+use x86_64::{PhysAddr, VirtAddr};
 
 use crate::{
     arch::{mm::paging::PageTableBehaviors, PAGE_SIZE},
     error::{fserror_to_kerror, KResult},
     memory::{page_frame_number, FrameAlloc, KernelFrameAllocator},
+    sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
 use super::{check_permission, AccessType, ArenaFlags};
@@ -54,6 +55,10 @@ pub trait ArenaCallback: Debug + Send + Sync + 'static {
     fn shared_file(&self) -> Option<&FileArenaCallback> {
         None
     }
+
+    fn shared_anon(&self) -> Option<&SharedAnon> {
+        None
+    }
 }
 
 impl Clone for Box<dyn ArenaCallback> {
@@ -84,6 +89,71 @@ pub struct FileArenaCallback {
 #[derive(Clone, Debug)]
 pub struct UserArenaCallback<A> {
     frame_allocator: A,
+    shared: Option<Arc<SharedAnon>>,
+}
+
+/// One object per MAP_SHARED | MAP_ANONYMOUS mapping. Fork preserves the
+/// virtual addresses, including when mprotect splits one mapping into pieces.
+pub struct SharedAnon {
+    pages: Mutex<SharedPages>,
+}
+
+impl Debug for SharedAnon {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SharedAnon")
+    }
+}
+
+struct SharedPages {
+    frames: BTreeMap<u64, PhysAddr>,
+    // Each count applies until the next boundary. Count mappings even when
+    // they have no PTE yet: the first process to fault may also exit first.
+    owners: BTreeMap<u64, usize>,
+}
+
+impl SharedPages {
+    // Split at both endpoints, adjust the covered runs, then merge equal
+    // neighbors. Unfaulted space costs no per-page storage, even after fork.
+    fn adjust(&mut self, range: Range<u64>, delta: isize) {
+        for edge in [range.start, range.end] {
+            let count = *self.owners.range(..=edge).next_back().unwrap().1;
+            self.owners.insert(edge, count);
+        }
+        for (_, count) in self.owners.range_mut(range.clone()) {
+            *count = count.checked_add_signed(delta).unwrap();
+        }
+        for edge in [range.start, range.end] {
+            if self
+                .owners
+                .range(..edge)
+                .next_back()
+                .is_some_and(|(_, n)| *n == self.owners[&edge])
+            {
+                self.owners.remove(&edge);
+            }
+        }
+    }
+}
+
+impl SharedAnon {
+    pub(super) fn fork(&self, range: Range<u64>) {
+        self.pages.lock().adjust(range, 1);
+    }
+
+    pub(super) fn unmap(&self, table: &mut dyn PageTableBehaviors, range: Range<u64>) {
+        let mut pages = self.pages.lock();
+        pages.adjust(range.clone(), -1);
+        let SharedPages { frames, owners } = &mut *pages;
+        for (_, frame) in frames.extract_if(range, |&addr, _| {
+            let page = VirtAddr::new(addr);
+            if table.get_entry(page).is_ok_and(|e| e.present()) {
+                table.unmap(page);
+            }
+            *owners.range(..=addr).next_back().unwrap().1 == 0
+        }) {
+            KernelFrameAllocator.dealloc(frame.as_u64()).unwrap();
+        }
+    }
 }
 
 /// The callback for normal memory allocators.
@@ -129,7 +199,24 @@ where
     A: FrameAlloc,
 {
     pub fn new(frame_allocator: A) -> Self {
-        Self { frame_allocator }
+        Self {
+            frame_allocator,
+            shared: None,
+        }
+    }
+}
+
+impl UserArenaCallback<KernelFrameAllocator> {
+    pub fn shared(range: Range<u64>) -> Self {
+        Self {
+            frame_allocator: KernelFrameAllocator,
+            shared: Some(Arc::new(SharedAnon {
+                pages: Mutex::new(SharedPages {
+                    frames: BTreeMap::new(),
+                    owners: BTreeMap::from([(range.start, 1), (range.end, 0)]),
+                }),
+            })),
+        }
     }
 }
 
@@ -482,6 +569,10 @@ impl<A> ArenaCallback for UserArenaCallback<A>
 where
     A: FrameAlloc,
 {
+    fn shared_anon(&self) -> Option<&SharedAnon> {
+        self.shared.as_deref()
+    }
+
     fn clone_as_box(&self) -> Box<dyn ArenaCallback> {
         Box::new(self.clone())
     }
@@ -547,7 +638,17 @@ where
         {
             return false;
         }
-        let Ok(frame) = self.frame_allocator.alloc() else {
+        // Serialize first faults in different address spaces through zeroing.
+        // Every later fault maps the same initialized frame with local flags.
+        let mut shared = self.shared.as_ref().map(|s| s.pages.lock());
+        let existing = shared
+            .as_ref()
+            .and_then(|s| s.frames.get(&page.as_u64()).copied());
+        let frame = if let Some(frame) = existing {
+            frame
+        } else if let Ok(frame) = self.frame_allocator.alloc() {
+            frame
+        } else {
             return false;
         };
         let entry = page_table.map(page, frame);
@@ -555,7 +656,12 @@ where
         entry.set_execute(!flags.non_executable);
         entry.set_user(flags.user_accessible);
         entry.update();
-        page_table.get_page_slice_mut(page).unwrap().fill(0);
+        if existing.is_none() {
+            page_table.get_page_slice_mut(page).unwrap().fill(0);
+            if let Some(s) = shared.as_mut() {
+                s.frames.insert(page.as_u64(), frame);
+            }
+        }
         true
     }
 }

@@ -63,7 +63,13 @@ descriptor allocation after lowering the soft limit in the test process.
 
 Run `/bin/msync_test` from a writable directory to check dirty page
 writeback, invalidation through a second mapping, private mappings, and
-range validation across protection changes and holes.
+range validation across protection changes and holes. It also checks
+`truncate` by path and `syncfs` through a read-only descriptor.
+
+Run `/bin/shared_mmap_test` to exercise the 176128-byte anonymous shared
+mapping used by stress-ng. It checks visibility across fork, including
+pages first written after fork, per-process page protections, replacement
+with `MAP_FIXED`, partial unmapping, and zeroing on reuse.
 
 Run `time /bin/usage_test` to check CPU time across sleep, fork, wait and
 reaping. Running `time` alone should print BusyBox usage and return status 1.
@@ -72,7 +78,8 @@ page, stack and mapping isolation after fork, and partial unmapping.
 
 Run `/bin/alarm_test` to check that real-time interval timers survive exec,
 start disarmed in forked children, interrupt blocked UDP receives, and stop
-after cancellation. This test works with `--no-net`.
+after cancellation. It also verifies delivery on an alternate signal stack,
+inheritance across fork, and reset on exec. This test works with `--no-net`.
 
 Run `/bin/tty_test` in the foreground. Type `x` at the first prompt and
 `xyz` at the second without pressing Enter. It checks terminal resizing,
