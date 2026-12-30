@@ -6,9 +6,11 @@ from the repository root. `cargo x` is an alias for `cargo xtask`.
 ## Build and boot
 
 The [toolchain file](../rust-toolchain.toml) pins the compiler and targets.
-Building the loader and kernel requires rustup, a native compiler and linker,
-NASM and an x86-64 musl C compiler for the embedded account tools. Creating
-a disk image also requires BusyBox and filesystem tools. Use
+Building the loader and kernel requires rustup, a native compiler and linker
+and NASM. Cargo builds the embedded Rust programs as binary dependencies
+for `x86_64-unknown-none`. Run `cargo test -p neoos-userspace --bin auth`
+to test account handling on the host. Creating a disk image also requires
+an x86-64 musl C compiler for the samples, BusyBox and filesystem tools. Use
 `cargo x setup --dry-run` to inspect the planned install commands. On macOS,
 setup uses Homebrew and image creation uses `hdiutil`. Apple Silicon is
 untested.
@@ -32,7 +34,8 @@ The Makefile targets and `python3 x.py` delegate to xtask.
 work directory is `test`. A normal run refreshes the boot files in
 `esp/efi/boot` and keeps the selected disk. `cargo x image` replaces that
 disk, including its guest files. `disk.img.backup` is the original raw
-image. Use a new disk name to pick up updated sample programs.
+image. Use a new disk name to pick up updated sample programs and
+[Alpine tools](alpine.md), including Bash.
 
 ## Boot entropy
 
@@ -63,6 +66,11 @@ script runs once as root, before login. Put long-running
 services in the background or the console will wait for them to exit.
 Older disks may need `mkdir -p /etc/init.d` before creating the script.
 
+On new images, interactive logins and `sudo -s` use `/bin/bash`. BusyBox
+provides `/bin/sh` for scripts and `/bin/ash` for older disks without Bash.
+If Bash becomes available, init upgrades the original root and neo shell
+entries once and preserves custom shells.
+
 * `exit` or Ctrl+D in the top-level shell logs out. Init restores terminal
   settings, restarts the login prompt and reaps orphaned processes.
 * Use `poweroff` or `halt` for a clean QEMU shutdown and `reboot` to restart
@@ -89,8 +97,9 @@ as `neo` directly, set a password first.
 ### Enable sudo and su
 
 Boot the updated kernel with `cargo krun --release --reuse-disk` to keep
-your files. Init installs `/bin/sudo`, `/bin/su` and `/bin/passwd` if absent
-or linked directly to BusyBox. It leaves custom programs alone and creates
+your files. Init installs `/bin/sudo`, `/bin/su` and `/bin/passwd` if absent,
+linked directly to BusyBox or matching the previous stock launcher. It leaves
+custom programs alone and creates
 an empty `sudo` group if needed. Use `su` directly. The old `busybox su`
 applet still requires a set-user-ID BusyBox.
 
@@ -114,11 +123,39 @@ shell in the target home directory. Root can switch accounts without a password.
 * As root, run `delgroup neo sudo` to revoke future sudo access. Use
   `passwd -l neo` to discard the password hash and lock password access.
   Only root can set passwords. The mode-0600 `/etc/shadow` file stores
-  SHA-512-crypt hashes with fresh random salts.
+  SHA-512-crypt hashes with fresh random salts. The Rust helper accepts
+  existing musl hashes. It reads up to 256 KiB per account file.
 * The kernel ignores set-user-ID and set-group-ID bits on disk. Only
   the embedded, immutable `/sys/neoos/sudo` program starts with effective
   UID 0 and the caller's real UID. Copying it to disk grants no privileges.
   Commands run with a fixed environment and only the standard descriptors.
+
+### SSH with Dropbear
+
+Place the compiled x86-64 musl executables `dropbear` and `dropbearkey`
+in `build/dropbear/`, or set `NEOOS_DROPBEAR_DIR` to the directory containing
+them. The image builder also copies `dbclient` and `scp` if present. Start a
+new disk with a loopback port forward on the Linux host.
+
+```sh
+cargo krun --release --disk ssh.img --forward 2222:22
+```
+
+Set the root password at the guest console, log in as root, and run
+`passwd neo`. Connect from a second host terminal with
+`ssh -p 2222 neo@127.0.0.1`. SSH access does not require membership in
+the sudo group. The startup script disables remote root login and SSH
+port forwarding. QEMU only forwards the selected host port on localhost.
+
+The image installs [the startup script](../userspace/init/dropbear.sh)
+as `/etc/init.d/rcS`. It generates a per-disk Ed25519 host key on first
+boot and logs the server to `/var/log/dropbear.log`. Key and log creation
+use a private umask of `077`. SSH sessions inherit init's normal umask
+of `022`, so new installation directories are searchable by other users.
+Reuse the same disk and port on subsequent boots. On older disks, init
+runs the corrected script in memory if `rcS` exactly matches the original
+Dropbear script. It leaves the file on disk and customized scripts intact.
+Existing file and directory permissions remain unchanged.
 
 ### Shared directories
 
@@ -137,7 +174,7 @@ ls -l /home/shared/message
 ```
 
 Files created in this directory inherit group `dev`. Use
-`adduser -D -s /bin/ash guest` to create another local account. Run
+`adduser -D -s /bin/bash guest` to create another local account. Run
 account management commands one at a time because advisory record locks
 are not implemented.
 
@@ -321,7 +358,7 @@ QEMU records device diagnostics in `qemu.log` in the same directory. OVMF
 may probe the TPM at `0xFED40000` before the bootloader starts, even when
 no TPM is configured. QEMU startup errors still go to the terminal.
 
-Use Home, End, Delete or Ctrl+A/E to edit commands in ash. Ctrl+U clears
+Use Home, End, Delete or Ctrl+A/E to edit commands in Bash. Ctrl+U clears
 the line, Ctrl+W removes a word and Ctrl+L redraws the screen. Ctrl+C
 interrupts the foreground job. Ctrl+Z suspends it. Use `jobs`, `bg` and
 `fg` to manage suspended jobs. Ctrl+D on an empty line sends EOF.
@@ -555,6 +592,6 @@ cargo kcheck --tcg
 cargo kcheck --fs sfs
 ```
 
-On a fresh image, run `/bin/init_test`, `/bin/pipe_test` and `/bin/sysinfo`
+On a fresh image, run `/bin/init_test`, `/bin/pipe_test`, `/bin/rlimit_test` and `/bin/sysinfo`
 inside the guest. For terminal, signal, TCP and persistence checks, follow
 the [guest test guide](../sample_programs/README.md).

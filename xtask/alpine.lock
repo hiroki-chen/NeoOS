@@ -1,0 +1,56 @@
+# Alpine v3.23/main x86_64. SHA-256, package, selected files (source[:destination]).
+# Ordinary files only. Install shared libraries under their SONAME for both root filesystems.
+05e45f947328d5cfcf7f18ecd9abc30dfe562c6b69909732375d063875c10a35 acl-libs-2.3.2-r1.apk usr/lib/libacl.so.1.1.2302:usr/lib/libacl.so.1
+c52a2b6997567830d573160c2c0cad665473320f08862133aaf4c1e96864fc48 bash-5.3.3-r1.apk bin/bash
+aa14316996719d126cd1c3edee159a7f477c788ed0c1e6228ddb4df9cdc391dc binutils-2.45.1-r0.apk usr/bin/addr2line usr/bin/ar usr/bin/as usr/bin/ld usr/bin/nm usr/bin/objcopy usr/bin/objdump usr/bin/ranlib usr/bin/readelf usr/bin/size usr/bin/strings usr/bin/strip usr/lib/libbfd-2.45.1.so usr/lib/libopcodes-2.45.1.so usr/lib/libctf-nobfd.so.0.0.0:usr/lib/libctf-nobfd.so.0 usr/lib/libctf.so.0.0.0:usr/lib/libctf.so.0 usr/lib/libsframe.so.2.0.0:usr/lib/libsframe.so.2
+cf3dc08928958bb42fe71c07a179ca33adb9e2c341daa29d88777061956d84f5 brotli-libs-1.2.1-r0.apk usr/lib/libbrotlicommon.so.1.2.1:usr/lib/libbrotlicommon.so.1 usr/lib/libbrotlidec.so.1.2.1:usr/lib/libbrotlidec.so.1
+90a5da68630b32cddbd5e5fd68f0f244f065f812f97fded3252800dbe6c6c85c c-ares-1.34.9-r0.apk usr/lib/libcares.so.2.19.8:usr/lib/libcares.so.2
+a4c5de1bf37652cd98cbe71aec209512ae0508a964961957a6c9650f795e46c4 ca-certificates-bundle-20261020-r0.apk etc/ssl/certs/ca-certificates.crt etc/ssl/certs/ca-certificates.crt:etc/ssl/cert.pem
+6d7851de0bd39a625bd54adb612cb98642f8a7a5c0fc55f1b110226d71d2ddf5 coreutils-9.8-r1.apk bin/coreutils usr/libexec/coreutils/libstdbuf.so
+509643f62318c93863f0b86fcb2a6320b322d1a015924a3999fbbd5b4cd39a84 coreutils-env-9.8-r1.apk usr/bin/env
+7e835cd5bc15aaefe4a3da57bcb3388b1a9cd326f78cbf51a6142e5be4a542a4 coreutils-fmt-9.8-r1.apk usr/bin/fmt
+fcba80c75e66853e01b4af42533c34da70e3228c6d2214b219023991a8baa8ba coreutils-sha512sum-9.8-r1.apk usr/bin/sha512sum
+3fa0d88bff24906e311fdc0ea6e8e6400c2181ecef17eb4f51ee191902afbf8d curl-8.23.0-r0.apk usr/bin/curl
+6a11d60bdc7e0c0d61893c9e85158104ddec12169b6a6714267de97b297557cd diffutils-3.12-r0.apk usr/bin/cmp usr/bin/diff usr/bin/diff3 usr/bin/sdiff
+634b19688837316f83b440c0f3ba6f35c90c308cdb9163fb8acd7e8b41b154d1 file-5.46-r2.apk usr/bin/file
+e6a6642b2a2d58f772dccea4ab598d14d76a17c8f2917851e06a3bed13c90421 findutils-4.10.0-r0.apk usr/bin/find usr/bin/xargs
+3222d8ee4f26b14f106ea913d5bf0dcc76507a5399908bffa12987f937fc6a89 gawk-5.3.2-r2.apk usr/bin/gawk usr/bin/gawk:usr/bin/awk
+5eb6c37240298b674c5ba5fa36ee7b05e196df9a29740bfb59c5d6bcc9128dbd git-2.52.1-r0.apk usr/bin/git usr/libexec/git-core/git-remote-http usr/libexec/git-core/git-remote-http:usr/libexec/git-core/git-remote-https
+e7373b70fbefc2712ec385b36adec5ad45aedab23b5471fd1959df4e906bbfdd grep-3.12-r0.apk bin/grep:usr/bin/grep
+2a757fd871e5fa5c6a1f79fe2ba1c956d14cc7ecae97fa44a1fbcccf27bc3ba1 gzip-1.14-r3.apk bin/gzip:usr/bin/gzip
+6dc100ea8b420ed1adabe13553325620afd9fbcae9b62de5b63c9bae0b7c2e91 jansson-2.14.1-r0.apk usr/lib/libjansson.so.4.14.1:usr/lib/libjansson.so.4
+883276f981e9e90325105b9cca756c038ab93a318ec7843f995274bc80d9b58f jq-1.8.2-r0.apk usr/bin/jq usr/lib/libjq.so.1.0.4:usr/lib/libjq.so.1
+b7a451c8671ac6b659fa45e0f2b6bb4d18a416f72c8443af459a6928e56ed605 less-685-r0.apk usr/bin/less usr/bin/lessecho usr/bin/lesskey
+611668a7bbe3976ba41f9fe657ff12f1ae12695924a706e872affd226fa74d4b libattr-2.5.2-r2.apk usr/lib/libattr.so.1.1.2502:usr/lib/libattr.so.1
+e36330f81a5177dcb9d77d14ea8a19563269a45d5bf7e8f8b6f4d54d4a51f86f libcrypto3-3.5.10-r0.apk etc/ssl/openssl.cnf usr/lib/libcrypto.so.3
+d35e08ce3bafbcaf1a68512ac31483bd93e795ad5e8d8bfd76ada3106d81b569 libcurl-8.23.0-r0.apk usr/lib/libcurl.so.4.8.0:usr/lib/libcurl.so.4
+53dd39ba2dff70c2252ea81ee727289341ea28735e8e2d4f3664f9e5e5c21763 libexpat-2.11.0-r0.apk usr/lib/libexpat.so.1.14.0:usr/lib/libexpat.so.1
+526275e11e449b99e5264e0ba32625fa12a78c426de61378f8b5cc0af5fc7014 libidn2-2.3.8-r0.apk usr/lib/libidn2.so.0.4.0:usr/lib/libidn2.so.0
+b23d3cffbba8b1d0c1aeb36d4b44bd549f69bd0ef4fd37422c7dc165954902e0 libmagic-5.46-r2.apk usr/share/misc/magic.mgc usr/lib/libmagic.so.1.0.0:usr/lib/libmagic.so.1
+233f20a6d64d87afbc4b03ad3e7508f5d56af747508c395ba7a6c5f1033b15f0 libncursesw-6.5_p20251123-r0.apk usr/lib/libncursesw.so.6.5:usr/lib/libncursesw.so.6
+86ada309d460ea8768b340cbf83c7234a1564f8fea9c370fb19f028a2a165891 libpsl-0.21.5-r3.apk usr/lib/libpsl.so.5.3.5:usr/lib/libpsl.so.5
+789b9a61675f4c0318818a892b3d5764837d3e9d72683cd86b92d392385c4fa3 libssl3-3.5.10-r0.apk usr/lib/libssl.so.3
+eca5eb66c8ac64cca7160fb766b15e885f75d18c15d0919d0adee987a53b9473 libunistring-1.4.1-r0.apk usr/lib/libunistring.so.5.2.1:usr/lib/libunistring.so.5
+db47019dc9ebbfec1c0224efb8c30b3e26f22728b6f433b492af57da622787d5 make-4.4.1-r3.apk usr/bin/make
+d49d703392f1a6d2fe822db1b57e61735063077e1ad846d5f40d79fe507ec727 musl-1.2.5-r24.apk lib/ld-musl-x86_64.so.1
+5a3d3eb0fe93c30f738f28c8f9740650a6b5d247dfbb6a67ead759fb213cf2b6 nano-8.7-r0.apk usr/bin/nano
+56779a709173d51b6d9cb15b4d72995220bbc3713120fbd7d7aaa9f2dfe7a717 ncurses-6.5_p20251123-r0.apk usr/bin/tput usr/bin/infocmp
+9392f4d87fd9446c7c35dd1a29abe8e3566174e03bd75c848028e46829403f1f ncurses-terminfo-base-6.5_p20251123-r0.apk etc/terminfo/d/dumb etc/terminfo/l/linux etc/terminfo/v/vt100 etc/terminfo/x/xterm etc/terminfo/x/xterm-256color etc/terminfo/s/screen etc/terminfo/s/screen-256color
+e52a5325b8720449ed4f123a33202794361b6b164c127abdb4b3c057467e7a41 nghttp2-libs-1.69.0-r0.apk usr/lib/libnghttp2.so.14.29.4:usr/lib/libnghttp2.so.14
+1738ccfd121036cee7edb2f7820cd8aa61badff5bc9e85c59d930a5cfc5b662f oniguruma-6.9.10-r0.apk usr/lib/libonig.so.5.5.0:usr/lib/libonig.so.5
+e7104a7dd5c4a8a0e4a1df2ff8ff0fd9a1587d8de791dffc18d8dae1c0e7ec3f patch-2.8-r0.apk usr/bin/patch
+d8057917531ed5eead1d4ccc8dd3ef630e4d90c0587e9b9feafe56c4f954265f pcre2-10.49-r0.apk usr/lib/libpcre2-8.so.0.16.1:usr/lib/libpcre2-8.so.0
+6d29b98eafff4aebaed4e61fca8329fbf7b26489a29fefc1d4462610d687303b readline-8.3.1-r0.apk etc/inputrc usr/lib/libreadline.so.8.3:usr/lib/libreadline.so.8
+31e84c8aaae6c8f43e85f5a64d68f7c1499d51ac186dd271d1c815d98a855b47 sed-4.9-r2.apk bin/sed:usr/bin/sed
+1f502dd6a2a69609fbecde4bbf1684cfc8aac0130275a9746fcd907f209ec4d7 skalibs-libs-2.14.4.0-r0.apk usr/lib/libskarnet.so.2.14.4.0:usr/lib/libskarnet.so.2.14
+25f4acdb87c8ad38ab715a9ff35e6ed23b83ebd5c8981fd017969c6f9006bfde tar-1.35-r4.apk bin/tar:usr/bin/tar
+01bcfc16850edc723c53c27777bad7818a5f0b800b90563c304f14ca3371092e tree-2.2.1-r0.apk usr/bin/tree:usr/local/bin/tree
+f90e80016bfb7d17113d07a697cadf422f94b892123154e3479457685fc27388 unzip-6.0-r16.apk usr/bin/unzip usr/bin/funzip usr/bin/unzip:usr/bin/zipinfo
+8fd3aaf2c4cafd744c844eeabaea52d6dbd2b801d568eaadf4392611f48aa65e utmps-libs-0.1.3.1-r0.apk usr/lib/libutmps.so.0.1.3.1:usr/lib/libutmps.so.0.1
+3573ac1c72cc6d48efac32ebbb8811e49f6a5b4d449ece5ff79eb873316da01a which-2.23-r0.apk usr/bin/which
+00bc672d26dd1f5afda22e04b92297d8aefd587a84dc1e6b8516480abce85e43 xxd-9.2.1352-r0.apk usr/bin/xxd:usr/local/bin/xxd
+1cd9019f853aee3c32519a74fa463dac0b5ce5e794b9a63866af8b4633f9a8c5 xz-5.8.5-r0.apk usr/bin/xz
+c3787b5f5704a95f5915731013eaf295683b3d0673d15e6252f6c1470d17431a xz-libs-5.8.5-r0.apk usr/lib/liblzma.so.5.8.5:usr/lib/liblzma.so.5
+21865fd8ef5549f14556604ccb6345b31aa2c7f34b12a2dd19293e8bf7bfb297 zip-3.0-r13.apk usr/bin/zip
+22ff5ae6b704ac1786d6565dcb3f5dde489e44a5038297a565382b76f656ee08 zlib-1.4-r0.apk usr/lib/libz.so.1.4:usr/lib/libz.so.1
+6b4ba996d4d41a361bd7d1fd2cd0fedd2436d3cec5fc944d7b489ad7f5621960 zstd-libs-1.6.0-r1.apk usr/lib/libzstd.so.1.6.0:usr/lib/libzstd.so.1

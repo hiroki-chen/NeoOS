@@ -1,5 +1,6 @@
 //! Host-side build and development commands. Keep this crate dependency-free so
 //! setup and help also work before Cargo has fetched the kernel dependencies.
+mod alpine;
 mod build;
 mod image;
 mod qemu;
@@ -19,7 +20,7 @@ Usage: cargo xtask <task> [options]  (from the repository root)
   build             Stage the loader and kernel in WORK_DIR/esp/efi/boot
   check | clippy    Check the loader and kernel with their respective targets
   samples           Compile the Rust and C samples and stage BusyBox
-  image             Build samples and replace the selected QCOW2 disk
+  image             Build samples, install Alpine tools and replace the selected disk
   run               Build and boot, creating the disk only if missing
   debug             As run, pausing at startup for GDB on localhost:1234
   test-run          As run with tools/test_jump.S in place of the Rust kernel

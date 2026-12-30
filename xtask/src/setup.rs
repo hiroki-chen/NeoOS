@@ -42,6 +42,12 @@ impl Options {
                 },
             ),
             ("curl", "curl"),
+            ("tar", "tar"),
+            if MAC {
+                ("shasum", "perl")
+            } else {
+                ("sha256sum", "coreutils")
+            },
         ] {
             if !installed(tool) && !packages.contains(&package) {
                 packages.push(package);
@@ -51,13 +57,8 @@ impl Options {
             if !self.firmware().is_file() {
                 packages.push("ovmf");
             }
-            if self.fs == FileSystem::Apfs {
-                if formatter().is_none() {
-                    packages.push("apfsprogs");
-                }
-                if env::var("NEOOS_APFS_MOUNT").as_deref() != Ok("1") && !installed("tar") {
-                    packages.push("tar");
-                }
+            if self.fs == FileSystem::Apfs && formatter().is_none() {
+                packages.push("apfsprogs");
             }
         }
         let sfs = self.fs == FileSystem::Sfs && !installed("rcore-fs-fuse");

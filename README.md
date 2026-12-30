@@ -1,8 +1,8 @@
 # NeoOS
 
 NeoOS is an educational x86-64 operating system written in Rust. It boots
-through UEFI in QEMU and runs BusyBox and small Linux programs using a
-subset of the Linux system call ABI.
+through UEFI in QEMU and runs Bash, BusyBox and a selection of
+[Alpine Linux programs](doc/alpine.md) using a subset of the Linux syscall ABI.
 
 The kernel supports multicore scheduling, demand paging, signals, pipes and
 terminal job control. Its filesystem layer uses [rCore FS](https://github.com/rcore-os/rcore-fs)
@@ -37,7 +37,7 @@ df -h /
 yes | head -n 3
 ```
 
-The embedded [init](init/main.rs) runs `/etc/init.d/rcS` once per boot if
+The embedded [init](userspace/init/main.rs) runs `/etc/init.d/rcS` once per boot if
 present, then prompts for a username and password. As PID 1, it adopts
 orphaned processes and reaps exited children. Type `exit` or press Ctrl+D
 in the top-level shell to log out and return to the login prompt.
@@ -49,6 +49,8 @@ in the top-level shell to log out and return to the login prompt.
 To log in as the unprivileged user, run `passwd neo` as root and log out.
 See [passwords and sudo](doc/development.md#enable-sudo-and-su) to grant
 administrative access to `neo`.
+New images also start [Dropbear SSH](doc/development.md#ssh-with-dropbear)
+when a local build is available.
 
 ## Development
 
@@ -74,9 +76,12 @@ Follow the boot path from the [UEFI loader](boot/src/main.rs) through the
 The [system call dispatcher](kernel/src/syscall/mod.rs) connects user programs
 to [processes](kernel/src/process/), [filesystems](kernel/src/fs/) and
 [networking](kernel/src/net/).
+The [Rust userspace](userspace/) includes PID 1, the shared syscall interface
+and the console login, sudo, su and passwd implementations.
 
 See the [development guide](doc/development.md) for disk formats, networking,
-debugging and tests. The [sample programs](sample_programs/README.md) include
+debugging and tests. The [procfs guide](doc/procfs.md) describes process and
+system information. The [sample programs](sample_programs/README.md) include
 guest regression tests. The [kernel notes](doc/zh/src/SUMMARY.md) are in Chinese.
 
 Hiroki Chen and [contributors](https://github.com/hiroki-chen/NeoOS/graphs/contributors)

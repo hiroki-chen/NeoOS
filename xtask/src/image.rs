@@ -10,6 +10,7 @@ impl Options {
             "proc",
             "sys",
             "etc/init.d",
+            "usr/share/git-core/templates",
             "usr/local/nginx/conf",
             "usr/local/nginx/logs",
         ] {
@@ -23,12 +24,20 @@ impl Options {
                     .arg(root),
             )?;
         }
+        self.alpine(root)?;
+        self.dropbear(root)?;
         self.copy(
             self.work.join("nginx.conf"),
             root.join("usr/local/nginx/conf/nginx.conf"),
         )?;
         if !self.dry {
             fs::write(root.join("usr/local/nginx/logs/error.log"), "")?;
+            // Dropbear supplies a minimal PATH. Login shells should see the
+            // same tools over SSH and on the local console.
+            fs::write(
+                root.join("etc/profile"),
+                "export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin\n",
+            )?;
             if let Some(dns) = self.resolver() {
                 fs::write(root.join("etc/resolv.conf"), format!("nameserver {dns}\n"))?;
             }
@@ -42,6 +51,34 @@ impl Options {
             )?;
         }
         Ok(())
+    }
+
+    // Only package guest executables. Never copy a build directory or host keys.
+    fn dropbear(&self, root: &Path) -> Result {
+        let source = match std::env::var_os("NEOOS_DROPBEAR_DIR") {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None if Path::new("build/dropbear/dropbear").is_file() => "build/dropbear".into(),
+            None => return Ok(()),
+        };
+        self.mkdir(root.join("usr/sbin"))?;
+        for (name, directory) in [
+            ("dropbear", "usr/sbin"),
+            ("dropbearkey", "usr/bin"),
+            ("dbclient", "usr/bin"),
+            ("scp", "usr/bin"),
+        ] {
+            let executable = source.join(name);
+            if matches!(name, "dbclient" | "scp") && !executable.is_file() {
+                continue;
+            }
+            let dest = root.join(directory).join(name);
+            self.copy(executable, &dest)?;
+            if !self.dry {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dest, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        self.copy("userspace/init/dropbear.sh", root.join("etc/init.d/rcS"))
     }
 
     fn apfs_image(&self, stage: &Path, root: &Path, raw: &Path) -> Result {

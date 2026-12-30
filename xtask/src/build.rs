@@ -145,12 +145,6 @@ impl Options {
                     .arg(bin.join(name)),
             )?;
         }
-        if !MAC {
-            self.copy(
-                setting("MUSL_LIBC", "/usr/lib/x86_64-linux-musl/libc.so"),
-                lib.join("ld-musl-x86_64.so.1"),
-            )?;
-        }
         let target = self.sample_target();
         self.run(
             self.compile("sample_programs/rust", "build", &target)
