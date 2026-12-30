@@ -681,7 +681,9 @@ async fn do_handle_syscall(
             .await
         }
         SYS_CLOCK_GETTIME => sys_clock_gettime(thread, ctx, syscall_registers),
-        SYS_PRLIMIT64 => sys_prlimit64(thread, ctx, syscall_registers),
+        SYS_GETRLIMIT | SYS_SETRLIMIT | SYS_PRLIMIT64 => {
+            sys_rlimit(thread, syscall_number, syscall_registers)
+        }
 
         SYS_SOCKET => sys_socket(thread, ctx, syscall_registers),
         SYS_ACCEPT => sys_accept(thread, ctx, syscall_registers).await,

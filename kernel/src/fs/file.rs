@@ -682,14 +682,14 @@ pub fn do_dup(thread: &Arc<Thread>, oldfd: u64, newfd: u64, flags: Option<u64>) 
     if oldfd == newfd {
         return Ok(oldfd as _);
     }
-    let mut file_clone = source.dup(flags.unwrap_or_default())?;
-    if let FileObject::Socket(s) = &mut file_clone {
-        s.set_fd(newfd);
+    if newfd >= proc.limits.nofile() {
+        return Err(Errno::EBADF);
     }
+    let file_clone = source.dup(flags.unwrap_or_default())?;
     if proc.fd_exists(newfd) {
         proc.remove_file(newfd)?;
     }
-    proc.opened_files.insert(newfd, file_clone);
+    proc.install_fd(newfd, file_clone);
 
     Ok(newfd as _)
 }

@@ -314,6 +314,10 @@ pub fn sys_openat(
     }
     let options = oflags.to_open_options();
 
+    // Fail before creating or truncating a file if the table is full.
+    if proc.opened_files.len() as u64 >= proc.limits.nofile() {
+        proc.free_fds(0).next().ok_or(Errno::EMFILE)?;
+    }
     let create = oflags.contains(Oflags::O_CREATE);
     let exclusive = create && oflags.contains(Oflags::EXCLUSIVE);
     let follow = !exclusive && !oflags.contains(Oflags::NOFOLLOW);
@@ -446,7 +450,7 @@ pub(super) fn pair_fds(
     thread: &Thread,
     addr: u64,
 ) -> KResult<[u64; 2]> {
-    let mut free = (0..=i32::MAX as u64).filter(|fd| !proc.fd_exists(*fd));
+    let mut free = proc.free_fds(0);
     let fds = [
         free.next().ok_or(Errno::EMFILE)?,
         free.next().ok_or(Errno::EMFILE)?,
@@ -481,7 +485,7 @@ pub fn sys_pipe(thread: &Thread, addr: u64, flags: u64) -> KResult<usize> {
             mode,
             FileType::PIPE,
         );
-        proc.opened_files.insert(fd, FileObject::File(file));
+        proc.install_fd(fd, FileObject::File(file));
     }
     Ok(0)
 }
@@ -1703,14 +1707,12 @@ pub fn sys_fnctl(
         FcntlCommand::from(cmd),
         FcntlCommand::FDupfd | FcntlCommand::FDupfdCloexec
     ) {
-        let mut copy = proc.get_fd_ref(fd)?.dup(u64::from(cmd != 0))?;
-        let new_fd = (arg..=i32::MAX as u64)
-            .find(|n| !proc.fd_exists(*n))
-            .ok_or(Errno::EINVAL)?;
-        if let FileObject::Socket(s) = &mut copy {
-            s.set_fd(new_fd);
+        let copy = proc.get_fd_ref(fd)?.dup(u64::from(cmd != 0))?;
+        if arg >= proc.limits.nofile() {
+            return Err(Errno::EINVAL);
         }
-        proc.opened_files.insert(new_fd, copy);
+        let new_fd = proc.free_fds(arg).next().ok_or(Errno::EMFILE)?;
+        proc.install_fd(new_fd, copy);
         return Ok(new_fd as usize);
     }
     proc.get_fd(fd)?.fcntl(thread, fd, cmd, arg)

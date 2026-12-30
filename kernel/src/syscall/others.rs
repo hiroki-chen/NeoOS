@@ -336,20 +336,57 @@ pub async fn sys_reboot(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResu
     Err(Errno::EIO)
 }
 
-/// The Linux-specific prlimit() system call combines and extends the functionality of setrlimit() and getrlimit().
-/// It can be used to both set and get the resource limits of an arbitrary process.
-pub fn sys_prlimit64(
-    thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<usize> {
-    let pid = syscall_registers[0];
-    let resource = syscall_registers[1];
-    let new_limit = syscall_registers[2];
-    let old_limit = syscall_registers[3];
+/// All three x86-64 entry points use two unsigned 64-bit words, with no padding.
+pub fn sys_rlimit(thread: &Thread, syscall: u64, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    use crate::process::{credentials::Ids, thread::THREAD_TABLE, KERNEL_PROCESS_LIST};
 
-    // TODO: Implement me!
-
+    let (pid, resource, input, output) = match syscall {
+        super::SYS_GETRLIMIT if args[1] != 0 => (0, args[0], 0, args[1]),
+        super::SYS_SETRLIMIT if args[1] != 0 => (0, args[0], args[1], 0),
+        super::SYS_PRLIMIT64 => (args[0] as u32 as u64, args[1], args[2], args[3]),
+        _ => return Err(Errno::EFAULT),
+    };
+    // Copy input before writing anything. prlimit64 permits aliased buffers
+    // and unaligned addresses. Faults must run outside the VM lock.
+    let new = if input != 0 {
+        let bytes = thread.vm.lock().get_slice::<[u8; 16]>(input, 1)?;
+        let bytes = bytes[0];
+        Some([
+            u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
+            u64::from_ne_bytes(bytes[8..].try_into().unwrap()),
+        ])
+    } else {
+        None
+    };
+    if output != 0 {
+        thread.vm.lock().get_mut_slice::<u8>(output, 16)?;
+    }
+    let target = if pid == 0 || pid == thread.id {
+        thread.parent.clone()
+    } else {
+        let process = KERNEL_PROCESS_LIST.read().get(&pid).cloned();
+        process
+            .or_else(|| THREAD_TABLE.read().get(&pid).map(|t| t.parent.clone()))
+            .ok_or(Errno::ESRCH)?
+    };
+    // Never hold two process locks or copy user memory under a target lock.
+    let caller = thread.parent.lock().creds.clone();
+    let old = {
+        let mut proc = target.lock();
+        if !Arc::ptr_eq(&target, &thread.parent) && !caller.root() {
+            let matches = |ids: Ids, real| [ids.real, ids.effective, ids.saved] == [real; 3];
+            if !matches(proc.creds.uid, caller.uid.real)
+                || !matches(proc.creds.gid, caller.gid.real)
+            {
+                return Err(Errno::EPERM);
+            }
+        }
+        proc.limits
+            .exchange(resource as u32 as usize, new, caller.root())?
+    };
+    if output != 0 {
+        super::write_user_record(thread, output, old)?;
+    }
     Ok(0)
 }
 

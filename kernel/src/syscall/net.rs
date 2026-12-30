@@ -414,11 +414,8 @@ pub fn sys_socketpair(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> K
     );
     let mut process = thread.parent.lock();
     let fds = super::pair_fds(&process, thread, r[3])?;
-    for (mut end, fd) in ends.into_iter().zip(fds) {
-        end.set_fd(fd);
-        process
-            .opened_files
-            .insert(fd, FileObject::Socket(Box::new(end)));
+    for (end, fd) in ends.into_iter().zip(fds) {
+        process.install_fd(fd, FileObject::Socket(Box::new(end)));
     }
     Ok(0)
 }

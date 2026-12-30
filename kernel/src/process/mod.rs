@@ -29,6 +29,7 @@ pub mod event;
 mod init;
 pub(crate) use init::Embedded;
 pub mod ld;
+pub mod limits;
 pub mod scheduler;
 pub mod thread;
 pub mod usage;
@@ -90,6 +91,7 @@ pub struct Process {
     pub cwd: String,
     /// Permission bits masked off when creating files or directories.
     pub umask: u32,
+    pub limits: limits::Limits,
     /// The name.
     pub name: String,
     /// Opened files.
@@ -118,10 +120,8 @@ impl Process {
         self.threads.is_empty()
     }
 
-    fn get_free_fd(&self) -> KResult<u64> {
-        (0..)
-            .find(|i| !self.opened_files.contains_key(i))
-            .ok_or(Errno::EEXIST)
+    pub(crate) fn free_fds(&self, start: u64) -> impl Iterator<Item = u64> + '_ {
+        (start..self.limits.nofile()).filter(|fd| !self.opened_files.contains_key(fd))
     }
 
     pub fn get_fd(&mut self, fd: u64) -> KResult<&mut FileObject> {
@@ -137,13 +137,17 @@ impl Process {
         self.opened_files.contains_key(&fd)
     }
 
-    pub fn add_file(&mut self, mut file: FileObject) -> KResult<u64> {
-        let fd = self.get_free_fd()?;
+    pub fn add_file(&mut self, file: FileObject) -> KResult<u64> {
+        let fd = self.free_fds(0).next().ok_or(Errno::EMFILE)?;
+        self.install_fd(fd, file);
+        Ok(fd)
+    }
+
+    pub(crate) fn install_fd(&mut self, fd: u64, mut file: FileObject) {
         if let FileObject::Socket(socket) = &mut file {
             socket.set_fd(fd);
         }
         self.opened_files.insert(fd, file);
-        Ok(fd)
     }
 
     pub fn stop(&mut self, signo: i32) {

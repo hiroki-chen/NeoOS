@@ -19,6 +19,7 @@ const C_PROGRAMS: &[(&str, &str)] = &[
     ("tests/pty.c", "pty_test"),
     ("tests/ipc.c", "ipc_test"),
     ("tests/usage.c", "usage_test"),
+    ("tests/rlimit.c", "rlimit_test"),
     ("tests/alarm.c", "alarm_test"),
     ("tests/pipe.c", "pipe_test"),
     ("tests/init.c", "init_test"),

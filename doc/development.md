@@ -174,6 +174,21 @@ counters other than CPU time are returned as zero.
 The scheduler delivers `SIGALRM` on expiry and coalesces missed periods.
 The virtual and profiling interval timers are unsupported.
 
+## Process resource limits
+
+`getrlimit`, `setrlimit` and `prlimit64` share 16 soft/hard pairs per
+process. Threads share the table, fork copies it, and exec preserves it.
+Use `ulimit -a` and `ulimit -Ha` to inspect the two sets of values.
+
+`RLIMIT_NOFILE` starts at 1024 soft and 4096 hard. The kernel checks the
+soft limit when allocating descriptors, including pipes, socket pairs and
+duplicates. Lowering it leaves existing descriptors usable. Only root can
+raise a hard limit, and the system ceiling for descriptors is 4096.
+`RLIMIT_STACK` reports the initial 4 MiB stack reservation. The remaining
+resources default to unlimited. Changes to limits other than
+`RLIMIT_NOFILE` are recorded and inherited but do not change allocations
+or trigger signals.
+
 ## Read-copy-update
 
 Use `crate::sync::RcuLock<T>` for small tables that change infrequently.
