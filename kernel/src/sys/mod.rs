@@ -519,6 +519,8 @@ pub enum FcntlCommand {
     /// Duplicate
     FDupfdCloexec = 1030,
     FGetpipeSz = 1032,
+    FGetFileRwHint = 1037,
+    FSetFileRwHint = 1038,
     #[num_enum(default)]
     Unknown,
 }

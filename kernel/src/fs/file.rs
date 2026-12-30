@@ -81,6 +81,8 @@ pub struct FileOption {
     pub flock: Flock,
     /// Offset.
     pub offset: u64,
+    /// Advisory write lifetime for this open file description, shared by dup and fork.
+    pub(crate) write_hint: u64,
 }
 
 /// Seek direction.
@@ -154,6 +156,7 @@ impl File {
                 flock: Flock::NONE,
                 open_option,
                 offset: 0,
+                write_hint: 0,
             })),
             ty,
         }

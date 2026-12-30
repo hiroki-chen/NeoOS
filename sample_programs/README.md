@@ -33,6 +33,11 @@ the default info log level, `/bin/klogctl_test --clear` also clears the
 history, drains the streaming reader, tests signal interruption and
 sets the serial log level to 8.
 
+Run `/bin/write_hint_test` to check file write lifetime hints. It verifies
+sharing across descriptor duplication and fork, independent opens, reset,
+invalid values and unaligned buffers. Hints are advisory and do not change
+allocation or synchronization policy.
+
 Run `/bin/security_test` in the guest to check I/O privileges, fault delivery,
 `getrandom`, the random character devices and ELF `AT_RANDOM`. The test
 expects two child processes to receive SIGSEGV on denied port reads.

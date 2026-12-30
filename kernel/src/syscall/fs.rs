@@ -1800,19 +1800,39 @@ pub fn sys_fnctl(
     let arg = syscall_registers[2];
 
     let mut proc = thread.parent.lock();
-    if matches!(
-        FcntlCommand::from(cmd),
-        FcntlCommand::FDupfd | FcntlCommand::FDupfdCloexec
-    ) {
-        let copy = proc.get_fd_ref(fd)?.dup(u64::from(cmd != 0))?;
-        if arg >= proc.limits.nofile() {
-            return Err(Errno::EINVAL);
+    match FcntlCommand::from(cmd) {
+        FcntlCommand::FDupfd | FcntlCommand::FDupfdCloexec => {
+            let copy = proc.get_fd_ref(fd)?.dup(u64::from(cmd != 0))?;
+            if arg >= proc.limits.nofile() {
+                return Err(Errno::EINVAL);
+            }
+            let new_fd = proc.free_fds(arg).next().ok_or(Errno::EMFILE)?;
+            proc.install_fd(new_fd, copy);
+            Ok(new_fd as usize)
         }
-        let new_fd = proc.free_fds(arg).next().ok_or(Errno::EMFILE)?;
-        proc.install_fd(new_fd, copy);
-        return Ok(new_fd as usize);
+        op @ (FcntlCommand::FGetFileRwHint | FcntlCommand::FSetFileRwHint) => {
+            // Pin the open description before touching a possibly unaligned,
+            // demand-paged uint64_t in userspace. Never hold either lock over a fault.
+            let FileObject::File(file) = proc.get_fd_ref(fd)? else {
+                return Err(Errno::EINVAL);
+            };
+            let options = file.file_option.clone();
+            drop(proc);
+            if op == FcntlCommand::FGetFileRwHint {
+                let hint = options.read().write_hint;
+                return write_user_record(thread, arg, hint);
+            }
+            let src = thread.vm().lock().get_slice::<u8>(arg, 8)?;
+            let hint = u64::from_ne_bytes(src.try_into().unwrap());
+            const RWH_WRITE_LIFE_EXTREME: u64 = 5;
+            if hint > RWH_WRITE_LIFE_EXTREME {
+                return Err(Errno::EINVAL);
+            }
+            options.write().write_hint = hint;
+            Ok(0)
+        }
+        _ => proc.get_fd(fd)?.fcntl(thread, fd, cmd, arg),
     }
-    proc.get_fd(fd)?.fcntl(thread, fd, cmd, arg)
 }
 
 fn do_symlink(
