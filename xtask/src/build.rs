@@ -14,6 +14,7 @@ const C_PROGRAMS: &[(&str, &str)] = &[
     ("tests/tcp.c", "tcp"),
     ("tests/sigint.c", "sigint"),
     ("tests/sysinfo.c", "sysinfo"),
+    ("tests/klogctl.c", "klogctl_test"),
     ("tests/security.c", "security_test"),
     ("tests/credentials.c", "credentials_test"),
     ("tests/pty.c", "pty_test"),

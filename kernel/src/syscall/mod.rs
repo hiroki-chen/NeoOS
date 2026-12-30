@@ -695,6 +695,7 @@ async fn do_handle_syscall(
         }
         SYS_UNAME => sys_uname(thread, ctx, syscall_registers),
         SYS_SYSINFO => sys_sysinfo(thread, syscall_registers[0]),
+        SYS_SYSLOG => sys_syslog(thread, syscall_registers).await,
         SYS_NANOSLEEP => {
             sys_nanosleep(thread, 1, 0, syscall_registers[0], syscall_registers[1]).await
         }

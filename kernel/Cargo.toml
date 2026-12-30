@@ -52,7 +52,6 @@ pci = { git = "https://github.com/hiroki-chen/pci-rs.git" }
 raw-cpuid = "10.6.0"
 rcore-fs = { git = "https://github.com/hiroki-chen/rcore-fs.git" }
 rcore-fs-mountfs = { git = "https://github.com/hiroki-chen/rcore-fs.git" }
-ringbuf = { version = "0.3.2", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.155", optional = true, default-features = false, features = [
   "alloc",
   "derive",

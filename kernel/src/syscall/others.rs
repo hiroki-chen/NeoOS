@@ -5,17 +5,79 @@ use crate::{
     process::scheduler::wait_for_interrupt,
     signal::pending_action,
 };
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::time::Duration;
 
 use crate::{
     arch::interrupt::SYSCALL_REGS_NUM,
     dummy_impl,
     error::{Errno, KResult},
+    logging::{RING_BUFFER, RING_BUF_LEN},
     process::thread::{Thread, ThreadContext},
     sys::{SysInfo, Time, Timespec, Timeval, Timezone, Utsname},
     time::realtime,
 };
+
+/// Linux syslog(2), exposed by libc as klogctl. Boot diagnostics include
+/// kernel addresses and process mappings, so even snapshots require root.
+pub async fn sys_syslog(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    const CLOSE: i32 = 0;
+    const OPEN: i32 = 1;
+    const READ: i32 = 2;
+    const READ_ALL: i32 = 3;
+    const READ_CLEAR: i32 = 4;
+    const CLEAR: i32 = 5;
+    const CONSOLE_OFF: i32 = 6;
+    const CONSOLE_ON: i32 = 7;
+    const CONSOLE_LEVEL: i32 = 8;
+    const SIZE_UNREAD: i32 = 9;
+    const SIZE_BUFFER: i32 = 10;
+
+    if !thread.parent.lock().creds.root() {
+        return Err(Errno::EPERM);
+    }
+    let (action, addr, len) = (args[0] as i32, args[1], args[2] as i32);
+    match action {
+        CLOSE | OPEN => {}
+        READ | READ_ALL | READ_CLEAR => {
+            if addr == 0 || len < 0 {
+                return Err(Errno::EINVAL);
+            }
+            if len == 0 {
+                return Ok(0);
+            }
+            let size = (len as usize).min(RING_BUF_LEN);
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
+            bytes.resize(size, 0);
+            loop {
+                // Validate before consuming. A lazy user page can fault and
+                // log again, so copy only after releasing both locks.
+                let dst = thread.vm().lock().get_mut_slice::<u8>(addr, size)?;
+                let n = if action == READ {
+                    RING_BUFFER.lock().read(&mut bytes)
+                } else {
+                    RING_BUFFER
+                        .lock()
+                        .read_all(&mut bytes, action == READ_CLEAR)
+                };
+                if n != 0 || action != READ {
+                    dst[..n].copy_from_slice(&bytes[..n]);
+                    return Ok(n);
+                }
+                wait_for_interrupt().await;
+            }
+        }
+        CLEAR => RING_BUFFER.lock().clear(),
+        CONSOLE_OFF => RING_BUFFER.lock().console_off(),
+        CONSOLE_ON => RING_BUFFER.lock().console_on(),
+        CONSOLE_LEVEL if (1..=8).contains(&len) => RING_BUFFER.lock().set_level(len as u8),
+        SIZE_UNREAD => return Ok(RING_BUFFER.lock().unread()),
+        SIZE_BUFFER => return Ok(RING_BUF_LEN),
+        _ => return Err(Errno::EINVAL),
+    }
+    Ok(0)
+}
 
 /// Both Linux random sources are ready before the first user process.
 /// GRND_INSECURE is accepted but still gets the same strong bytes.
@@ -283,7 +345,6 @@ pub async fn sys_reboot(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResu
         process::{INIT_PID, KERNEL_PROCESS_LIST},
         signal::{send_signal, SigInfo, Signal},
     };
-    use alloc::vec::Vec;
     let privileged = {
         let p = thread.parent.lock();
         p.process_id == INIT_PID && p.creds.root()

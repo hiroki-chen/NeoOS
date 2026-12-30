@@ -22,6 +22,17 @@ BusyBox `free -h` and `df -h`. The test opens a demand-paged path, reads
 proc files in seven-byte chunks and compares `statfs` with `fstatfs`. It
 also checks `/proc/self/fd` links across close and descriptor reuse.
 
+Run `dmesg` as root to read the latest 64 KiB of kernel messages. Use
+`dmesg -r` to include priority tags. `dmesg -n LEVEL` changes serial
+output while logging continues in memory. The log can contain kernel
+addresses and process mappings, so ordinary users need `sudo dmesg`.
+
+Run `/bin/klogctl_test` as root after a fresh boot to check snapshots,
+argument validation and access controls. On a disposable image with
+the default info log level, `/bin/klogctl_test --clear` also clears the
+history, drains the streaming reader, tests signal interruption and
+sets the serial log level to 8.
+
 Run `/bin/security_test` in the guest to check I/O privileges, fault delivery,
 `getrandom`, the random character devices and ELF `AT_RANDOM`. The test
 expects two child processes to receive SIGSEGV on denied port reads.

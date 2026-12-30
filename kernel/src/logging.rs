@@ -1,65 +1,104 @@
-//! Implement logger instance. This currently only sends output to the serial port!
-//! Framebuffer-based logging is to be implemented.
+//! Kernel diagnostics for the serial console and syslog(2).
+
+mod buffer;
 
 use crate::{
-    arch::io::writefmt,
+    arch::{
+        cpu::{cpu_id, CPU_FREQUENCY},
+        interrupt::timer::monotonic,
+        io::write_serial,
+    },
     error::{Errno, KResult},
     sync::mutex::SpinLockNoInterrupt as Mutex,
     time::SystemTime,
     LOG_LEVEL,
 };
-use alloc::vec::Vec;
-use core::fmt;
-use lazy_static::lazy_static;
+use alloc::string::{String, ToString};
+use buffer::LogBuffer;
+use core::{
+    fmt::{self, Write},
+    time::Duration,
+};
 use log::{Level, LevelFilter, Log, Metadata, Record};
-use ringbuf::HeapRb;
-use spin::RwLock;
 
 pub const BANNER: &str = include_str!("./banner.txt");
 pub const VERSION: Option<&str> = option_env!("CARGO_PKG_VERSION");
 pub const META: &str = include_str!("../meta");
-pub const RING_BUF_LEN: usize = u16::MAX as _;
+pub(crate) const RING_BUF_LEN: usize = 64 * 1024;
+pub(crate) static RING_BUFFER: Mutex<LogBuffer<RING_BUF_LEN>> = Mutex::new(LogBuffer::new());
+// Order concurrent emitters without making readers wait for serial I/O.
+static LOG_LINE: Mutex<String> = Mutex::new(String::new());
 
-lazy_static! {
-    /// Lock the logger instance.
-    static ref LOG_LOCK: Mutex<()> = Mutex::new(());
-    /// The kernel ring buffer for storing the kernel messages after the kernel is successfully booted.
-    /// Useful for the `dmesg` command.
-    pub static ref RING_BUFFER: RwLock<HeapRb<u8>> = RwLock::new(HeapRb::new(RING_BUF_LEN));
-}
-
-/// An instance that logs the information into console created by the kernel.
-/// This logger cannot be directly manipulated. The kernel must use macros provided
-/// by the `log` crate.
 struct EnvLogger;
 
-/// Tells how `log` should print the information througÏh `Logger.`
 impl Log for EnvLogger {
     fn enabled(&self, _metadata: &Metadata) -> bool {
         true
     }
 
-    fn flush(&self) {
-        // print(format_args!("\n"));
-    }
+    fn flush(&self) {}
 
     fn log(&self, record: &Record) {
-        if self.enabled(record.metadata()) {
-            color_print(
-                format_args!(
-                    "{} [{:>5}][#{}] {}\n",
-                    SystemTime::now(),
-                    record.level(),
-                    crate::arch::cpu::cpu_id(),
-                    record.args()
-                ),
-                record.level(),
-            );
-        }
+        let (priority, color) = match record.level() {
+            Level::Error => (3, 31),
+            Level::Warn => (4, 33),
+            Level::Info => (6, 37),
+            Level::Debug => (7, 32),
+            Level::Trace => (7, 36),
+        };
+        emit(
+            priority,
+            &record.args().to_string(),
+            Some((record.level(), color)),
+        );
     }
 }
 
-/// Initializes the envrionment logger.
+// The first boot messages precede TSC calibration. Keep color escapes on
+// the serial port and prefix each raw log line with the syslog priority.
+fn emit(priority: u8, message: &str, style: Option<(Level, u8)>) {
+    let mut line = LOG_LINE.lock();
+    let time = if CPU_FREQUENCY.get().is_some() {
+        monotonic()
+    } else {
+        Duration::ZERO
+    };
+    line.clear();
+    write!(
+        line,
+        "<{}>[{:>5}.{:06}] [#{}] ",
+        priority,
+        time.as_secs(),
+        time.subsec_micros(),
+        cpu_id()
+    )
+    .unwrap();
+    {
+        let mut log = RING_BUFFER.lock();
+        log.append(line.as_bytes(), message);
+        if !log.console_enabled(priority) {
+            return;
+        }
+    }
+    if let Some((level, color)) = style {
+        line.clear();
+        write!(
+            line,
+            "\x1b[{}m{} [{:>5}][#{}] {}\n\x1b[0m",
+            color,
+            SystemTime::now(),
+            level,
+            cpu_id(),
+            message
+        )
+        .unwrap();
+        write_serial(1, line.as_bytes());
+    } else {
+        write_serial(1, message.as_bytes());
+    }
+}
+
+/// Initializes the environment logger.
 ///
 /// The logger relies on the [log](https://crates.io/crates/log) crate for providing all the logging macros.
 pub fn init_env_logger() -> KResult<()> {
@@ -153,25 +192,6 @@ macro_rules! kwarn {
     }};
 }
 
-pub(crate) fn ringbuf_log_raw(data: &[u8]) {
-    use ringbuf::Rb;
-    let mut lock = crate::logging::RING_BUFFER.write();
-    data.iter().for_each(|d| {
-        let _ = lock.push(*d);
-    });
-}
-
-#[macro_export]
-macro_rules! ringbuf_log {
-    ($($arg:tt)*) => {{
-        let data = format_args!($($arg)*).as_str().unwrap().as_bytes();
-        $crate::logging::ringbuf_log_raw(data);
-    }};
-    () => {{
-        $crate::logging::RING_BUFFER.write().push(b'\n');
-    }};
-}
-
 /// From std::print!
 ///
 /// Prints to the standard output, *without* a newline.
@@ -184,40 +204,14 @@ macro_rules! print {
     }};
 }
 
-macro_rules! add_color {
-    ($args: ident, $color: ident) => {{
-        format_args!("\u{1B}[{}m{}\u{1B}[0m", $color, $args)
-    }};
-}
-
 pub(crate) fn print(args: fmt::Arguments) {
-    // Lock and print.
-    let _ = LOG_LOCK.lock();
-    writefmt(args);
-}
-
-pub(crate) fn color_print(args: fmt::Arguments, log_level: Level) {
-    let color = log_level_to_color_code(log_level);
-
-    print(add_color!(args, color));
-}
-
-fn log_level_to_color_code(level: Level) -> u8 {
-    match level {
-        Level::Error => 31,
-        Level::Warn => 33,
-        Level::Info => 37,
-        Level::Debug => 32,
-        Level::Trace => 36,
-    }
+    emit(6, &args.to_string(), None);
 }
 
 /// Prints the kernel banner to the output.
 pub fn print_banner() {
-    let strs = BANNER.split('\n').collect::<Vec<_>>();
-
     println!("=====================================================");
-    for s in strs {
+    for s in BANNER.split('\n') {
         println!("{}", s);
     }
 
