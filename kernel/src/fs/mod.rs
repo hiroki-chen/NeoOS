@@ -141,6 +141,19 @@ fn mount_root(fs: Arc<dyn FileSystem>, kind: &str, writable: bool) -> Arc<dyn IN
             .expect("mount devpts");
         writeln!(table, "devpts /dev/pts devpts rw 0 0").unwrap();
     }
+    if let Some(journal) = &*proc::JOURNAL_FS {
+        root.find(true, "sys")
+            .and_then(|sys| sys.find(false, "neoos"))
+            .and_then(|neoos| neoos.find(false, "apfs-journal"))
+            .expect("APFS journal mount point")
+            .mount(journal.clone())
+            .expect("mount APFS journal statistics");
+        writeln!(
+            table,
+            "apfs-journal /sys/neoos/apfs-journal apfs-journal ro 0 0"
+        )
+        .unwrap();
+    }
     MOUNTS.call_once(|| table);
     root
 }

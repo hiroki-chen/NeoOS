@@ -1013,6 +1013,7 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
         crate::fs::devfs::DEVPTS_ID => (0x1cd1, false),
         crate::fs::proc::PROC_ID => (0x9fa0, true),
         crate::fs::proc::SYS_ID => (0x62656572, true),
+        crate::fs::proc::JOURNAL_ID => (u32::from_le_bytes(*b"NLOG"), true),
         #[cfg(feature = "mount_apfs")]
         _ => (
             u32::from_le_bytes(*crate::fs::apfs::meta::APFS_MAGIC),

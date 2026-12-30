@@ -179,10 +179,37 @@ fn rejects_damaged_data_or_headers() {
 }
 
 #[test]
+fn usage_counts_reserved_sectors_until_checkpoint() {
+    let disk = TestDisk::new();
+    let mut log = disk.open();
+    let empty = log.info();
+    assert_eq!((empty.bsize, empty.frsize), (SECTOR, SECTOR));
+    assert_eq!(empty.blocks * SECTOR, JOURNAL_SIZE - START);
+    assert_eq!(empty.bavail, empty.blocks);
+    // One byte beyond a sector-sized record consumes the next sector too.
+    let data = [42; SECTOR - HEADER + 1];
+    log.append(&disk, Record::new(WRITE, 33, 2, &data).unwrap())
+        .unwrap();
+    let pending = log.info();
+    assert_eq!(pending.bfree, empty.blocks - 2);
+    assert_eq!(pending.bavail, pending.bfree);
+    assert_eq!(disk.0.read().writes, 0);
+    assert_eq!(disk.0.read().flushes, 0);
+    assert_eq!(disk.open().info().bfree, empty.blocks);
+    log.flush(&disk).unwrap();
+    assert_eq!(log.info().bfree, pending.bfree);
+    let mut recovered = disk.open();
+    assert_eq!(recovered.info().bfree, pending.bfree);
+    recovered.checkpointed(&disk, 2).unwrap();
+    assert_eq!(recovered.info().bavail, empty.blocks);
+}
+
+#[test]
 fn full_log_never_wraps() {
     let disk = TestDisk::new();
     let mut log = disk.open();
     log.end = JOURNAL_SIZE;
+    assert_eq!((log.info().bfree, log.info().bavail), (0, 0));
     assert_eq!(
         log.append_sync(&disk, WRITE, 33, 2, b"data"),
         Err(FsError::NoDeviceSpace)
@@ -434,6 +461,8 @@ fn staged_only_batches_require_both_barriers_before_retirement() {
                 .unwrap();
             expected.push(payload);
             assert_eq!(log.phase, Phase::Staged);
+            let info = log.info();
+            assert_eq!((info.blocks - info.bfree) * SECTOR, expected.len() * BATCH);
             assert!(log.pending.is_empty());
             assert!(disk.records().unwrap().is_empty());
             assert!(log.checkpointed(&disk, 2).is_err());
@@ -449,6 +478,7 @@ fn staged_only_batches_require_both_barriers_before_retirement() {
         } else {
             assert_eq!(result, Err(FsError::DeviceError));
             assert_eq!(log.phase, Phase::Failed);
+            assert_eq!(log.info().bavail, 0);
             assert!(log.flush(&disk).is_err());
             assert!(log.checkpointed(&disk, 2).is_err());
         }

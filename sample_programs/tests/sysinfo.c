@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
@@ -37,6 +38,25 @@ static int read_proc(const char *path, char *buf, size_t size) {
   }
   buf[used] = 0;
   CHECK(close(fd) == 0);
+  return 0;
+}
+
+static int check_journal(int mounted) {
+  const char *path = "/sys/neoos/apfs-journal";
+  struct statfs info, by_fd, sys;
+  if (!mounted) {
+    CHECK(statfs(path, &info) == -1 && errno == ENOENT);
+    return 0;
+  }
+  CHECK(statfs(path, &info) == 0 && statfs("/sys", &sys) == 0);
+  CHECK(info.f_type != sys.f_type && (info.f_flags & ST_RDONLY));
+  CHECK(info.f_bsize == 512 && info.f_frsize == 512);
+  CHECK(info.f_blocks == (1UL << 30) / 512 - 2);
+  CHECK(info.f_bavail <= info.f_bfree && info.f_bfree <= info.f_blocks);
+  int fd = open(path, O_RDONLY | O_DIRECTORY);
+  CHECK(fd >= 0 && fstatfs(fd, &by_fd) == 0 && close(fd) == 0);
+  CHECK(by_fd.f_type == info.f_type && by_fd.f_blocks == info.f_blocks);
+  CHECK(by_fd.f_bsize == info.f_bsize && by_fd.f_flags == info.f_flags);
   return 0;
 }
 
@@ -124,10 +144,18 @@ int main(int argc, char **argv) {
   char text[2048];
   CHECK(read_proc(mounts, text, sizeof(text)) == 0);
   CHECK(strstr(text, " / ") && strstr(text, " /proc "));
+  const char *journal = "apfs-journal /sys/neoos/apfs-journal apfs-journal ro 0 0\n";
+  int mounted = strstr(text, journal) != NULL;
+  CHECK(check_journal(mounted) == 0);
   CHECK(read_proc("/proc/self/mounts", text, sizeof(text)) == 0);
   CHECK(strstr(text, " / "));
+  CHECK((strstr(text, journal) != NULL) == mounted);
   CHECK(read_proc("/proc/self/mountinfo", text, sizeof(text)) == 0);
   CHECK(strstr(text, " / /proc ro - proc proc ro\n"));
+  const char *journal_info = " / /sys/neoos/apfs-journal ro - apfs-journal apfs-journal ro\n";
+  CHECK((strstr(text, journal_info) != NULL) == mounted);
+  CHECK(read_proc("/proc/filesystems", text, sizeof(text)) == 0);
+  CHECK((strstr(text, "nodev\tapfs-journal\n") != NULL) == mounted);
   CHECK(read_proc("/proc/uptime", text, sizeof(text)) == 0);
   CHECK(strchr(text, '.') && strchr(text, ' '));
   CHECK(read_proc("/proc/stat", text, sizeof(text)) == 0);

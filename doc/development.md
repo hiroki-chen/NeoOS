@@ -519,6 +519,18 @@ new superblock is durable.
 Metadata sizes reflect the latest checkpoint. APFS has no fixed inode table,
 so `df -i` estimates remaining inodes at one per available block.
 
+On writable APFS images with a redo log, `df -h` also shows `apfs-journal`.
+Use `df -h /sys/neoos/apfs-journal` to inspect just the log. This read-only
+mount reports space in the separate 1 GiB reservation outside the container.
+The two 512-byte commit headers are excluded, leaving 1,048,575 KiB for
+records. Used space includes record headers, sector padding and reservations
+for buffered writes. It measures space the next append cannot reuse.
+
+File `fsync` makes the log durable. A successful native checkpoint recycles
+its records. Try `sync; df -h` to see the result before the next shell prompt.
+If the checkpoint is deferred, records remain in use. A log that requires
+recovery reports zero available space until remount.
+
 ### Measuring pathname lookup
 
 In a release guest, run these commands from the directory containing

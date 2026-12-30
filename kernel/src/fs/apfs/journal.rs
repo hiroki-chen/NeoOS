@@ -8,7 +8,7 @@ use crate::error::{Errno, KResult};
 use crate::{function, kinfo};
 use alloc::{sync::Arc, vec, vec::Vec};
 use crc::{Crc, Table, CRC_32_ISO_HDLC};
-use rcore_fs::vfs::{FileSystem, FileType, FsError, INode, Result as FsResult};
+use rcore_fs::vfs::{FileSystem, FileType, FsError, FsInfo, INode, Result as FsResult};
 
 #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
 #[path = "journal_stats.rs"]
@@ -326,6 +326,22 @@ pub(crate) fn journal_start(dev: &dyn Device, container_end: usize) -> KResult<O
 }
 
 impl Journal {
+    // Count only record sectors. The two header slots can never be used
+    // for records. end includes pending and staged records with padding.
+    fn info(&self) -> FsInfo {
+        let free = (JOURNAL_SIZE - self.end) / SECTOR;
+        FsInfo {
+            bsize: SECTOR,
+            frsize: SECTOR,
+            blocks: (JOURNAL_SIZE - START) / SECTOR,
+            bfree: free,
+            bavail: if self.phase == Phase::Failed { 0 } else { free },
+            files: 0,
+            ffree: 0,
+            namemax: 255,
+        }
+    }
+
     fn open(dev: &dyn Device, container_end: usize, xid: u64) -> KResult<Option<Self>> {
         let Some(start) = journal_start(dev, container_end)? else {
             return Ok(None);
@@ -629,6 +645,11 @@ impl AppleFileSystemInode {
 }
 
 impl AppleFileSystem {
+    /// Snapshot the reservation without flushing the log or scanning the disk.
+    pub fn journal_info(&self) -> Option<FsInfo> {
+        self.journal.read().as_ref().map(Journal::info)
+    }
+
     pub fn recover(&self, container_end: usize) -> KResult<()> {
         if !cfg!(feature = "apfs_write") {
             return Ok(());

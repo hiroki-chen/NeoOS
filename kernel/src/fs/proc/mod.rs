@@ -28,6 +28,16 @@ use super::INODE_COUNT;
 
 pub(crate) const PROC_ID: usize = 2;
 pub(crate) const SYS_ID: usize = 3;
+pub(crate) const JOURNAL_ID: usize = 7;
+
+// Only a successfully recovered, writable APFS root has a journal.
+fn journal_info() -> Option<FsInfo> {
+    #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
+    if let Some(fs) = super::WRITEBACK_FS.get() {
+        return fs.journal_info();
+    }
+    None
+}
 
 fn mounts() -> String {
     super::MOUNTS.get().cloned().unwrap_or_default()
@@ -62,7 +72,9 @@ mod system;
 mod task;
 
 lazy_static! {
-    // Both pseudo-filesystems use the same read-only directory implementation.
+    // Only the mount's presence is fixed at boot. statfs reads live counters.
+    pub(super) static ref JOURNAL_FS: Option<Arc<ProcFileSystem>> =
+        journal_info().map(|_| ProcFileSystem::empty(JOURNAL_ID));
     pub static ref SYS_FS: Arc<ProcFileSystem> = ProcFileSystem::sysfs();
     pub static ref PROC_FS: Arc<ProcFileSystem> = ProcFileSystem::new();
 }
@@ -87,6 +99,9 @@ impl ProcFileSystem {
         let fs = Self::empty(SYS_ID);
         use crate::process::Embedded;
         let neoos = fs.mount_point.child("neoos", None);
+        if JOURNAL_FS.is_some() {
+            neoos.child("apfs-journal", None);
+        }
         for (name, program) in [("sudo", Embedded::Auth), ("launcher", Embedded::Launcher)] {
             neoos
                 .children
@@ -198,6 +213,11 @@ impl FileSystem for ProcFileSystem {
     }
 
     fn info(&self) -> FsInfo {
+        if self.dev == JOURNAL_ID {
+            if let Some(info) = journal_info() {
+                return info;
+            }
+        }
         FsInfo {
             bsize: crate::arch::PAGE_SIZE,
             frsize: crate::arch::PAGE_SIZE,

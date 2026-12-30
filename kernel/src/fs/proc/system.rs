@@ -1,5 +1,5 @@
 //! System-wide statistics. No process locks are taken during path lookup.
-use super::{mounts, String, PROC_ID, SYS_ID};
+use super::{mounts, String, JOURNAL_FS, JOURNAL_ID, PROC_ID, SYS_ID};
 use crate::{
     arch::cpu::{cpuid, CPU_NUM},
     fs::devfs::{DEVICE_ID, DEVPTS_ID},
@@ -110,14 +110,17 @@ pub(super) fn filesystems() -> String {
     #[cfg(feature = "mount_sfs")]
     out.push_str("\tsfs\n");
     out.push_str("nodev\tproc\nnodev\tsysfs\nnodev\tdevfs\nnodev\tdevpts\n");
+    if JOURNAL_FS.is_some() {
+        out.push_str("nodev\tapfs-journal\n");
+    }
     out
 }
 
 pub(super) fn mountinfo() -> String {
-    // Same fixed namespace and order as /proc/mounts. The sole nested
-    // mount is /dev/pts and device IDs agree with stat(2).
+    // Parent mounts precede children in /proc/mounts. Device IDs match stat(2).
     let mut out = String::new();
     let mut dev_id = 1;
+    let mut sys_id = 1;
     for (i, line) in mounts().lines().enumerate() {
         let mut fields = line.split_whitespace();
         let (Some(source), Some(path), Some(fs), Some(mode)) =
@@ -133,7 +136,11 @@ pub(super) fn mountinfo() -> String {
             }
             "devpts" => (dev_id, DEVPTS_ID),
             "proc" => (1, PROC_ID),
-            "sysfs" => (1, SYS_ID),
+            "sysfs" => {
+                sys_id = id;
+                (1, SYS_ID)
+            }
+            "apfs-journal" => (sys_id, JOURNAL_ID),
             _ => (1, 0),
         };
         let _ = writeln!(

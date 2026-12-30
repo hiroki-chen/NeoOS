@@ -50,6 +50,9 @@ counters in fixed-width records such as `stat` are zero.
   one-, five- and fifteen-minute averages also feed `sysinfo(2)`.
 * `mounts` describes the live boot mounts. `filesystems` lists the root
   filesystem selected at build time and the supported pseudo-filesystems.
+  With an active APFS redo log, `/sys/neoos/apfs-journal` is a read-only
+  mount under sysfs. Its `statfs` counters give `df -h` a separate row for
+  the log without exposing log contents.
 * `net/dev` reports network interface counters.
 
 Run `/bin/sysinfo`, `/bin/credentials_test` and `/bin/usage_test` as root
