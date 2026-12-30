@@ -185,6 +185,75 @@ databases apart from adding the sudo group. On a customized disk, create
 the desired accounts yourself. Existing images keep their sample binaries.
 Use a fresh image to get the new `/bin/credentials_test` program.
 
+## TinyCC
+
+On x86-64 Debian or Ubuntu, install `musl-tools`, `musl-dev`, `make`,
+`binutils`, `curl` and `bzip2`. Run the build manually from the repository
+root. Use a new disk name to include the compiler on first boot.
+
+```sh
+tools/build-tcc.sh
+cargo krun --release --disk tcc.img
+```
+
+The script verifies the SHA-256 of the [Debian TinyCC source archive](https://deb.debian.org/debian/pool/main/t/tcc/tcc_0.9.27+git20200814.62c30a4a.orig.tar.bz2),
+builds a static x86-64 compiler with `musl-gcc`, and checks a static hello
+program before publishing `build/tcc/root`. Set `TCC_TARBALL` to a local copy
+of that archive for an offline build. To keep multiple builds, export
+`NEOOS_TCC_DIR` with a fresh directory path before running both commands.
+The image builder copies the prepared installation when present.
+
+In a guest shell, compile the supplied example or rebuild the compiler from
+its source as an ordinary user. Each command writes to the current directory.
+
+```sh
+tcc -static -o hello /usr/src/tcc/examples/ex1.c
+./hello
+tcc -static -o tcc2 -I/usr/src/tcc -DONE_SOURCE=1 -DTCC_MUSL -DTCC_TARGET_X86_64 /usr/src/tcc/tcc.c
+./tcc2 -static -o hello2 /usr/src/tcc/examples/ex1.c
+./hello2
+```
+
+For a parallel build from the same source tree, run these commands in
+your home directory.
+
+```sh
+mkdir tcc-obj && cd tcc-obj
+/usr/src/tcc/configure --cc=tcc --prefix=/usr --config-musl \
+    --extra-ldflags=-static '--sysincludepaths={B}/include:{B}/../../include' \
+    '--libpaths={B}/..' '--crtprefix={B}/..'
+make -j"$(nproc)" tcc
+./tcc -static -o hello /usr/src/tcc/examples/ex1.c && ./hello
+```
+
+GNU Make uses named FIFOs under `/tmp` for its jobserver. The FIFO name and
+permissions persist on disk, while buffered data lasts until the last close.
+NeoOS supports musl's `posix_spawn` clone flags by suspending the caller
+until the child exits or executes a new image. A single-threaded caller
+lends its address space to the child until then. Keep code between
+`vfork` and `execve` or `_exit` minimal, as writes affect the parent.
+Multithreaded callers and ordinary `fork` use a private copy.
+After a successful exec the scheduler can place the independent child
+on an idle CPU. Threads sharing an address space stay on the same CPU.
+
+### Install on an existing disk
+
+For a running [Dropbear guest](#ssh-with-dropbear) with `scp` installed and
+host port 2222 forwarded to SSH, transfer the package from the host.
+
+```sh
+scp -O -P 2222 build/tcc/root.tar.gz neo@127.0.0.1:/home/neo/neoos-tcc.tar.gz
+```
+
+As an authorized sudo user in the guest, extract your trusted build into
+`/usr`. The `-m` flag skips restoring archive timestamps. Root can also run
+the same command without `sudo` at the guest console.
+
+```sh
+sudo tar -xzmf /home/neo/neoos-tcc.tar.gz -C /
+tcc -v
+```
+
 ## Pseudoterminals and local IPC
 
 Opening `/dev/ptmx` allocates a locked slave under `/dev/pts`. Use musl

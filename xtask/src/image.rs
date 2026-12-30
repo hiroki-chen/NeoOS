@@ -26,6 +26,7 @@ impl Options {
         }
         self.alpine(root)?;
         self.dropbear(root)?;
+        self.tcc(root)?;
         self.copy(
             self.work.join("nginx.conf"),
             root.join("usr/local/nginx/conf/nginx.conf"),
@@ -51,6 +52,37 @@ impl Options {
             )?;
         }
         Ok(())
+    }
+
+    // tools/build-tcc.sh publishes this tree only after the static link test.
+    fn tcc(&self, root: &Path) -> Result {
+        let stage = match std::env::var_os("NEOOS_TCC_DIR") {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None if Path::new("build/tcc/root").is_dir() => "build/tcc/root".into(),
+            None => return Ok(()),
+        };
+        for name in [
+            "usr/bin/tcc",
+            "usr/src/tcc/tcc.c",
+            "usr/include/stdio.h",
+            "usr/lib/crt1.o",
+            "usr/lib/libc.a",
+            "usr/lib/tcc/libtcc1.a",
+        ] {
+            if !self.dry && !stage.join(name).is_file() {
+                return Err(format!(
+                    "incomplete TinyCC installation, missing {}",
+                    stage.join(name).display()
+                )
+                .into());
+            }
+        }
+        self.run(
+            Command::new("cp")
+                .arg("-R")
+                .arg(stage.join("usr/."))
+                .arg(root.join("usr")),
+        )
     }
 
     // Only package guest executables. Never copy a build directory or host keys.

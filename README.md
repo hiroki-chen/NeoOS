@@ -51,6 +51,9 @@ See [passwords and sudo](doc/development.md#enable-sudo-and-su) to grant
 administrative access to `neo`.
 New images also start [Dropbear SSH](doc/development.md#ssh-with-dropbear)
 when a local build is available.
+To compile C programs inside NeoOS, run [the TinyCC build script](doc/development.md#tinycc)
+before creating a disk. It includes the static compiler, the musl development
+files and the TinyCC source tree.
 
 ## Development
 
