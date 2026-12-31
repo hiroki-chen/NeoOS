@@ -35,6 +35,17 @@ pub static INODE_CHANGES: crate::sync::mutex::SpinLockNoInterrupt<()> =
 
 /// Updates the time of the inode.
 pub fn update_inode_time(inode: &Arc<dyn INode>, ty: InodeOpType) {
+    #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
+    let apfs = inode
+        .as_any_ref()
+        .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>();
+    #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
+    if matches!(ty, InodeOpType::ACCESS | InodeOpType::MODIFY)
+        && apfs
+            .is_some_and(|node| node.touch_unlinked(ty == InodeOpType::MODIFY, || realtime().ok()))
+    {
+        return;
+    }
     let _guard = INODE_CHANGES.lock();
     // Use the same clock as clock_gettime. Reading seven CMOS registers
     // on every read/write forces fourteen port accesses under KVM.
@@ -43,10 +54,7 @@ pub fn update_inode_time(inode: &Arc<dyn INode>, ty: InodeOpType) {
     };
     #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
     if ty == InodeOpType::ACCESS {
-        if let Some(node) = inode
-            .as_any_ref()
-            .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>()
-        {
+        if let Some(node) = apfs {
             node.access_at(now);
             return;
         }

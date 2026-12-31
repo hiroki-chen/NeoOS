@@ -209,15 +209,11 @@ fn sequential_64k_writes_and_fsync_share_one_durable_publication() {
         .unwrap();
     let expected = pattern(MIB);
     let start = disk.end + 3 * SECTOR;
-    let body = [Io::Log(start, MIB), Io::Log(start + MIB, 17 * SECTOR)];
+    // CREATE and one coalesced WRITE need just two sectors of overhead.
+    let body = [Io::Log(start, MIB), Io::Log(start + MIB, 2 * SECTOR)];
     for (i, chunk) in expected.chunks_exact(CHUNK).enumerate() {
         assert_eq!(file.write_at(i * CHUNK, chunk), Ok(CHUNK));
-        let state = disk.state.lock().unwrap();
-        if i < 15 {
-            assert!(state.io.is_empty());
-        } else {
-            assert_eq!(state.io, body);
-        }
+        assert!(disk.state.lock().unwrap().io.is_empty());
     }
     check_file(&file, &expected);
     assert!(matches!(
@@ -298,31 +294,35 @@ fn unpublished_appends_and_resizes_leave_the_old_file_and_log_cursor() {
             .root_inode()
             .create("data", FileType::File, 0o600)
             .unwrap();
-        let mut expected = pattern(MIB);
-        file.write_at(0, &expected).unwrap();
+        let baseline = pattern(MIB);
+        file.write_at(0, &baseline).unwrap();
         fs.sync().unwrap();
         let before = fs.info();
-        if resize.is_some() {
-            // Leave exactly one sector for the resize, re-writing identical
-            // bytes so that the acknowledged prefix equals the baseline.
-            file.write_at(0, &expected[..MIB - 2 * SECTOR]).unwrap();
-        }
+        let mut expected = baseline.clone();
         {
             let mut state = disk.state.lock().unwrap();
             state.io.clear();
             state.fault = fault;
         }
-        let result = match resize {
-            Some(len) => file.resize(len),
-            // A synchronous direct write must publish before mapping the
-            // triggering data. Buffered publication failures are tested separately.
-            None if fault == Fault::MissingCommit => file
-                .as_any_ref()
+        let result = if fault == Fault::MissingCommit {
+            // Direct writes still publish synchronously before mapping.
+            file.as_any_ref()
                 .downcast_ref::<crate::apfs::AppleFileSystemInode>()
                 .unwrap()
                 .write_direct_at(4083, &vec![0xe4; MIB])
-                .map(|_| ()),
-            None => file.write_at(4083, &vec![0xe4; MIB]).map(|_| ()),
+                .map(|_| ())
+        } else {
+            // Buffered operations succeed in RAM. Errors surface when the
+            // journal actually tries to stage or publish the pages.
+            if let Some(len) = resize {
+                overwrite(&file, &mut expected, 0, &vec![0xd2; MIB - 2 * SECTOR]);
+                file.resize(len).unwrap();
+                expected.resize(len, 0);
+            } else {
+                overwrite(&file, &mut expected, 4083, &vec![0xe4; MIB]);
+            }
+            assert!(disk.state.lock().unwrap().io.is_empty());
+            file.sync_data()
         };
         assert_eq!(
             result,
@@ -333,7 +333,6 @@ fn unpublished_appends_and_resizes_leave_the_old_file_and_log_cursor() {
             })
         );
         check_file(&file, &expected);
-        assert_eq!(fs.info().bfree, before.bfree);
         let first = disk.end + 3 * SECTOR;
         {
             let mut state = disk.state.lock().unwrap();
@@ -345,28 +344,29 @@ fn unpublished_appends_and_resizes_leave_the_old_file_and_log_cursor() {
             state.io.clear();
             state.fault = Fault::None;
         }
-        // Recovery must ignore even a complete frame without a valid header.
         let recovered = disk.mount(true);
-        let file = recovered.root_inode().find("data").unwrap();
-        check_file(&file, &expected);
-        // ENOSPC during staging is unambiguous. The original mount may
-        // also retry immediately with its acknowledged prefix intact.
-        let recovered = if fault == Fault::NoSpace {
+        check_file(&recovered.root_inode().find("data").unwrap(), &baseline);
+        assert_eq!(recovered.info().bavail, before.bavail);
+        // ENOSPC before publication is retryable on the original mount.
+        let writer = if fault == Fault::NoSpace {
             fs
         } else {
+            expected = baseline;
             recovered
         };
-        let file = recovered.root_inode().find("data").unwrap();
+        let file = writer.root_inode().find("data").unwrap();
         overwrite(&file, &mut expected, 19, b"retry");
         file.sync_all().unwrap();
-        let first_len = if fault == Fault::NoSpace { MIB } else { SECTOR };
-        assert_eq!(disk.state.lock().unwrap().io[0], Io::Log(first, first_len));
+        assert!(matches!(disk.state.lock().unwrap().io[0], Io::Log(start, _) if start == first));
         check_file(
             &disk.mount(true).root_inode().find("data").unwrap(),
             &expected,
         );
-        recovered.sync().unwrap();
-        assert_eq!(recovered.info().bavail, before.bavail);
+        writer.sync().unwrap();
+        assert_eq!(
+            writer.info().bavail,
+            before.bavail + MIB / BLOCK - expected.len().div_ceil(BLOCK)
+        );
         check_file(
             &disk.mount(false).root_inode().find("data").unwrap(),
             &expected,

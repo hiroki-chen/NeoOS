@@ -19,7 +19,12 @@ const TIOCSPTLCK: u32 = 0x40045431;
 const TIOCGPTLCK: u32 = 0x80045439;
 const TIOCGPTPEER: u32 = 0x5441;
 const FIONREAD: u32 = 0x541b;
-const TCFLSH: u32 = 0x540b;
+const TIOCOUTQ: u32 = 0x5411;
+const TIOCGLCKTRMIOS: u32 = 0x5456;
+const TIOCPKT: u32 = 0x5420;
+const TIOCGPKT: u32 = 0x80045438;
+const TIOCSETD: u32 = 0x5423;
+const TIOCGETD: u32 = 0x5424;
 const LIMIT: usize = 1024;
 
 pub struct Session {
@@ -110,6 +115,7 @@ pub(super) fn service_hangups() {
 }
 
 pub enum Pty {
+    Controlling,
     Multiplexer,
     Node(Arc<TtyInode>),
     Master(Arc<TtyInode>),
@@ -137,7 +143,7 @@ pub fn open(inode: Arc<dyn INode>, process: &mut Process, noctty: bool) -> KResu
             return Ok(Arc::new(Pty::Master(tty)));
         }
         Some(Pty::Node(tty)) => tty.clone(),
-        _ if inode.as_any_ref().is::<TtyInode>() => {
+        Some(Pty::Controlling) => {
             if process.detached {
                 return Err(Errno::ENXIO);
             }
@@ -182,6 +188,7 @@ impl Drop for Pty {
                 state.slaves -= 1;
                 if state.slaves == 0 {
                     state.flush();
+                    state.set_flow(false, true, false);
                 }
             }
             _ => (),
@@ -297,6 +304,103 @@ impl TtyInode {
                     }
                 }
             }
+            // A PTY write copies directly into the peer's receive queue.
+            // tcdrain (TCSBRK, 1) must not wait for the peer to read it.
+            // There is no physical break signal on a software terminal.
+            TCSBRK | TCSBRKP | TIOCSBRK | TIOCCBRK => return Ok(0),
+            TIOCOUTQ => return put_int(0),
+            TIOCGETD => return put_int(0), // N_TTY
+            TIOCSETD => {
+                return if get_int()? == 0 {
+                    Ok(0)
+                } else {
+                    Err(Errno::EINVAL)
+                }
+            }
+            TIOCPKT if master => {
+                let enabled = get_int()? != 0;
+                let mut state = self.input.lock();
+                if state.packet_mode != enabled {
+                    state.packet_status = 0;
+                }
+                state.packet_mode = enabled;
+                return Ok(0);
+            }
+            TIOCGPKT if master => {
+                let enabled = self.input.lock().packet_mode;
+                return put_int(enabled as i32);
+            }
+            TCXONC => {
+                let mut state = self.input.lock();
+                if state.hung_up {
+                    return Err(Errno::EIO);
+                }
+                match arg {
+                    0 | 1 => state.set_flow(master, true, arg == 0), // TCOOFF / TCOON
+                    2 | 3 => {
+                        // TCIOFF / TCION transmit a configurable character.
+                        let byte = state.termios.c_cc[if arg == 2 { VSTOP } else { VSTART }];
+                        if byte == 0 {
+                            return Ok(0);
+                        }
+                        if master {
+                            if !state.room_for_input() {
+                                return Err(Errno::EAGAIN);
+                            }
+                            state.master_input(byte);
+                            drop(state);
+                            self.deliver();
+                        } else if self.number.is_some() {
+                            if state.output.len() >= MAX_INPUT {
+                                return Err(Errno::EAGAIN);
+                            }
+                            state.output.push_back(byte);
+                        } else {
+                            drop(state);
+                            write_serial(0, &[byte]);
+                        }
+                    }
+                    _ => return Err(Errno::EINVAL),
+                }
+                return Ok(0);
+            }
+            TIOCGLCKTRMIOS => return crate::syscall::write_user_record(thread, arg, [0u8; 36]),
+            TCGETA => {
+                // TCGETA, x86-64 legacy struct termio
+                let t = self.input.lock().termios.clone();
+                let mut bytes = [0u8; 18];
+                for (dst, word) in bytes[..8]
+                    .chunks_exact_mut(2)
+                    .zip([t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag])
+                {
+                    dst.copy_from_slice(&(word as u16).to_ne_bytes());
+                }
+                bytes[8] = t.c_line;
+                bytes[9..17].copy_from_slice(&t.c_cc[..8]);
+                return crate::syscall::write_user_record(thread, arg, bytes);
+            }
+            TCSETA | TCSETAW | TCSETAF => {
+                // TCSETA, TCSETAW, TCSETAF
+                let bytes = thread.vm().lock().get_slice::<[u8; 18]>(arg, 1)?;
+                let b = bytes[0];
+                let mut state = self.input.lock();
+                let mut t = state.termios.clone();
+                for (word, src) in [
+                    &mut t.c_iflag,
+                    &mut t.c_oflag,
+                    &mut t.c_cflag,
+                    &mut t.c_lflag,
+                ]
+                .into_iter()
+                .zip(b[..8].chunks_exact(2))
+                {
+                    *word = (*word & !0xffff) | u16::from_ne_bytes(src.try_into().unwrap()) as u32;
+                }
+                t.c_line = b[8];
+                t.c_cc[..8].copy_from_slice(&b[9..17]);
+                state.configure(t, cmd == TCSETAF);
+                return Ok(0);
+            }
             FIONREAD => {
                 let count = {
                     let state = self.input.lock();
@@ -313,11 +417,17 @@ impl TtyInode {
                     return Err(Errno::EINVAL);
                 }
                 let mut state = self.input.lock();
-                if arg != 1 {
+                if arg != u64::from(!master) {
                     state.flush();
+                    if state.packet_mode {
+                        state.packet_status |= 1;
+                    }
                 }
-                if arg != 0 {
+                if arg != u64::from(master) {
                     state.output.clear();
+                    if state.packet_mode {
+                        state.packet_status |= 2;
+                    }
                 }
                 return Ok(0);
             }
@@ -339,7 +449,7 @@ impl Pty {
         match self {
             Self::Master(tty) => (tty, true),
             Self::Slave(tty) | Self::Node(tty) => (tty, false),
-            Self::Multiplexer => unreachable!("unopened ptmx"),
+            Self::Controlling | Self::Multiplexer => unreachable!("unopened terminal alias"),
         }
     }
 
@@ -364,12 +474,22 @@ impl Pty {
         loop {
             {
                 let mut state = tty.input.lock();
+                if state.packet_mode && state.packet_status != 0 {
+                    let status = core::mem::take(&mut state.packet_status);
+                    drop(state);
+                    buf[0] = status;
+                    return Ok(1);
+                }
                 if !state.output.is_empty() {
-                    let n = buf.len().min(state.output.len()).min(4096);
+                    let prefix = usize::from(state.packet_mode);
+                    let n = (buf.len() - prefix).min(state.output.len()).min(4096);
                     let data: Vec<_> = state.output.drain(..n).collect();
                     drop(state);
-                    buf[..n].copy_from_slice(&data);
-                    return Ok(n);
+                    if prefix != 0 {
+                        buf[0] = 0;
+                    }
+                    buf[prefix..prefix + n].copy_from_slice(&data);
+                    return Ok(n + prefix);
                 }
                 if state.opened && state.slaves == 0 {
                     return Err(Errno::EIO);
@@ -400,13 +520,14 @@ impl Pty {
                     return Err(Errno::EIO);
                 }
                 for &ch in &chunk {
+                    if state.stopped(master) {
+                        break;
+                    }
                     if master {
                         if !state.room_for_input() {
                             break;
                         }
-                        state.receive(ch);
-                        let Input { output, echo, .. } = &mut *state;
-                        output.extend(echo.drain(..).take(MAX_INPUT - output.len()));
+                        state.master_input(ch);
                     } else {
                         let cr = ch == b'\n' && state.termios.crlf();
                         if state.output.len() + 1 + cr as usize > MAX_INPUT {
@@ -435,6 +556,12 @@ impl Pty {
 }
 
 impl Input {
+    fn master_input(&mut self, ch: u8) {
+        self.receive(ch);
+        self.output
+            .extend(self.echo.drain(..).take(MAX_INPUT - self.output.len()));
+    }
+
     fn room_for_input(&self) -> bool {
         self.bytes.len() + self.records.len() < MAX_INPUT
             && (!self.modes().contains(LocalModes::ECHO) || self.output.len() + 2 <= MAX_INPUT)
@@ -456,14 +583,14 @@ impl INode for Pty {
         let state = tty.input.lock();
         Ok(if master {
             PollStatus {
-                read: !state.output.is_empty(),
-                write: state.room_for_input(),
+                read: !state.output.is_empty() || state.packet_status != 0,
+                write: !state.stopped(true) && state.room_for_input(),
                 error: false,
             }
         } else {
             PollStatus {
                 read: state.hung_up || state.readable(),
-                write: state.output.len() < MAX_INPUT,
+                write: !state.stopped(false) && state.output.len() < MAX_INPUT,
                 error: state.hung_up,
             }
         })
@@ -471,7 +598,13 @@ impl INode for Pty {
     fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
         let mut meta = TTY.metadata()?;
         match self {
+            Self::Controlling => {
+                meta.mode = 0o666;
+                meta.inode = *TTY_INODE;
+                meta.rdev = make_rdev(5, 0);
+            }
             Self::Multiplexer | Self::Master(_) => {
+                meta.mode = 0o666;
                 meta.inode = *PTMX_INODE;
                 meta.rdev = make_rdev(5, 2);
             }

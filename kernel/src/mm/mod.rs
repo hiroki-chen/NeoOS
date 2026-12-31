@@ -5,14 +5,15 @@
 //! space are called frames. Each page can be individually mapped to a frame, which makes it possible
 //! to split larger memory regions across non-continuous physical frames.
 
+mod areas;
 pub mod callback;
 pub(crate) mod writeback;
 
 use alloc::{
+    borrow::Cow,
     boxed::Box,
     string::{String, ToString},
     sync::Arc,
-    vec::Vec,
 };
 use bitflags::bitflags;
 use core::{future::Future, ops::Range, pin::Pin};
@@ -25,16 +26,15 @@ use crate::{
         PAGE_SIZE,
     },
     error::{Errno, KResult},
-    memory::{page_frame_number, KernelFrameAllocator},
+    memory::page_frame_number,
     process::thread::{Thread, CURRENT_THREAD_PER_CPU},
     sync::mutex::SpinLockNoInterrupt as Mutex,
     sys::Prot,
     utils::ptr::Ptr,
 };
 
-use callback::ArenaCallback;
-
-use self::callback::DummyArenaCallback;
+use areas::Areas;
+use callback::{Backing, DummyArenaCallback};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ArenaFlags {
@@ -208,34 +208,30 @@ pub struct Arena {
     /// Memory flags.
     pub flags: ArenaFlags,
     /// The memory write / read callback. This backend implements all the page table interfaces.
-    pub callback: Box<dyn ArenaCallback>,
+    pub backing: Backing,
     /// The type of this region.
     pub ty: ArenaType,
     /// The name.
-    pub name: String,
+    pub name: Cow<'static, str>,
 }
 
 impl Arena {
-    /// Returns true if a given address is within this area.
-    #[inline]
-    pub fn contains_addr(&self, addr: u64) -> bool {
-        self.range.contains(&addr)
+    fn can_join(&self, right: &Self) -> bool {
+        self.range.end == right.range.start
+            && self.ty == right.ty
+            && self.flags == right.flags
+            && self.name == right.name
+            && self.backing.can_join(&right.backing, self.range.end)
     }
 
-    /// Returns true if a given range is within this arena.
-    #[inline]
-    pub fn subset_of(&self, other: Range<u64>) -> bool {
-        let self_start = page!(self.range.start).start_address();
-        let self_end = page!(self.range.end).start_address();
-        let other_start = page!(other.start).start_address();
-        let other_end = page!(other.end).start_address();
-
-        self_start <= other_start && self_end >= other_end
+    fn append(&mut self, right: &Self) {
+        self.backing.append(&right.backing);
+        self.range.end = right.range.end;
     }
 
     /// Maps itself into `page_table`.
     pub fn map(&self, page_table: &mut dyn PageTableBehaviors) -> KResult<()> {
-        if self.callback.sparse() {
+        if self.backing.callback().sparse() {
             return Ok(());
         }
         for page in Page::<Size4KiB>::range_inclusive(
@@ -243,49 +239,27 @@ impl Arena {
             page!(self.range.end.saturating_sub(1)),
         ) {
             // Invoke callback and let it do something for us.
-            self.callback
+            self.backing
+                .callback()
                 .map(page_table, page.start_address(), &self.flags);
         }
 
         Ok(())
     }
 
-    /// Unmaps itself.
-    pub fn unmap(&self, page_table: &mut dyn PageTableBehaviors) -> KResult<()> {
+    fn unmap_range(&self, page_table: &mut dyn PageTableBehaviors, range: Range<u64>) {
         if self.ty == ArenaType::Reserved {
-            return Ok(());
+            return;
         }
-        if let Some(shared) = self.callback.shared_anon() {
-            shared.unmap(page_table, self.range.clone());
-            return Ok(());
+        if let Some(shared) = self.backing.callback().shared_anon() {
+            shared.unmap(page_table, range);
+            return;
         }
-        // if !is_page_aligned(self.range.start) {
-        //     kerror!("map(): arena not aligned to 4 KB.");
-        //     return Err(Errno::EINVAL);
-        // }
-        // if !is_page_aligned(self.range.end.checked_sub(self.range.start).unwrap_or(1)) {
-        //     kerror!("map(): corrupted arena size");
-        //     return Err(Errno::EINVAL);
-        // }
-
-        for page in Page::<Size4KiB>::range_inclusive(
-            page!(self.range.start),
-            page!(self.range.end.saturating_sub(1)),
-        ) {
-            self.callback.unmap(page_table, page.start_address());
+        for addr in range.step_by(PAGE_SIZE) {
+            self.backing
+                .callback()
+                .unmap(page_table, x86_64::VirtAddr::new(addr));
         }
-
-        Ok(())
-    }
-
-    /// Returns true if this arena overlaps with [start, end].
-    pub fn overlap_with(&self, range: &Range<u64>) -> bool {
-        let self_start = page!(self.range.start).start_address().as_u64();
-        let self_end = page!(self.range.end).start_address().as_u64();
-        let other_start = page!(range.start).start_address().as_u64();
-        let other_end = page!(range.end).start_address().as_u64();
-
-        !(self_end <= other_start || self_start >= other_end)
     }
 }
 
@@ -295,8 +269,7 @@ pub struct MemoryManager<P>
 where
     P: PageTableBehaviors + PageTableMoreBehaviors,
 {
-    /// The free chunk list in Linux.
-    arena: Vec<Arena>,
+    arena: Areas,
     page_table: P,
     /// The heap ending point.
     heap_end: Option<u64>,
@@ -317,7 +290,7 @@ where
 {
     pub fn new(empty_page_table: bool) -> Self {
         Self {
-            arena: Vec::new(),
+            arena: Areas::default(),
             page_table: if empty_page_table {
                 P::empty()
             } else {
@@ -341,7 +314,7 @@ where
             } else if arena.flags.writable {
                 usage.data += pages;
             }
-            let file_backed = arena.callback.file_backed();
+            let file_backed = arena.backing.callback().file_backed();
             // Inspect present bits without touching demand-paged user data.
             for addr in (start..end).step_by(PAGE_SIZE) {
                 if self
@@ -363,9 +336,9 @@ where
         for arena in self.arena.iter().filter(|a| a.ty != ArenaType::Reserved) {
             let start = page_frame_number(arena.range.start);
             let end = arena.range.end.next_multiple_of(PAGE_SIZE as u64);
-            let (offset, dev, ino) = arena.callback.mapping(start);
-            let sharing = if arena.callback.shared_file().is_some()
-                || arena.callback.shared_anon().is_some()
+            let (offset, dev, ino) = arena.backing.callback().mapping(start);
+            let sharing = if arena.backing.callback().shared_file().is_some()
+                || arena.backing.callback().shared_anon().is_some()
             {
                 's'
             } else {
@@ -388,7 +361,10 @@ where
     /// To prevent this region from reading/writing, we insert a dummy arena into that address and change permission
     /// to non-read + non-write + non-execute. Any attempt to access this region would cause error.
     pub fn set_reserved(&mut self) {
-        let end = self.arena.first().unwrap().range.start;
+        let end = self.arena.iter().next().unwrap().range.start;
+        if end == 0 {
+            return;
+        }
         let reserved = Arena {
             range: 0..end,
             flags: ArenaFlags {
@@ -397,12 +373,12 @@ where
                 non_executable: true,
                 mmio: 0x0,
             },
-            callback: Box::new(DummyArenaCallback::<KernelFrameAllocator>::new()),
+            backing: Backing::Reserved(DummyArenaCallback::new()),
             ty: ArenaType::Reserved,
             name: "".into(),
         };
 
-        self.arena.insert(0, reserved);
+        self.arena.insert(reserved, |_| {});
     }
 
     #[inline]
@@ -446,56 +422,46 @@ where
             .map_or(base, |arena| base.max(arena.range.end))
     }
 
-    /// Split on page boundaries without remapping the pages. File callbacks
-    /// retain the original base and offset for lazy faults on any fragment.
-    fn split_at(&mut self, addr: u64) {
-        if let Some(i) = self
-            .arena
-            .iter()
-            .position(|a| a.range.start < addr && addr < a.range.end)
-        {
-            let mut tail = self.arena[i].clone();
-            tail.range.start = addr;
-            self.arena[i].range.end = addr;
-            self.arena.insert(i + 1, tail);
-        }
-    }
-
-    /// The dynamic linker protects just the RELRO pages after relocation.
-    /// Changing the entire data segment would also freeze writable globals
-    /// in children that rebuild their page tables at fork.
+    /// Validate the entire request before changing any permissions. The
+    /// dynamic linker may protect just the RELRO pages of a larger segment.
     pub fn protect(&mut self, range: Range<u64>, flags: ArenaFlags) -> KResult<()> {
         if range.is_empty() {
             return Ok(());
         }
         let mut cursor = range.start;
-        for a in &self.arena {
-            if a.range.contains(&cursor) && a.ty != ArenaType::Reserved {
-                if flags.writable
-                    && a.callback
-                        .shared_file()
-                        .is_some_and(|file| file.mode == callback::FileMapMode::SharedReadOnly)
-                {
-                    return Err(Errno::EACCES);
-                }
-                cursor = a.range.end.min(range.end);
-                if cursor == range.end {
-                    break;
-                }
+        let mut changed = false;
+        for area in self.arena.overlapping(range.clone()) {
+            if area.range.start > cursor || area.ty == ArenaType::Reserved {
+                return Err(Errno::ENOMEM);
             }
+            if flags.writable
+                && area
+                    .backing
+                    .callback()
+                    .shared_file()
+                    .is_some_and(|file| file.mode == callback::FileMapMode::SharedReadOnly)
+            {
+                return Err(Errno::EACCES);
+            }
+            changed |= area.flags != flags;
+            cursor = area.range.end;
         }
-        if cursor != range.end {
+        if cursor < range.end {
             return Err(Errno::ENOMEM);
         }
-        self.split_at(range.start);
-        self.split_at(range.end);
-        for a in &mut self.arena {
-            if !range.contains(&a.range.start) {
+        if !changed {
+            return Ok(());
+        }
+
+        for area in self.arena.overlapping(range.clone()) {
+            if area.flags == flags {
                 continue;
             }
-            let sparse = a.callback.sparse();
-            for addr in a.range.clone().step_by(PAGE_SIZE) {
-                let entry = match self.page_table.get_entry(page!(addr).start_address()) {
+            let sparse = area.backing.callback().sparse();
+            let start = area.range.start.max(range.start);
+            let end = area.range.end.min(range.end);
+            for addr in (start..end).step_by(PAGE_SIZE) {
+                let entry = match self.page_table.get_entry(x86_64::VirtAddr::new(addr)) {
                     // Future faults will pick up the new arena flags.
                     Ok(e) if sparse && !e.present() => continue,
                     Err(_) if sparse => continue,
@@ -507,129 +473,76 @@ where
                 entry.set_user(flags.user_accessible);
                 entry.update();
             }
-            a.flags = flags.clone();
         }
+        self.arena.protect(range, flags);
         Ok(())
     }
 
-    /// Removes the memory region from the process manager (used to, e.g., map another address), if the address is valid;
-    /// otherwise, we return [`Errno::EINVAL`].
     pub fn remove_addr(&mut self, addr: u64, len: usize) -> KResult<()> {
-        let range = addr..addr + len as u64;
+        let end = addr.checked_add(len as u64).ok_or(Errno::EINVAL)?;
+        self.arena.remove(addr..end, |area, span| {
+            area.unmap_range(&mut self.page_table, span)
+        });
+        Ok(())
+    }
 
-        let mut i = 0usize;
-        while i < self.arena.len() {
-            if self.arena[i].overlap_with(&range) {
-                // This range is completely a sub-interval of the requested one.
-                if self.arena[i].range.start >= range.start && self.arena[i].range.end <= range.end
-                {
-                    let cur_arena = self.arena.remove(i);
-                    cur_arena.unmap(&mut self.page_table)?;
-
-                    // Adjust the iterator.
-                    i = i.wrapping_sub(1);
-                } else if self.arena[i].range.start < range.end
-                    && self.arena[i].range.start >= range.start
-                {
-                    // Overlap:
-                    // [          ]          <- requested (range)
-                    //    [         ]        <- cur_arena
-                    // Removed:
-                    //    [      ]           <- cur_arena.range.start, range.end
-                    // Remaining:
-                    //           [  ]        <- range.end, cur_arena.range.end
-                    // Remove the intersecting part, and insert the remaining area back to the managed memory region.
-                    let cur_arena = self.arena.remove(i);
-                    let should_remove = Arena {
-                        range: cur_arena.range.start..range.end,
-                        flags: cur_arena.flags.clone(),
-                        callback: cur_arena.callback.clone_as_box(),
-                        ty: cur_arena.ty,
-                        name: cur_arena.name.clone(),
-                    };
-                    should_remove.unmap(&mut self.page_table)?;
-                    let remaining = Arena {
-                        range: range.end..cur_arena.range.end,
-                        flags: cur_arena.flags.clone(),
-                        callback: cur_arena.callback.clone_as_box(),
-                        ty: cur_arena.ty,
-                        name: cur_arena.name.clone(),
-                    };
-                    self.arena.insert(i, remaining);
-                } else if self.arena[i].range.end <= range.end
-                    && self.arena[i].range.end > range.start
-                {
-                    // Overlap:
-                    // [          ]          <- cur_arena
-                    //    [         ]        <- requested (range)
-                    // Removed:
-                    //    [      ]           <- range.start, cur_arena.end
-                    // Remaining:
-                    // [  ]        <- cur_arena.start, range.start
-                    // Remove the intersecting part, and insert the remaining area back to the managed memory region.
-                    let cur_arena = self.arena.remove(i);
-                    let should_remove = Arena {
-                        range: range.start..cur_arena.range.end,
-                        flags: cur_arena.flags.clone(),
-                        callback: cur_arena.callback.clone_as_box(),
-                        ty: cur_arena.ty,
-                        name: cur_arena.name.clone(),
-                    };
-                    should_remove.unmap(&mut self.page_table)?;
-                    let remaining = Arena {
-                        range: cur_arena.range.start..range.start,
-                        flags: cur_arena.flags.clone(),
-                        callback: cur_arena.callback.clone_as_box(),
-                        ty: cur_arena.ty,
-                        name: cur_arena.name.clone(),
-                    };
-                    self.arena.insert(i, remaining);
-                } else {
-                    // Superset.
-                    // [               ]          <- cur_arena
-                    //    [        ]              <- requested (range)
-                    // Removed:
-                    //    [        ]              <- range.start, range.end
-                    // Remaining:
-                    // [  ]         [  ]          <- [cur_arena.start, range.start] + [range.end, cur_arena.end]
-                    let cur_arena = self.arena.remove(i);
-                    let should_remove = Arena {
-                        range: range.start..range.end,
-                        flags: cur_arena.flags.clone(),
-                        callback: cur_arena.callback.clone_as_box(),
-                        ty: cur_arena.ty,
-                        name: cur_arena.name.clone(),
-                    };
-                    should_remove.unmap(&mut self.page_table)?;
-                    let remaining_lhs = Arena {
-                        range: cur_arena.range.start..range.start,
-                        flags: cur_arena.flags.clone(),
-                        callback: cur_arena.callback.clone_as_box(),
-                        ty: cur_arena.ty,
-                        name: cur_arena.name.clone(),
-                    };
-                    let remaining_rhs = Arena {
-                        range: range.end..cur_arena.range.end,
-                        flags: cur_arena.flags.clone(),
-                        callback: cur_arena.callback.clone_as_box(),
-                        ty: cur_arena.ty,
-                        name: cur_arena.name.clone(),
-                    };
-                    self.arena.insert(i, remaining_lhs);
-                    self.arena.insert(i + 1, remaining_rhs);
-                    i += 1;
+    /// Keep the VMAs and their permissions intact. A private anonymous
+    /// page will fault back in as zeroes, even after a fork or mprotect.
+    pub fn advise(&mut self, range: Range<u64>, advice: i32) -> KResult<()> {
+        const MADV_DONTNEED: i32 = 4;
+        const MADV_FREE: i32 = 8;
+        let discard = match advice {
+            MADV_DONTNEED | MADV_FREE => true,
+            // Access patterns, huge pages, core dumps and cold-page hints.
+            0..=3 | 14..=17 | 20 => false,
+            _ => return Err(Errno::EINVAL),
+        };
+        let mut cursor = range.start;
+        let mut hole = false;
+        for area in self.arena.overlapping(range.clone()) {
+            if area.ty == ArenaType::Reserved {
+                continue;
+            }
+            let start = area.range.start.max(range.start);
+            let end = area.range.end.min(range.end);
+            hole |= cursor != start;
+            cursor = end;
+            if !discard {
+                continue;
+            }
+            let callback = area.backing.callback();
+            let shared = callback.shared_anon().is_some();
+            // MADV_FREE permits immediate reclamation of private anonymous pages.
+            if advice == MADV_FREE && (shared || callback.file_backed()) {
+                return Err(Errno::EINVAL);
+            }
+            for addr in (start..end).step_by(PAGE_SIZE) {
+                let page = x86_64::VirtAddr::new(addr);
+                let table = &mut self.page_table;
+                match &area.backing {
+                    Backing::Anonymous(_) if shared => {
+                        // Only drop this PTE. The shared object still owns
+                        // the frame and the mapping's reference to it.
+                        if table.get_entry(page).is_ok_and(|e| e.present()) {
+                            table.unmap(page);
+                        }
+                    }
+                    Backing::Anonymous(_) => callback.unmap(table, page),
+                    Backing::File(file) => file.discard_page(table, page)?,
+                    // The initial stack argument pages are eagerly mapped.
+                    Backing::System(_) => table.get_page_slice_mut(page)?.fill(0),
+                    Backing::Reserved(_) => unreachable!(),
                 }
             }
-
-            i = i.wrapping_add(1);
         }
-
+        // Linux still processes the mapped portions on either side of a hole.
+        if hole || cursor != range.end {
+            return Err(Errno::ENOMEM);
+        }
         Ok(())
     }
 
-    /// Validate the whole slice before constructing a Rust reference. Arenas
-    /// are sorted. Advance only across contiguous accessible pages so that
-    /// overlapping page boundaries cannot compensate for a hole elsewhere.
+    /// Validate a contiguous sequence of accessible pages, starting at addr.
     fn check_user_slice<T>(&self, addr: u64, count: usize, write: bool) -> KResult<()> {
         let bytes = count
             .checked_mul(core::mem::size_of::<T>())
@@ -641,18 +554,15 @@ where
         }
         let end = addr + bytes as u64;
         let mut cursor = addr;
-        for arena in &self.arena {
-            if page_frame_number(arena.range.start) > cursor {
-                break;
-            }
-            if !arena.flags.user_accessible
+        for arena in self.arena.overlapping(addr..end) {
+            if arena.range.start > cursor
+                || !arena.flags.user_accessible
                 || (write && !arena.flags.writable)
                 || arena.ty == ArenaType::Reserved
             {
-                continue;
+                break;
             }
-            let limit = arena.range.end.next_multiple_of(PAGE_SIZE as u64);
-            cursor = cursor.max(limit);
+            cursor = arena.range.end;
             if cursor >= end {
                 return Ok(());
             }
@@ -700,10 +610,10 @@ where
     }
 
     pub fn do_handle_page_fault(&mut self, addr: u64, access_type: AccessType) -> bool {
-        match self.arena.iter().find(|arena| arena.contains_addr(addr)) {
+        match self.arena.find(addr) {
             Some(arena) => {
                 // Dispatch.
-                arena.callback.do_handle_page_fault(
+                arena.backing.callback().do_handle_page_fault(
                     &mut self.page_table,
                     addr,
                     access_type,
@@ -718,9 +628,9 @@ where
     }
 
     pub fn clear(&mut self) {
-        for arena in self.arena.iter_mut() {
+        for arena in self.arena.iter() {
             kdebug!("clear(): dropping arena {:#x?}", arena.range);
-            arena.unmap(&mut self.page_table).unwrap();
+            arena.unmap_range(&mut self.page_table, arena.range.clone());
         }
 
         self.arena.clear();
@@ -741,7 +651,7 @@ where
             kdebug!("cloning area {item:#x?}");
 
             // Shared anonymous PTEs can be rebuilt lazily in the child.
-            if let Some(shared) = item.callback.shared_anon() {
+            if let Some(shared) = item.backing.callback().shared_anon() {
                 shared.fork(item.range.clone());
                 continue;
             }
@@ -749,7 +659,7 @@ where
             let page_end = page!(item.range.end.saturating_sub(1));
 
             for page in Page::range_inclusive(page_start, page_end) {
-                item.callback.clone_and_map(
+                item.backing.callback().clone_and_map(
                     &mut new_page_table,
                     page_table,
                     page.start_address(),
@@ -765,58 +675,21 @@ where
         }
     }
 
-    /// Returns true if the [addr, addr + size) is not occupied.
+    /// Returns true if [addr, addr + size) is not occupied.
     pub fn is_free(&self, addr: u64, size: usize) -> bool {
-        !self
-            .arena
-            .iter()
-            .any(|item| item.overlap_with(&(addr..addr + size as u64)))
+        addr.checked_add(size as u64)
+            .is_some_and(|end| self.arena.is_free(addr..end))
     }
 
-    /// Returns true if `self.arena` has some memory regions overlapping with `other`.
-    pub fn check_overlap(&self, other: &Arena) -> bool {
+    /// Extend this address space, mapping the new pages before any joins.
+    pub fn add(&mut self, area: Arena) {
+        if area.range.is_empty() {
+            return;
+        }
+        assert!(area.range.start.is_multiple_of(PAGE_SIZE as u64));
+        assert!(area.range.end.is_multiple_of(PAGE_SIZE as u64));
         self.arena
-            .iter()
-            .any(|item| item.overlap_with(&other.range))
-    }
-
-    /// Extends this memory space.
-    pub fn add(&mut self, other: Arena) {
-        kdebug!("add(): adding {:#x?} to vm...", other);
-
-        let start_addr = page_frame_number(other.range.start);
-        let end_addr = page_frame_number(other.range.end + PAGE_SIZE as u64);
-
-        // Performs sanity check: we must ensure that `other` is valid.
-        // Also note that the range is exclusive on the right side.
-        if start_addr > end_addr {
-            panic!(
-              "add(): cannot add this arena into the vm because the memory region is invalid. Address: {:#x} >= {:#x}!",
-              start_addr,
-              end_addr);
-        }
-        if self.check_overlap(&other) {
-            panic!("add(): cannot allocate memory regions that overlap with each other! other is {other:#x?}. self.arenas = {:#x?}", self.arena);
-        }
-
-        self.add_ordered(other);
-    }
-
-    /// Adds to `self.arena` and sort the vector based on their starting addresses (ascending).
-    fn add_ordered(&mut self, other: Arena) {
-        other.map(&mut self.page_table).unwrap();
-
-        // Find the correct index and insert.
-        let index = match self
-            .arena
-            .binary_search_by(|item| item.range.clone().cmp(other.range.clone()))
-        {
-            Ok(index) => index,
-            Err(index) => index,
-        };
-
-        // Insert into the arena.
-        self.arena.insert(index, other);
+            .insert(area, |a| a.map(&mut self.page_table).unwrap());
     }
 
     /// Returns the page table.
@@ -827,10 +700,6 @@ where
     /// Returns the iterator.
     pub fn iter(&self) -> impl Iterator<Item = &Arena> {
         self.arena.iter()
-    }
-
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Arena> {
-        self.arena.iter_mut()
     }
 
     /// Validates the page table.

@@ -11,7 +11,12 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use lazy_static::lazy_static;
 use spin::Once;
 use woke::{waker_ref, Woke};
@@ -33,12 +38,23 @@ type RRTask = (Task, TaskInfo);
 static RUNNABLE: AtomicU64 = AtomicU64::new(0);
 static IDLE: [AtomicBool; MAX_CPU_NUM] = [const { AtomicBool::new(false) }; MAX_CPU_NUM];
 
-/// Offer a newly independent exec image to an idle processor. A successful
-/// claim reserves one slot until the task is queued and the CPU kicked.
+/// Spread independent tasks over idle processors. A short-lived worker
+/// can go back to sleep before its next sibling is forked. Start scanning
+/// after the last claim so that worker's CPU doesn't collect every sibling.
 pub fn claim_idle_cpu() -> Option<usize> {
-    IDLE.iter()
-        .take(*CPU_NUM.get()?)
-        .position(|idle| idle.load(Ordering::Relaxed) && idle.swap(false, Ordering::AcqRel))
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let count = (*CPU_NUM.get()?).min(IDLE.len());
+    if count <= 1 {
+        return None;
+    }
+    // NEXT is only a hint. The atomic swap arbitrates competing claims.
+    let start = NEXT.load(Ordering::Relaxed);
+    let cpu = (start..count).chain(0..start).find(|&cpu| {
+        let idle = &IDLE[cpu];
+        idle.load(Ordering::Relaxed) && idle.swap(false, Ordering::AcqRel)
+    })?;
+    NEXT.store((cpu + 1) % count, Ordering::Relaxed);
+    Some(cpu)
 }
 pub fn runnable() -> u64 {
     RUNNABLE.load(Ordering::Relaxed)
@@ -93,6 +109,16 @@ pub struct Task {
 }
 
 impl Task {
+    /// A sibling on this same CPU is suspended between polls. Drop its
+    /// syscall now, even if an event source still owns a copy of its waker.
+    /// Let the normal queue path retire the empty task and balance RUNNABLE.
+    pub(super) fn cancel_local(&self) {
+        assert_eq!(self.cpu.load(Ordering::Acquire), cpu_id());
+        let old = core::mem::replace(&mut *self.future.lock(), Box::pin(core::future::ready(())));
+        drop(old);
+        self.set_waiting();
+    }
+
     pub fn sleeping(&self) -> bool {
         let state = *self.state.lock();
         matches!(state, ThreadState::SLEEPING)
@@ -134,11 +160,23 @@ impl Woke for Task {
 /// Some additional task information.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TaskInfo {
+    urgent: bool,
     arrival_time: u64,
     burst_time: u64,
     completion_time: u64,
     start_time: u64,
     waiting_time: u64,
+}
+
+impl TaskInfo {
+    /// Give a newly submitted kernel task the next available FIFO turn.
+    /// Subsequent wakeups and yields keep the normal scheduling order.
+    pub(crate) fn urgent() -> Self {
+        Self {
+            urgent: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// The scheduling algorithm trait.
@@ -191,10 +229,6 @@ impl Fifo {
 
 impl SchedAlgorithm for Fifo {
     fn add_task(&self, task: Arc<Task>, task_info: Option<TaskInfo>) {
-        if task_info.is_some() {
-            kwarn!("add_task(): FIFO ignores the `task_info` struct. You are feeding the algorithm the wrong input.");
-        }
-
         let cpu = task.cpu.load(Ordering::Acquire);
         // Need to check whether this task has been already put into the queue.
         let mut task_list = self.queue(cpu).expect("invalid target CPU").lock();
@@ -205,6 +239,7 @@ impl SchedAlgorithm for Fifo {
                 task_list.push_back(task);
             }
 
+            None if task_info.is_some_and(|info| info.urgent) => task_list.push_front(task),
             None => task_list.push_back(task),
         }
         drop(task_list);
@@ -289,7 +324,12 @@ impl Scheduler {
         Self { algorithm }
     }
 
-    pub fn spawn<F>(&self, future: F, cpu: Arc<AtomicUsize>, task_info: Option<TaskInfo>)
+    pub fn spawn<F>(
+        &self,
+        future: F,
+        cpu: Arc<AtomicUsize>,
+        task_info: Option<TaskInfo>,
+    ) -> Weak<Task>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -299,14 +339,14 @@ impl Scheduler {
         );
 
         RUNNABLE.fetch_add(1, Ordering::Relaxed);
-        self.add_task(
-            Arc::new(Task {
-                future: Mutex::new(Box::pin(future)),
-                state: Mutex::new(ThreadState::WAITING),
-                cpu,
-            }),
-            task_info,
-        );
+        let task = Arc::new(Task {
+            future: Mutex::new(Box::pin(future)),
+            state: Mutex::new(ThreadState::WAITING),
+            cpu,
+        });
+        let handle = Arc::downgrade(&task);
+        self.add_task(task, task_info);
+        handle
     }
 
     fn add_task(&self, task: Arc<Task>, task_info: Option<TaskInfo>) {

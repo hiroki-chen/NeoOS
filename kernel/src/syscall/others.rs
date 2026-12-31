@@ -279,13 +279,33 @@ fn timespec(time: Duration) -> Timespec {
     }
 }
 
+// Both coarse clocks advance in steps of one 10 ms scheduler tick.
+const COARSE_NS: u64 = 10_000_000;
+
+pub fn sys_clock_getres(thread: &Thread, clock: i32, res: u64) -> KResult<usize> {
+    let nanos = match clock {
+        // The calibrated TSC supplies nanoseconds, including for CPU time.
+        0..=4 | 7 => 1,
+        5 | 6 => COARSE_NS,
+        _ => return Err(Errno::EINVAL),
+    };
+    // A null result pointer only probes whether the clock is supported.
+    if res == 0 {
+        return Ok(0);
+    }
+    super::write_user_record(thread, res, timespec(Duration::from_nanos(nanos)))
+}
+
+fn coarse(time: Duration) -> Duration {
+    time - Duration::from_nanos(time.subsec_nanos() as u64 % COARSE_NS)
+}
+
 fn clock_now(id: u64) -> KResult<Duration> {
     match id {
-        0 | 5 => realtime(),
+        0 => realtime(),
         1 | 4 | 7 => Ok(monotonic()),
-        6 => Ok(Duration::from_millis(
-            (monotonic().as_millis() as u64 / 10) * 10,
-        )),
+        5 => realtime().map(coarse),
+        6 => Ok(coarse(monotonic())),
         _ => Err(Errno::EINVAL),
     }
 }
@@ -425,7 +445,7 @@ pub fn sys_rlimit(thread: &Thread, syscall: u64, args: [u64; SYSCALL_REGS_NUM]) 
     if output != 0 {
         thread.vm().lock().get_mut_slice::<u8>(output, 16)?;
     }
-    let target = if pid == 0 || pid == thread.id {
+    let target = if pid == 0 || pid == thread.id() {
         thread.parent.clone()
     } else {
         let process = KERNEL_PROCESS_LIST.read().get(&pid).cloned();

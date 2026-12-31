@@ -70,7 +70,7 @@ pub fn handle_page_fault(addr: u64, errno: u64) -> bool {
     ktrace!(
         "handle_page_fault(): page fault @ {:#x} handled by {:#x}",
         addr,
-        thread.id
+        thread.id()
     );
 
     let mut access_type = AccessType::default();

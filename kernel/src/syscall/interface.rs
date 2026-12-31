@@ -97,15 +97,14 @@ pub(super) fn ioctl(thread: &Thread, cmd: u32, arg: u64) -> KResult<usize> {
     name(&mut req, dev.name());
     match cmd {
         SIOCGIFFLAGS => {
-            // IFF_UP | IFF_BROADCAST, plus IFF_RUNNING with a carrier.
-            let flags = 0x3u16 | if dev.link_up() { 0x40 } else { 0 };
+            let flags = dev.flags();
             req[16..18].copy_from_slice(&flags.to_ne_bytes());
         }
         SIOCGIFHWADDR => {
-            req[16..18].copy_from_slice(&1u16.to_ne_bytes()); // ARPHRD_ETHER
+            req[16..18].copy_from_slice(&dev.hardware_type().to_ne_bytes());
             req[18..24].copy_from_slice(&dev.mac_addr());
         }
-        SIOCGIFMTU => req[16..20].copy_from_slice(&(crate::net::IP_MTU as i32).to_ne_bytes()),
+        SIOCGIFMTU => req[16..20].copy_from_slice(&dev.mtu().to_ne_bytes()),
         SIOCGIFTXQLEN => {
             req[16..20].copy_from_slice(&(dev.statistics().tx_queue_len as i32).to_ne_bytes())
         }
@@ -119,6 +118,9 @@ pub(super) fn ioctl(thread: &Thread, cmd: u32, arg: u64) -> KResult<usize> {
                 .ok_or(Errno::EADDRNOTAVAIL)?;
             let ip = match cmd {
                 SIOCGIFNETMASK => addr.netmask(),
+                SIOCGIFBRDADDR if dev.network() == crate::net::Network::Loopback => {
+                    smoltcp::wire::Ipv4Address::UNSPECIFIED
+                }
                 SIOCGIFBRDADDR => addr.broadcast().ok_or(Errno::EADDRNOTAVAIL)?,
                 _ => addr.address(),
             };

@@ -20,7 +20,7 @@ use crate::{
     error::{Errno, KResult},
     function, kinfo, kwarn,
     memory::{allocate_frame_contiguous, deallocate_frame, phys_to_virt, virt_to_phys},
-    net::SOCKET_SET,
+    net::{Network, SOCKET_SET},
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
@@ -56,7 +56,33 @@ pub struct RxTokenIntel<'a>(&'a mut [u8]);
 pub struct TxTokenIntel<'a>(Transmit<'a, NetProvider>, &'a mut [u8]);
 
 pub trait NetworkDriver: Driver {
-    /// Returns the MAC address of the physical netowrk card.
+    fn network(&self) -> Network {
+        Network::Ethernet
+    }
+    fn flags(&self) -> u16 {
+        // IFF_UP, IFF_LOOPBACK or IFF_BROADCAST, and IFF_RUNNING.
+        let kind = if self.network() == Network::Loopback {
+            8
+        } else {
+            2
+        };
+        1 | kind | if self.link_up() { 0x40 } else { 0 }
+    }
+    fn hardware_type(&self) -> u16 {
+        if self.network() == Network::Loopback {
+            772
+        } else {
+            1
+        }
+    }
+    fn mtu(&self) -> u32 {
+        if self.network() == Network::Loopback {
+            65535
+        } else {
+            crate::net::IP_MTU as u32
+        }
+    }
+    /// Returns the MAC address of this network interface.
     fn mac_addr(&self) -> Vec<u8>;
 
     /// Returns the IPV4 address.
@@ -305,7 +331,11 @@ impl NetworkDriver for IntelEthernetController {
         let timestamp = Instant::from_micros(tick_microsecond().as_micros() as i64);
         let mut interface = self.interface.lock();
         let mut socket_set = SOCKET_SET.lock();
-        interface.poll(timestamp, driver.deref_mut(), &mut socket_set);
+        interface.poll(
+            timestamp,
+            driver.deref_mut(),
+            socket_set.stack(Network::Ethernet),
+        );
         drop(socket_set);
         drop(interface);
         if driver.inner.finish_rx() && driver.inner.can_send() {
@@ -321,7 +351,8 @@ impl NetworkDriver for IntelEthernetController {
     ) -> KResult<()> {
         let mut interface = self.interface.lock();
         let mut set = SOCKET_SET.lock();
-        set.get_mut::<TcpSocket>(socket_handle)
+        set.stack(Network::Ethernet)
+            .get_mut::<TcpSocket>(socket_handle)
             .connect(interface.context(), addr, local)
             .map_err(|_| Errno::EADDRNOTAVAIL)
     }

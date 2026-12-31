@@ -19,7 +19,7 @@ use alloc::{
 use core::{
     ffi::CStr,
     fmt::Debug,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use rcore_fs::{
     dirty::Dirty as MaybeDirty,
@@ -32,7 +32,7 @@ use crate::{
     error::{Errno, KResult},
     fs::apfs::meta::{ApfsVolumn, BTreeInfo, SpacemanPhysical, BLOCK_SIZE},
     function, kdebug, kerror, kinfo,
-    time::{SystemTime, UNIX_EPOCH},
+    time::realtime,
     utils::calc_fletcher64,
 };
 
@@ -47,6 +47,7 @@ mod checkpoint;
 #[cfg(feature = "apfs_write")]
 pub(crate) use checkpoint::MAX_CONTAINER;
 mod data;
+mod directory;
 mod journal;
 #[cfg(feature = "apfs_write")]
 pub(crate) use journal::journal_start;
@@ -247,6 +248,11 @@ pub struct AppleFileSystem {
     native: AtomicBool,
     transaction: RwLock<()>,
     defer_checkpoint: AtomicBool,
+    checkpoint_writer: RwLock<()>,
+    changed_inodes: RwLock<alloc::collections::BTreeSet<u64>>,
+    published: RwLock<Option<checkpoint::Published>>,
+    checkpoint_queued: AtomicBool,
+    checkpoint_delay: AtomicUsize,
     /// On unlabelled media modifications remain volatile.
     modified: AtomicBool,
     /// The spaceman instance. TODO: make it a high-level struct.
@@ -410,6 +416,11 @@ impl AppleFileSystem {
             native: AtomicBool::new(false),
             transaction: RwLock::new(()),
             defer_checkpoint: AtomicBool::new(false),
+            checkpoint_writer: RwLock::new(()),
+            changed_inodes: RwLock::new(alloc::collections::BTreeSet::new()),
+            published: RwLock::new(None),
+            checkpoint_queued: AtomicBool::new(false),
+            checkpoint_delay: AtomicUsize::new(0),
             modified: AtomicBool::new(false),
             spaceman: RwLock::new(spaceman),
         }))
@@ -593,11 +604,16 @@ impl FsMap {
         inode.nchildren_or_link -= 1;
         if inode.nchildren_or_link == 0 {
             self.symlinks.remove(&id);
-            // Unlinked open descriptors can still read from both the old
-            // checkpoint and the redo log. Do not reuse either until close.
+            // Open descriptors can still read from the old checkpoint and
+            // journal. The checkpoint writer protects their backing blocks
+            // via weak references so final close releases them automatically.
             if let Some(data) = self.file_data.remove(&id) {
+                data.write().unlink();
                 self.unlinked.retain(|weak| weak.strong_count() > 0);
                 self.unlinked.push(Arc::downgrade(&data));
+            } else {
+                // Rename-over and journal replay need not open the victim.
+                self.linked_blocks.replace(self.disk_blocks(id), 0);
             }
             self.inode_map.remove(&JInodeKey::new(id));
         }
@@ -613,27 +629,45 @@ impl FsMap {
             Err(Errno::ENOENT) => 0,
             Err(err) => return Err(err),
         };
+        let mut fork = self.load_data(inode.private_id, size)?;
+        let on_disk = if id == inode.private_id {
+            fork.native_blocks()
+        } else {
+            self.disk_blocks(id)
+        };
+        fork.attach(self.linked_blocks.clone(), on_disk);
+        let data = Arc::new(RwLock::new(fork));
+        self.file_data.insert(id, data.clone());
+        Ok(data)
+    }
+
+    fn disk_blocks(&self, id: u64) -> usize {
+        self.extents_for(id).map(|(_, v)| v.block_len()).sum()
+    }
+
+    fn extents_for(
+        &self,
+        id: u64,
+    ) -> impl Iterator<Item = (&JFileExtentKey, &meta::JFileExtentVal)> {
         let key = |logical_addr| JFileExtentKey {
             hdr: JKey {
-                obj_id_and_type: ((APFS_TYPE_FILE_EXTENT as u64) << OBJ_TYPE_SHIFT)
-                    | inode.private_id,
+                obj_id_and_type: ((APFS_TYPE_FILE_EXTENT as u64) << OBJ_TYPE_SHIFT) | id,
             },
             logical_addr,
         };
+        self.file_extent_map.range(key(0)..=key(u64::MAX))
+    }
+
+    fn load_data(&self, id: u64, size: usize) -> KResult<FileData> {
         let extents = self
-            .file_extent_map
-            .range(key(0)..=key(u64::MAX))
+            .extents_for(id)
             .map(|(key, value)| Extent {
                 logical: key.logical_addr as usize,
                 physical_block: value.phys_block_num,
                 len: value.len(),
             })
             .collect();
-        let data = Arc::new(RwLock::new(
-            FileData::new(size, extents).map_err(|_| Errno::EINVAL)?,
-        ));
-        self.file_data.insert(id, data.clone());
-        Ok(data)
+        FileData::new(size, extents).map_err(|_| Errno::EINVAL)
     }
 }
 
@@ -675,27 +709,21 @@ impl FileSystem for AppleFileSystem {
             let volume = &volumes[0];
             // Keep the last checkpoint's metadata footprint but account for
             // newer file contents, including the boot archive and redo log.
-            // Count every extent of an unopened stream once, including hard links.
             let map = volume.fs_map.read();
-            let unopened = map.file_extent_map.iter().filter_map(|(k, v)| {
-                let id = k.hdr.get_oid();
-                (!map.file_data.contains_key(&id)
-                    && map.inode_map.contains_key(&JInodeKey::new(id)))
-                .then(|| v.block_len())
+            // Count physical reservations, including packed journal
+            // fragments. Several patches can share one backing block.
+            let mut pins = Vec::new();
+            for handle in map.unlinked.iter().filter_map(|d| d.upgrade()) {
+                handle.read().pin_orphan(blocks as u64, &mut pins);
+            }
+            pins.sort_unstable_by_key(|pin| pin.start);
+            let mut counted = 0;
+            let unlinked = pins.into_iter().map(|pin| {
+                let n = pin.end.saturating_sub(counted.max(pin.start));
+                counted = counted.max(pin.end);
+                n as usize
             });
-            let open = map
-                .file_data
-                .values()
-                .map(|d| d.read().size.div_ceil(BLOCK_SIZE));
-            let unlinked = map
-                .unlinked
-                .iter()
-                .filter_map(|d| d.upgrade())
-                .map(|d| d.read().size.div_ceil(BLOCK_SIZE));
-            let live = unopened
-                .chain(open)
-                .chain(unlinked)
-                .fold(0, usize::saturating_add);
+            let live = unlinked.fold(map.linked_blocks.total(), usize::saturating_add);
             bfree = bfree
                 .saturating_add(map.committed_data_blocks)
                 .min(blocks)
@@ -736,17 +764,51 @@ pub struct AppleFileSystemInode {
     target: Option<Arc<[u8]>>,
 }
 
+fn needs_atime(inode: &JInodeVal, now: core::time::Duration) -> bool {
+    const DAY: i64 = 86_400_000_000_000;
+    let now = now.as_nanos().min(i64::MAX as u128) as i64;
+    let last = inode.access_time as i64;
+    last < inode.mod_time as i64 || now.saturating_sub(last) >= DAY
+}
+
 impl AppleFileSystemInode {
+    pub(crate) fn creation_time(&self) -> rcore_fs::vfs::Timespec {
+        get_timespec(self.inode_inner.read().create_time)
+    }
+
+    /// A last-unlinked regular file can never acquire another name. Its
+    /// timestamps are private to its remaining handles. Update only the
+    /// relevant fields, without a global metadata read/modify/write cycle.
+    pub(crate) fn touch_unlinked(
+        &self,
+        write: bool,
+        clock: impl FnOnce() -> Option<core::time::Duration>,
+    ) -> bool {
+        if self.kind != DrecFlags::DT_REG || self.inode_inner.read().nchildren_or_link != 0 {
+            return false;
+        }
+        let mut inode = self.inode_inner.write();
+        let Some(now) = clock() else {
+            return true;
+        };
+        if write {
+            let time = now.as_secs().saturating_mul(1_000_000_000);
+            inode.mod_time = time;
+            inode.change_time = time;
+        } else if needs_atime(&inode, now) {
+            inode.access_time = now.as_nanos().min(i64::MAX as u128) as u64;
+        }
+        true
+    }
+
     /// Implicit read timestamps are advisory. Never allocate a journal
     /// record, initiate a checkpoint or dirty a clean volume for a read.
     pub fn access_at(&self, now: core::time::Duration) {
-        const DAY: i64 = 86_400_000_000_000;
-        let now = now.as_nanos().min(i64::MAX as u128) as i64;
         let _transaction = self.apfs.transaction.read();
         let inode = self.inode_inner.upgradeable_read();
-        let last = inode.access_time as i64;
-        if last < inode.mod_time as i64 || now.saturating_sub(last) >= DAY {
-            inode.upgrade().access_time = now as u64;
+        if needs_atime(&inode, now) {
+            inode.upgrade().access_time = now.as_nanos().min(i64::MAX as u128) as u64;
+            self.apfs.changed_inodes.write().insert(self.id);
         }
     }
 
@@ -808,8 +870,7 @@ impl AppleFileSystemInode {
                 };
                 for (name, target) in [(".", id), ("..", parent)] {
                     map.dir_record_map
-                        .entry(JDrecHashedKey::new(id, name))
-                        .or_insert_with(|| {
+                        .ensure_dot(JDrecHashedKey::new(id, name), || {
                             JDrecVal::new(target, date_added, DrecFlags::DT_DIR.bits())
                         });
                 }
@@ -902,6 +963,7 @@ impl INode for AppleFileSystemInode {
             let op = match ty {
                 DrecFlags::DT_DIR => journal::DIR_ATTR,
                 DrecFlags::DT_FIFO => journal::FIFO_ATTR,
+                DrecFlags::DT_SOCK => journal::SOCKET_ATTR,
                 DrecFlags::DT_LNK => journal::SYMLINK_ATTR,
                 _ => journal::FILE_ATTR,
             };
@@ -912,7 +974,7 @@ impl INode for AppleFileSystemInode {
             inode_inner.mode = metadata.mode;
             inode_inner.owner = metadata.uid as u32;
             inode_inner.group = metadata.gid as u32;
-            self.apfs.modified.store(true, Ordering::Release);
+            self.apfs.changed(&[self.id]);
         }
         inode_inner.mod_time = mtime;
         inode_inner.access_time = atime;
@@ -922,10 +984,13 @@ impl INode for AppleFileSystemInode {
     }
 
     fn sync_all(&self) -> rcore_fs::vfs::Result<()> {
-        self.apfs.sync_journal()
+        self.sync_data()
     }
 
     fn sync_data(&self) -> rcore_fs::vfs::Result<()> {
+        if self.sync_is_complete() {
+            return Ok(());
+        }
         self.apfs.sync_journal()
     }
 
@@ -1027,27 +1092,62 @@ impl INode for AppleFileSystemInode {
             return Ok(0);
         }
         offset.checked_add(buf.len()).ok_or(FsError::InvalidParam)?;
-        let input = journal::Record::new(journal::WRITE, self.id, offset as u64, buf)?;
-        let _transaction = self.apfs.mutation()?;
-        let inode = self.inode_inner.read();
-        let mut data = data.write();
-        let mut guard = self.apfs.journal.write();
-        let n = if let Some(log) = guard.as_mut().filter(|_| inode.nchildren_or_link > 0) {
-            let pos = log.append(&*self.apfs.device, input)?;
-            drop(guard);
-            data.map_range(offset, pos, buf.len()).map_err(data_error)?;
-            buf.len()
+        // Most writes fit in one page. Keep the fault-safe copy off the
+        // shared heap in that case, including unaligned two-page writes.
+        let mut page;
+        let mut large = Vec::new();
+        let input = if buf.len() <= BLOCK_SIZE {
+            page = [0u8; BLOCK_SIZE];
+            page[..buf.len()].copy_from_slice(buf);
+            &page[..buf.len()]
         } else {
-            drop(guard);
-            data.write_at(offset, &input.payload, |pos, bytes| {
-                self.read_device(pos, bytes)
-            })
-            .map_err(data_error)?
+            large
+                .try_reserve_exact(buf.len())
+                .map_err(|_| FsError::NoDeviceSpace)?;
+            large.extend_from_slice(buf);
+            large.as_slice()
         };
-        if n != 0 {
-            self.apfs.modified.store(true, Ordering::Release);
+        // Final unlink cancels the file's writeback reservation and records
+        // the namespace change. Later writes cannot affect the catalog.
+        // Pin the backing generation while filling partial pages.
+        if self.inode_inner.read().nchildren_or_link == 0 {
+            let _transaction = self.apfs.transaction.read();
+            return data
+                .write()
+                .write_at(offset, input, |pos, bytes| self.read_device(pos, bytes))
+                .map_err(data_error);
         }
-        Ok(n)
+        loop {
+            let transaction = self.apfs.mutation()?;
+            let inode = self.inode_inner.read();
+            let mut contents = data.write();
+            let mut guard = self.apfs.journal.write();
+            let buffered = guard.as_mut().filter(|_| inode.nchildren_or_link > 0);
+            if let Some(log) = buffered {
+                if !log.reserve_write(self.id, data, &contents, offset, input.len())? {
+                    // Cache pressure. Drain under an exclusive transaction
+                    // so another writer cannot race our journal mappings.
+                    drop(guard);
+                    drop(contents);
+                    drop(inode);
+                    drop(transaction);
+                    self.apfs.stage_dirty_pages()?;
+                    continue;
+                }
+            }
+            // Filling a partial page can read the pending journal.
+            drop(guard);
+            let result =
+                contents.write_at(offset, input, |pos, bytes| self.read_device(pos, bytes));
+            if result != Ok(input.len()) {
+                self.apfs.reconcile_pages(self.id, &contents);
+            }
+            let n = result.map_err(data_error)?;
+            if n != 0 {
+                self.apfs.changed(&[self.id]);
+            }
+            return Ok(n);
+        }
     }
 
     fn resize(&self, len: usize) -> rcore_fs::vfs::Result<()> {
@@ -1066,8 +1166,12 @@ impl INode for AppleFileSystemInode {
             if len < data.size {
                 self.apfs.defer_checkpoint.store(false, Ordering::Release);
             }
+            let shrinking = len < data.size;
             data.resize(len);
-            self.apfs.modified.store(true, Ordering::Release);
+            if shrinking {
+                self.apfs.reconcile_pages(self.id, &data);
+            }
+            self.apfs.changed(&[self.id]);
         }
         Ok(())
     }
@@ -1122,7 +1226,7 @@ impl INode for AppleFileSystemInode {
             }
             // The size of a directory is the number of its directory entries.
             DrecFlags::DT_DIR => (inode_inner.nchildren_or_link as _, 1),
-            DrecFlags::DT_FIFO => (0, 0),
+            DrecFlags::DT_FIFO | DrecFlags::DT_SOCK => (0, 0),
             DrecFlags::DT_LNK => (self.target.as_ref().ok_or(FsError::NotSupported)?.len(), 0),
             // todo: add other types.
             _ => return Err(FsError::NotSupported),
@@ -1181,10 +1285,13 @@ impl INode for AppleFileSystemInode {
             map.drop_empty_dir(id);
         } else {
             map.drop_file_link(id, &mut child);
+            if child.nchildren_or_link == 0 {
+                self.apfs.forget_pages(id);
+            }
         }
         self.inode_inner.write().nchildren_or_link -= 1;
         self.apfs.defer_checkpoint.store(false, Ordering::Release);
-        self.apfs.modified.store(true, Ordering::Release);
+        self.apfs.changed(&[self.id, id]);
         Ok(())
     }
 
@@ -1253,14 +1360,22 @@ impl INode for AppleFileSystemInode {
         } else {
             None
         };
+        // Serialize writes, resizes and attribute changes on the victim
+        // with the MOVE record that drops its final persistent name.
+        let victim = replaced.as_ref().map(|(id, node)| (*id, node.write()));
         let names = alloc::format!("{old}\0{new}");
         self.apfs
             .record(journal::MOVE, self.id, target.id, names.as_bytes())?;
-        if let Some((id, node)) = replaced {
+        let source_id = entry.file_id;
+        if let Some((id, mut node)) = victim {
+            self.apfs.changed(&[id]);
             if directory {
                 map.drop_empty_dir(id);
             } else {
-                map.drop_file_link(id, &mut node.write());
+                map.drop_file_link(id, &mut node);
+                if node.nchildren_or_link == 0 {
+                    self.apfs.forget_pages(id);
+                }
             }
             self.inode_inner.write().nchildren_or_link -= 1;
         } else if self.id != target.id {
@@ -1279,7 +1394,7 @@ impl INode for AppleFileSystemInode {
         map.dir_record_map.remove(&from);
         map.dir_record_map.insert(to, entry);
         self.apfs.defer_checkpoint.store(false, Ordering::Release);
-        self.apfs.modified.store(true, Ordering::Release);
+        self.apfs.changed(&[self.id, target.id, source_id]);
         Ok(())
     }
 
@@ -1297,10 +1412,7 @@ impl INode for AppleFileSystemInode {
         if inode.kind != DrecFlags::DT_REG {
             return Err(FsError::IsDir);
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| FsError::DeviceError)?
-            .as_nanos() as u64;
+        let now = realtime().map_err(|_| FsError::DeviceError)?.as_nanos() as u64;
         let mut map = self.volumn.fs_map.write();
         map.require_linked(self.id)?;
         let key = JDrecHashedKey::new(self.id, name);
@@ -1329,7 +1441,7 @@ impl INode for AppleFileSystemInode {
         parent.change_time = now;
         map.dir_record_map
             .insert(key, JDrecVal::new(inode.id, now, DrecFlags::DT_REG.bits()));
-        self.apfs.modified.store(true, Ordering::Release);
+        self.apfs.changed(&[self.id, inode.id]);
         Ok(())
     }
 
@@ -1373,13 +1485,11 @@ impl AppleFileSystemInode {
             FileType::File => journal::CREATE,
             FileType::Dir => journal::MKDIR,
             FileType::NamedPipe => journal::MKFIFO,
+            FileType::Socket => journal::MKSOCK,
             FileType::SymLink if link.is_some() => journal::SYMLINK,
             _ => return Err(FsError::NotSupported),
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| FsError::DeviceError)?
-            .as_nanos() as u64;
+        let now = realtime().map_err(|_| FsError::DeviceError)?.as_nanos() as u64;
         let key = JDrecHashedKey::new(self.id, name);
         let mut map = self.volumn.fs_map.write();
         map.require_linked(self.id)?;
@@ -1426,7 +1536,7 @@ impl AppleFileSystemInode {
         map.dir_record_map.insert(key, record.clone());
         map.inode_map
             .insert(JInodeKey::new(id), Arc::new(RwLock::new(inode)));
-        self.apfs.modified.store(true, Ordering::Release);
+        self.apfs.changed(&[self.id, id]);
         drop(map);
         let inode = self
             .apfs

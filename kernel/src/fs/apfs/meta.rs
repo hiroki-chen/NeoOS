@@ -21,6 +21,7 @@ use crate::{
     function, kdebug, kerror,
 };
 
+pub use super::directory::DirRecordMap;
 use super::{data::FileData, read_fs_tree, read_object, read_omap, Device};
 
 // Some type alias.
@@ -48,7 +49,6 @@ pub type Xid = u64;
 pub type ObjectMap = BTreeMap<ObjectMapKey, ObjectMapValue>;
 /// The filesystem trees.
 pub type InodeMap = BTreeMap<JInodeKey, Arc<RwLock<JInodeVal>>>;
-pub type DirRecordMap = BTreeMap<JDrecHashedKey, JDrecVal>;
 pub type PhysExtMap = BTreeMap<JPhysExtKey, JPhysExtVal>;
 pub type FileExtentMap = BTreeMap<JFileExtentKey, JFileExtentVal>;
 pub type DirStatMap = BTreeMap<JDirStatKey, JDirStatVal>;
@@ -77,6 +77,8 @@ pub const J_DREC_HASH_SHIFT: u32 = 10;
 pub const J_DREC_HASH_VALUE_MASK: u32 = J_DREC_HASH_MASK >> J_DREC_HASH_SHIFT;
 
 pub const APFS_INCOMPAT_CASE_INSENSITIVE: u64 = 0x0000_0001;
+// mkapfs -s uses hashed, normalization-insensitive keys without case folding.
+pub const APFS_INCOMPAT_NORMALIZATION_INSENSITIVE: u64 = 0x0000_0008;
 
 pub const PEXT_LEN_MASK: u64 = 0x0fffffffffffffff;
 pub const PEXT_KIND_MASK: u64 = 0xf000000000000000;
@@ -814,9 +816,13 @@ pub struct FsMap {
     pub inode_map: InodeMap,
     pub dir_record_map: DirRecordMap,
     pub phys_ext_map: PhysExtMap,
-    pub file_extent_map: FileExtentMap,
+    /// Published extents are immutable until the next checkpoint. Readers
+    /// and the background writer can pin the same map without copying it.
+    pub file_extent_map: Arc<FileExtentMap>,
     /// Blocks owned by data forks in the committed checkpoint, before replay.
     pub(super) committed_data_blocks: usize,
+    /// Live usage follows size changes and unlink independently of checkpoint XIDs.
+    pub(super) linked_blocks: Arc<super::data::LinkedBlocks>,
     /// Inline symlink targets exclude the terminator used by APFS.
     pub(super) symlinks: BTreeMap<u64, Arc<[u8]>>,
     pub(super) file_data: BTreeMap<u64, Arc<RwLock<FileData>>>,
@@ -1787,7 +1793,7 @@ impl BTreeNodePhysical {
                     fs_map.phys_ext_map.insert(record(key)?, record(val)?);
                 }
                 APFS_TYPE_FILE_EXTENT => {
-                    fs_map.file_extent_map.insert(record(key)?, record(val)?);
+                    Arc::make_mut(&mut fs_map.file_extent_map).insert(record(key)?, record(val)?);
                 }
                 APFS_TYPE_DIR_STATS => {
                     fs_map.dir_stat_map.insert(record(key)?, record(val)?);
@@ -1902,11 +1908,24 @@ impl ApfsVolumn {
         // Read the file system tree.
         let mut apfs_tree =
             read_fs_tree(device, apfs_root_addr, &apfs_omap.omap, &apfs_superblock)?;
-        apfs_tree.committed_data_blocks = apfs_tree
-            .file_extent_map
-            .values()
-            .map(JFileExtentVal::block_len)
-            .fold(0, usize::saturating_add);
+        // Charge unopened streams once, before the archive and redo log
+        // can change the namespace. A cold open transfers this charge to
+        // the shared FileData without counting the same inode twice.
+        let mut linked = 0usize;
+        for (key, extent) in apfs_tree.file_extent_map.iter() {
+            let blocks = extent.block_len();
+            apfs_tree.committed_data_blocks = apfs_tree
+                .committed_data_blocks
+                .checked_add(blocks)
+                .ok_or(Errno::EINVAL)?;
+            if apfs_tree
+                .inode_map
+                .contains_key(&JInodeKey::new(key.hdr.get_oid()))
+            {
+                linked += blocks;
+            }
+        }
+        apfs_tree.linked_blocks.replace(0, linked);
 
         kdebug!("apfs tree: {:x?}", apfs_tree);
 

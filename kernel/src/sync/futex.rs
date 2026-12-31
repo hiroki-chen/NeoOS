@@ -46,7 +46,7 @@ impl Drop for Waiter<'_> {
         let mut proc = self.thread.parent.lock();
         let queues = &mut proc.futexes.queues;
         if let Some(queue) = queues.get_mut(&self.addr) {
-            queue.retain(|(tid, _)| *tid != self.thread.id);
+            queue.retain(|(tid, _)| *tid != self.thread.id());
             if queue.is_empty() {
                 queues.remove(&self.addr);
             }
@@ -74,11 +74,11 @@ pub async fn wait(
                 queues
                     .entry(addr)
                     .or_default()
-                    .push_back((thread.id, cx.waker().clone()));
+                    .push_back((thread.id(), cx.waker().clone()));
                 queued = true;
             } else if !queues
                 .get(&addr)
-                .is_some_and(|q| q.iter().any(|(tid, _)| *tid == thread.id))
+                .is_some_and(|q| q.iter().any(|(tid, _)| *tid == thread.id()))
             {
                 return Poll::Ready(Ok(true));
             }

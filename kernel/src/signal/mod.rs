@@ -171,7 +171,19 @@ pub struct SigInfo {
     pub sifields: SiFields,
 }
 
+pub const SI_TIMER: i32 = -2;
+
 impl SigInfo {
+    // For SI_TIMER the siginfo union contains timerid, overrun and sigval.
+    pub fn timer(signo: i32, id: i32, value: u64, overrun: u32) -> Self {
+        let mut info = Self::new(signo, SI_TIMER);
+        info.sifields.pid = id;
+        info.sifields.uid = overrun;
+        info.sifields.status = value as i32;
+        info.sifields.reserved[..4].copy_from_slice(&(value >> 32).to_ne_bytes()[..4]);
+        info
+    }
+
     pub fn new(signo: i32, code: i32) -> Self {
         Self {
             signo,
@@ -293,7 +305,7 @@ fn pending(process: &Process, thread: &Thread) -> Option<usize> {
     }
     let mask = thread.inner.lock().sigmask;
     process.sig_queue.iter().position(|(info, dest)| {
-        (*dest == -1 || *dest as u64 == thread.id) && !mask.contains(info.signo as usize)
+        (*dest == -1 || *dest as u64 == thread.id()) && !mask.contains(info.signo as usize)
     })
 }
 
@@ -345,7 +357,7 @@ pub fn force_fault(thread: &Thread, signal: Signal) {
     const SI_KERNEL: i32 = 128;
     process
         .sig_queue
-        .push_front((SigInfo::new(signo as i32, SI_KERNEL), thread.id as i64));
+        .push_front((SigInfo::new(signo as i32, SI_KERNEL), thread.id() as i64));
 }
 
 /// Queue a process-directed (-1) or thread-directed signal. A blocked
@@ -381,10 +393,9 @@ pub fn send_signal_locked(process: &mut Process, dest: i64, info: SigInfo) {
         process.stopped = false;
     }
     let queue = !ignored(signo, process.actions[signo])
-        && !process
-            .sig_queue
-            .iter()
-            .any(|(old, tid)| old.signo == info.signo && *tid == dest);
+        && !process.sig_queue.iter().any(|(old, tid)| {
+            old.signo == info.signo && *tid == dest && old.code != SI_TIMER && info.code != SI_TIMER
+        });
     if queue {
         if signo == Signal::SIGKILL as usize {
             process.sig_queue.push_front((info, dest));
@@ -421,6 +432,11 @@ pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
         return false;
     };
     let (info, _) = process.sig_queue.remove(index).unwrap();
+    if info.code == SI_TIMER {
+        process
+            .timers
+            .delivered(info.sifields.pid, info.sifields.uid);
+    }
     let signo = info.signo as usize;
     let action = process.actions[signo];
     if ignored(signo, action) {

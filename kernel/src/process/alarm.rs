@@ -54,6 +54,7 @@ pub fn exchange(owner: &Arc<Mutex<Process>>, new: Option<(u64, u64)>) -> (u64, u
 /// Run outside the IRQ handler so signal delivery can safely wake a
 /// blocked syscall. Release the queue before taking any process lock.
 pub fn service() {
+    super::posix_timer::service();
     let now = now();
     loop {
         let ((deadline, pid), weak) = {

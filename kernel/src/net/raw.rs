@@ -13,7 +13,7 @@ use smoltcp::{
 };
 
 use super::echo::Echo;
-use crate::{drivers::NETWORK_DRIVERS, sync::mutex::SpinLock as Mutex};
+use crate::sync::mutex::SpinLock as Mutex;
 use crate::{
     error::{Errno, KResult},
     sys::SocketOptions,
@@ -21,7 +21,7 @@ use crate::{
 use rcore_fs::vfs::PollStatus;
 
 use super::{
-    Shutdown, Socket as SocketTrait, SocketType, SocketWrapper, IPV4_HDR_LEN, RECVBUF_LEN,
+    Network, Shutdown, Socket as SocketTrait, SocketType, SocketWrapper, IPV4_HDR_LEN, RECVBUF_LEN,
     SENDBUF_LEN, SOCKET_SET,
 };
 
@@ -29,7 +29,7 @@ use super::{
 /// protocols like ICMP, ARP, etc.
 #[derive(Clone)]
 pub struct RawSocket {
-    socket: Arc<SocketWrapper>,
+    sockets: Arc<[SocketWrapper; 2]>,
     /// Raw file descriptor.
     raw_fd: Option<u64>,
     /// The address this socket binds to.
@@ -48,15 +48,18 @@ pub struct RawSocket {
 impl RawSocket {
     pub fn new(protocol_type: IpProtocol) -> Self {
         // Prepare a raw socket.
-        let socket = Socket::new(
-            IpVersion::Ipv4,
-            protocol_type,
-            PacketBuffer::new(vec![PacketMetadata::EMPTY; 64], vec![0u8; RECVBUF_LEN]),
-            PacketBuffer::new(vec![PacketMetadata::EMPTY; 64], vec![0u8; SENDBUF_LEN]),
-        );
+        let sockets = Network::ALL.map(|net| {
+            let socket = Socket::new(
+                IpVersion::Ipv4,
+                protocol_type,
+                PacketBuffer::new(vec![PacketMetadata::EMPTY; 64], vec![0u8; RECVBUF_LEN]),
+                PacketBuffer::new(vec![PacketMetadata::EMPTY; 64], vec![0u8; SENDBUF_LEN]),
+            );
 
+            SocketWrapper(SOCKET_SET.lock().add(net, socket))
+        });
         Self {
-            socket: Arc::new(SocketWrapper(SOCKET_SET.lock().add(socket))),
+            sockets: Arc::new(sockets),
             raw_fd: None,
             addr: None,
             socket_options: BTreeMap::new(),
@@ -107,16 +110,16 @@ impl RawSocket {
 impl SocketTrait for RawSocket {
     fn poll(&self) -> KResult<PollStatus> {
         let mut set = SOCKET_SET.lock();
-        let socket = set.get_mut::<Socket>(self.socket.0);
-        let read = match &self.echo {
-            Some(echo) => echo.lock().ready(socket).is_some(),
-            None => socket.can_recv(),
-        };
-        Ok(PollStatus {
-            read,
-            write: socket.can_send(),
-            error: false,
-        })
+        let mut status = PollStatus::default();
+        for handle in self.sockets.iter() {
+            let socket = set.get_mut::<Socket>(handle.0);
+            status.read |= match &self.echo {
+                Some(echo) => echo.lock().ready(socket).is_some(),
+                None => socket.can_recv(),
+            };
+            status.write |= socket.can_send();
+        }
+        Ok(status)
     }
 
     fn cloexec(&self) -> bool {
@@ -131,22 +134,26 @@ impl SocketTrait for RawSocket {
 
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
         let mut socket_set = SOCKET_SET.lock();
-        let socket = socket_set.get_mut::<Socket>(self.socket.0);
+        for handle in self.sockets.iter() {
+            let socket = socket_set.get_mut::<Socket>(handle.0);
 
-        if let Some(echo) = &self.echo {
-            return echo.lock().recv(socket, buf);
-        }
-        if let Ok(read_len) = socket.recv_slice(buf) {
-            // Construct the remote socket address.
-            let packet = Ipv4Packet::new_checked(buf.to_vec()).map_err(|_| Errno::EINVAL)?;
-            let ip_addr = packet.src_addr().as_bytes().to_vec();
-            let ip_addr = Ipv4Addr::new(ip_addr[0], ip_addr[1], ip_addr[2], ip_addr[3]);
-            let addr = SocketAddr::V4(SocketAddrV4::new(ip_addr, 0));
+            if let Some(echo) = &self.echo {
+                match echo.lock().recv(socket, buf) {
+                    Err(Errno::EAGAIN) => continue,
+                    ret => return ret,
+                }
+            }
+            if let Ok(read_len) = socket.recv_slice(buf) {
+                // Construct the remote socket address.
+                let packet = Ipv4Packet::new_checked(buf.to_vec()).map_err(|_| Errno::EINVAL)?;
+                let ip_addr = packet.src_addr().as_bytes().to_vec();
+                let ip_addr = Ipv4Addr::new(ip_addr[0], ip_addr[1], ip_addr[2], ip_addr[3]);
+                let addr = SocketAddr::V4(SocketAddrV4::new(ip_addr, 0));
 
-            Ok((read_len, Some(addr)))
-        } else {
-            Err(Errno::EAGAIN)
+                return Ok((read_len, Some(addr)));
+            }
         }
+        Err(Errno::EAGAIN)
     }
 
     fn write(&self, buf: &[u8], dst: Option<SocketAddr>) -> KResult<usize> {
@@ -161,14 +168,18 @@ impl SocketTrait for RawSocket {
                 return Err(Errno::EDESTADDRREQ);
             };
             let dest = Ipv4Address(to.ip().octets());
-            let interface = Echo::interface()?;
+            let net = Network::route((*to.ip()).into());
+            let interface = Echo::interface(net)?;
             if !dest.is_unicast() || interface.broadcast() == Some(dest) {
                 return Err(Errno::EACCES);
             }
             let mut packet = self.make_packet(interface.address(), dest, buf)?;
             let mut set = SOCKET_SET.lock();
-            echo.lock()
-                .send(&mut packet, set.get_mut::<Socket>(self.socket.0))?;
+            echo.lock().send(
+                &mut packet,
+                set.get_mut::<Socket>(self.sockets[net as usize].0),
+            )?;
+            super::request_poll();
             return Ok(buf.len());
         }
         // By default, there would be no header for the raw socket.
@@ -179,11 +190,16 @@ impl SocketTrait for RawSocket {
             .unwrap_or(0)
             != 0;
         if has_header {
+            let ip = Ipv4Packet::new_checked(buf).map_err(|_| Errno::EINVAL)?;
+            let net = Network::route(ip.dst_addr().0.into());
             let mut set = SOCKET_SET.lock();
-            let socket = set.get_mut::<Socket>(self.socket.0);
+            let socket = set.get_mut::<Socket>(self.sockets[net as usize].0);
             if socket.can_send() {
                 match socket.send_slice(buf) {
-                    Ok(_) => Ok(buf.len()),
+                    Ok(_) => {
+                        super::request_poll();
+                        Ok(buf.len())
+                    }
                     Err(_) => Err(Errno::ENOMEM),
                 }
             } else {
@@ -196,20 +212,13 @@ impl SocketTrait for RawSocket {
             // Assemble an IP header and send to the socket.
             match dst {
                 Some(SocketAddr::V4(addr)) => {
+                    let net = Network::route((*addr.ip()).into());
                     let src_addr = match self.addr {
                         Some(SocketAddr::V4(src_addr)) => src_addr.ip().octets(),
                         Some(_) => return Err(Errno::ESOCKTNOSUPPORT),
                         None => {
                             // Get from the network driver.
-                            match NETWORK_DRIVERS
-                                .read()
-                                .first()
-                                .ok_or(Errno::ENOMEDIUM)?
-                                .ipv4_addr()
-                            {
-                                Some(addr) => addr.0,
-                                None => return Err(Errno::ENOMEDIUM),
-                            }
+                            net.driver()?.ipv4_addr().ok_or(Errno::ENOMEDIUM)?.0
                         }
                     };
 
@@ -220,10 +229,11 @@ impl SocketTrait for RawSocket {
                     // Send the packet.
                     SOCKET_SET
                         .lock()
-                        .get_mut::<Socket>(self.socket.0)
+                        .get_mut::<Socket>(self.sockets[net as usize].0)
                         .send_slice(packet.as_slice())
                         .map_err(|_| Errno::ENOTCONN)?;
 
+                    super::request_poll();
                     Ok(buf.len())
                 }
                 Some(_) | None => Err(Errno::ENOMEDIUM),
@@ -240,7 +250,12 @@ impl SocketTrait for RawSocket {
             let SocketAddr::V4(v4) = addr else {
                 return Err(Errno::EAFNOSUPPORT);
             };
-            if !v4.ip().is_unspecified() && v4.ip().octets() != Echo::interface()?.address().0 {
+            if !v4.ip().is_unspecified()
+                && v4.ip().octets()
+                    != Echo::interface(Network::route((*v4.ip()).into()))?
+                        .address()
+                        .0
+            {
                 return Err(Errno::EADDRNOTAVAIL);
             }
             let port = echo.lock().local_addr().port();
@@ -309,6 +324,9 @@ impl SocketTrait for RawSocket {
         Ok(())
     }
 
+    fn description(&self) -> crate::fs::epoll::Description {
+        alloc::sync::Arc::downgrade(&self.sockets) as crate::fs::epoll::Description
+    }
     fn as_any_ref(&self) -> &dyn Any {
         self
     }

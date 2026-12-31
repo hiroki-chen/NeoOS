@@ -11,6 +11,8 @@ use crate::{
 };
 
 #[cfg(feature = "apfs")]
+use super::isomorphic_drivers::block::ahci::BLOCK_SIZE;
+#[cfg(feature = "apfs")]
 use crate::fs::apfs::Device;
 #[cfg(feature = "apfs")]
 mod cache;
@@ -19,10 +21,7 @@ const _: () = assert!(cache::READ_AHEAD <= AHCI::<AhciProvider>::MIN_TRANSFER);
 
 use super::{
     isomorphic_drivers::{
-        block::{
-            ahci::{AHCI, BLOCK_SIZE},
-            sequential,
-        },
+        block::{ahci::AHCI, sequential},
         provider::Provider,
     },
     Driver, Type, AHCI_UUID, BLOCK_DRIVERS, DRIVERS,

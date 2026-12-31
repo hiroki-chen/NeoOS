@@ -16,21 +16,20 @@ use smoltcp::{
 };
 
 use crate::{
-    drivers::NETWORK_DRIVERS,
     error::{Errno, KResult},
     sync::mutex::SpinLock as Mutex,
     sys::SocketOptions,
 };
 
 use super::{
-    convert_addr, Shutdown, Socket as SocketTrait, SocketType, SocketWrapper, RECVBUF_LEN,
+    convert_addr, Network, Shutdown, Socket as SocketTrait, SocketType, SocketWrapper, RECVBUF_LEN,
     SENDBUF_LEN, SOCKET_SET,
 };
 
 const UDP_META_LEN: usize = 32;
 
 struct Inner {
-    socket: SocketWrapper,
+    sockets: [SocketWrapper; 2],
     local: Option<SocketAddr>,
     peer: Option<SocketAddr>,
     nonblocking: bool,
@@ -51,7 +50,7 @@ impl Inner {
         // Reserve the port and install the smoltcp filter under the same
         // lock. Closing the final descriptor removes the filter and port.
         let taken = |port| {
-            set.iter().any(|(_, s)| {
+            set.0.iter().flat_map(|stack| stack.iter()).any(|(_, s)| {
                 let AnySocket::Udp(udp) = s else { return false };
                 let ep = udp.endpoint();
                 ep.port == port && (ip.is_none() || ep.addr.is_none() || ip == ep.addr)
@@ -67,19 +66,25 @@ impl Inner {
         } else if taken(local.port()) {
             return Err(Errno::EADDRINUSE);
         }
-        set.get_mut::<Socket>(self.socket.0)
-            .bind(IpListenEndpoint {
-                addr: ip,
-                port: local.port(),
-            })
-            .map_err(|_| Errno::EINVAL)?;
+        for socket in &self.sockets {
+            if !socket.0.net.matches(SocketAddr::V4(local)) {
+                continue;
+            }
+            set.get_mut::<Socket>(socket.0)
+                .bind(IpListenEndpoint {
+                    addr: ip,
+                    port: local.port(),
+                })
+                .map_err(|_| Errno::EINVAL)?;
+        }
         self.local = Some(SocketAddr::V4(local));
         Ok(())
     }
 
-    fn autobind(&mut self) -> KResult<()> {
-        if NETWORK_DRIVERS.read().is_empty() {
-            return Err(Errno::ENETUNREACH);
+    fn autobind(&mut self, net: Network) -> KResult<()> {
+        net.driver()?;
+        if self.local.is_some_and(|addr| !net.matches(addr)) {
+            return Err(Errno::EADDRNOTAVAIL);
         }
         if self.local.is_none() {
             self.bind((Ipv4Addr::UNSPECIFIED, 0).into())?;
@@ -114,20 +119,22 @@ pub struct UdpStream {
 
 impl UdpStream {
     pub fn new() -> Self {
-        let socket = Socket::new(
-            PacketBuffer::new(
-                vec![PacketMetadata::EMPTY; UDP_META_LEN],
-                vec![0u8; RECVBUF_LEN],
-            ),
-            PacketBuffer::new(
-                vec![PacketMetadata::EMPTY; UDP_META_LEN],
-                vec![0u8; SENDBUF_LEN],
-            ),
-        );
-        let handle = SOCKET_SET.lock().add(socket);
+        let sockets = Network::ALL.map(|net| {
+            let socket = Socket::new(
+                PacketBuffer::new(
+                    vec![PacketMetadata::EMPTY; UDP_META_LEN],
+                    vec![0u8; RECVBUF_LEN],
+                ),
+                PacketBuffer::new(
+                    vec![PacketMetadata::EMPTY; UDP_META_LEN],
+                    vec![0u8; SENDBUF_LEN],
+                ),
+            );
+            SocketWrapper(SOCKET_SET.lock().add(net, socket))
+        });
         Self {
             inner: Arc::new(Mutex::new(Inner {
-                socket: SocketWrapper(handle),
+                sockets,
                 local: None,
                 peer: None,
                 nonblocking: false,
@@ -144,23 +151,33 @@ impl SocketTrait for UdpStream {
     fn poll(&self) -> KResult<PollStatus> {
         let inner = self.inner.lock();
         let mut set = SOCKET_SET.lock();
-        let s = set.get_mut::<Socket>(inner.socket.0);
-        Ok(PollStatus {
-            read: inner.readable(s),
-            write: s.can_send(),
-            error: false,
-        })
+        let mut status = PollStatus::default();
+        for socket in &inner.sockets {
+            if inner
+                .peer
+                .or(inner.local)
+                .is_some_and(|addr| !socket.0.net.matches(addr))
+            {
+                continue;
+            }
+            let s = set.get_mut::<Socket>(socket.0);
+            status.read |= inner.readable(s);
+            status.write |= s.can_send();
+        }
+        Ok(status)
     }
 
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
         let inner = self.inner.lock();
         let mut set = SOCKET_SET.lock();
-        let socket = set.get_mut::<Socket>(inner.socket.0);
-        if !inner.readable(socket) {
-            return Err(Errno::EAGAIN);
+        for handle in &inner.sockets {
+            let socket = set.get_mut::<Socket>(handle.0);
+            if inner.readable(socket) {
+                let (n, from) = socket.recv_slice(buf).map_err(|_| Errno::EAGAIN)?;
+                return Ok((n, Some(address(from))));
+            }
         }
-        let (n, from) = socket.recv_slice(buf).map_err(|_| Errno::EAGAIN)?;
-        Ok((n, Some(address(from))))
+        Err(Errno::EAGAIN)
     }
 
     fn write(&self, buf: &[u8], dst: Option<SocketAddr>) -> KResult<usize> {
@@ -172,15 +189,17 @@ impl SocketTrait for UdpStream {
         if buf.len() > super::IP_MTU - super::IPV4_HDR_LEN - 8 {
             return Err(Errno::EMSGSIZE);
         }
-        inner.autobind()?;
+        let net = Network::route((*to.ip()).into());
+        inner.autobind(net)?;
         SOCKET_SET
             .lock()
-            .get_mut::<Socket>(inner.socket.0)
+            .get_mut::<Socket>(inner.sockets[net as usize].0)
             .send_slice(buf, IpEndpoint::new(convert_addr(&to), to.port()))
             .map_err(|err| match err {
                 SendError::Unaddressable => Errno::EADDRNOTAVAIL,
                 SendError::BufferFull => Errno::EAGAIN,
             })?;
+        super::request_poll();
         Ok(buf.len())
     }
 
@@ -197,7 +216,7 @@ impl SocketTrait for UdpStream {
             return Err(Errno::EAFNOSUPPORT);
         }
         let mut inner = self.inner.lock();
-        inner.autobind()?;
+        inner.autobind(Network::route(addr.ip()))?;
         inner.peer = Some(addr);
         Ok(())
     }
@@ -240,7 +259,15 @@ impl SocketTrait for UdpStream {
     }
 
     fn addr(&self) -> Option<SocketAddr> {
-        self.inner.lock().local
+        let inner = self.inner.lock();
+        let mut local = inner.local?;
+        if local.ip().is_unspecified() {
+            if let Some(peer) = inner.peer {
+                let nic = Network::route(peer.ip()).driver().ok()?;
+                local.set_ip(nic.ipv4_addr()?.0.into());
+            }
+        }
+        Some(local)
     }
 
     fn set_timeout(&mut self, timeout: Duration) {
@@ -272,6 +299,9 @@ impl SocketTrait for UdpStream {
         self.cloexec = enabled;
     }
 
+    fn description(&self) -> crate::fs::epoll::Description {
+        alloc::sync::Arc::downgrade(&self.inner) as crate::fs::epoll::Description
+    }
     fn as_any_ref(&self) -> &dyn Any {
         self
     }
@@ -288,6 +318,20 @@ impl SocketTrait for UdpStream {
         self.fd = Some(fd);
     }
 
+    fn queued(&self, output: bool) -> KResult<usize> {
+        if output {
+            return Err(Errno::ENOTTY);
+        }
+        let inner = self.inner.lock();
+        let mut set = SOCKET_SET.lock();
+        for handle in &inner.sockets {
+            let socket = set.get_mut::<Socket>(handle.0);
+            if inner.readable(socket) {
+                return Ok(socket.peek().map_or(0, |(bytes, _)| bytes.len()));
+            }
+        }
+        Ok(0)
+    }
     fn clone_as_box(&self) -> Box<dyn SocketTrait> {
         Box::new(self.clone())
     }

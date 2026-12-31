@@ -11,7 +11,6 @@ use crate::{
     arch::PAGE_SIZE,
     error::{fserror_to_kerror, Errno, KResult},
     fs::InodeOpType,
-    memory::FrameAlloc,
     process::thread::AddressSpace,
     utils::update_inode_time,
 };
@@ -28,12 +27,12 @@ pub(crate) fn sync(
     {
         let vm = space.lock();
         let mut cursor = range.start;
-        for area in vm.iter() {
+        for area in vm.arena.overlapping(range.clone()) {
             if !area.range.contains(&cursor) || area.ty == ArenaType::Reserved {
-                continue;
+                return Err(Errno::ENOMEM);
             }
             let end = area.range.end.min(range.end);
-            if let Some(file) = area.callback.shared_file() {
+            if let Some(file) = area.backing.callback().shared_file() {
                 spans.push((cursor..end, file.clone()));
             }
             cursor = end;
@@ -123,7 +122,7 @@ fn invalidate_aliases(
         let vm = space.lock();
         vm.iter()
             .filter_map(|a| {
-                let file = a.callback.shared_file()?;
+                let file = a.backing.callback().shared_file()?;
                 let base = file.offset(a.range.start);
                 let start = offsets.start.max(base);
                 let end = offsets.end.min(file.offset(a.range.end));
@@ -145,17 +144,7 @@ fn invalidate_aliases(
         }
         for addr in range.step_by(PAGE_SIZE) {
             let mut vm = space.lock();
-            let entry = vm.page_table().get_entry(VirtAddr::new(addr))?;
-            if !entry.present() || entry.dirty() {
-                continue;
-            }
-            // Preserve permissions in the non-present PTE. The next access
-            // faults in fresh bytes through the original file callback.
-            let frame = entry.target();
-            entry.set_present(false);
-            entry.set_target(phys!(0));
-            entry.update();
-            source.frame_allocator.dealloc(frame.as_u64())?;
+            source.discard_page(vm.page_table(), VirtAddr::new(addr))?;
         }
     }
     Ok(())

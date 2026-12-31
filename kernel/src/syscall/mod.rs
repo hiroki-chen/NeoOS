@@ -356,7 +356,9 @@ pub const SYS_MEMFD_CREATE: u64 = 319;
 pub const SYS_KEXEC_FILE_LOAD: u64 = 320;
 pub const SYS_BPF: u64 = 321;
 pub const SYS_EXECVEAT: u64 = 322;
+pub const SYS_STATX: u64 = 332;
 pub const SYS_FACCESSAT2: u64 = 439;
+pub const SYS_EPOLL_PWAIT2: u64 = 441;
 
 /// Users can hook this function to do something they want to do (mostly for debugging).
 #[linkage = "weak"]
@@ -436,6 +438,8 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
                         | SYS_SPLICE
                         | SYS_OPEN
                         | SYS_OPENAT
+                        | SYS_FLOCK
+                        | SYS_FCNTL
                         | SYS_READV
                         | SYS_WRITE
                         | SYS_WRITEV
@@ -455,7 +459,26 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
         }
         result
     };
-    if matches!(syscall_number, SYS_PSELECT6 | SYS_PPOLL) && result != Err(Errno::EINTR) {
+    if matches!(
+        syscall_number,
+        SYS_READ
+            | SYS_WRITE
+            | SYS_READV
+            | SYS_WRITEV
+            | SYS_RECVFROM
+            | SYS_SENDTO
+            | SYS_RECVMSG
+            | SYS_SENDMSG
+            | SYS_ACCEPT
+            | SYS_ACCEPT4
+    ) {
+        crate::fs::epoll::after_io(thread, syscall_registers[0]);
+    }
+    if matches!(
+        syscall_number,
+        SYS_PSELECT6 | SYS_PPOLL | SYS_EPOLL_PWAIT | SYS_EPOLL_PWAIT2
+    ) && result != Err(Errno::EINTR)
+    {
         select::restore_mask(thread);
     }
     // A signal may cancel a large pipe write while it waits for more room.
@@ -617,7 +640,16 @@ async fn do_handle_syscall(
         ),
         SYS_MKDIR => sys_mkdir(thread, ctx, syscall_registers),
         SYS_MKDIRAT => sys_mkdirat(thread, ctx, syscall_registers),
+        SYS_FCNTL
+            if matches!(
+                syscall_registers[1] as i32,
+                crate::fs::record_lock::F_GETLK..=crate::fs::record_lock::F_SETLKW
+            ) =>
+        {
+            crate::fs::record_lock::fcntl(thread, syscall_registers).await
+        }
         SYS_FCNTL => sys_fnctl(thread, ctx, syscall_registers),
+        SYS_FLOCK => sys_flock(thread, syscall_registers[0], syscall_registers[1] as i32).await,
         SYS_STATFS | SYS_FSTATFS => {
             sys_statfs(thread, syscall_number == SYS_FSTATFS, syscall_registers)
         }
@@ -630,7 +662,9 @@ async fn do_handle_syscall(
         SYS_EPOLL_CREATE => sys_epoll_create(thread, ctx, syscall_registers),
         SYS_EPOLL_CREATE1 => sys_epoll_create1(thread, ctx, syscall_registers),
         SYS_EPOLL_CTL => sys_epoll_ctl(thread, ctx, syscall_registers),
-        SYS_EPOLL_PWAIT | SYS_EPOLL_WAIT => sys_epoll_pwait(thread, ctx, syscall_registers).await,
+        SYS_EPOLL_PWAIT2 | SYS_EPOLL_PWAIT | SYS_EPOLL_WAIT => {
+            sys_epoll_pwait(thread, syscall_number, syscall_registers).await
+        }
         SYS_EVENTFD => sys_eventfd(thread, syscall_registers[0] as u32, 0),
         SYS_EVENTFD2 => sys_eventfd(
             thread,
@@ -638,6 +672,7 @@ async fn do_handle_syscall(
             syscall_registers[1] as u32,
         ),
         SYS_NEWFSTATAT => sys_newfstatat(thread, ctx, syscall_registers),
+        SYS_STATX => sys_statx(thread, syscall_registers),
         SYS_GETCWD => sys_getcwd(thread, ctx, syscall_registers),
 
         SYS_MMAP => sys_mmap(thread, ctx, syscall_registers),
@@ -645,7 +680,7 @@ async fn do_handle_syscall(
         SYS_MSYNC => sys_msync(thread, syscall_registers),
         SYS_MPROTECT => sys_mprotect(thread, ctx, syscall_registers),
         SYS_BRK => sys_brk(thread, ctx, syscall_registers),
-        SYS_MADVISE => sys_madvice(thread, ctx, syscall_registers),
+        SYS_MADVISE => sys_madvise(thread, syscall_registers),
 
         SYS_RT_SIGSUSPEND => {
             sys_rt_sigsuspend(thread, syscall_registers[0], syscall_registers[1]).await
@@ -690,6 +725,9 @@ async fn do_handle_syscall(
         SYS_TIMES => sys_times(thread, syscall_registers[0]),
         SYS_GETTIMEOFDAY => sys_gettimeofday(thread, ctx, syscall_registers),
         SYS_TIME => sys_time(thread, ctx, syscall_registers),
+        SYS_TIMER_CREATE..=SYS_TIMER_DELETE => {
+            crate::process::posix_timer::syscall(thread, syscall_number, syscall_registers)
+        }
         SYS_ALARM | SYS_GETITIMER | SYS_SETITIMER => {
             sys_itimer(thread, syscall_number, syscall_registers)
         }
@@ -710,6 +748,9 @@ async fn do_handle_syscall(
             .await
         }
         SYS_CLOCK_GETTIME => sys_clock_gettime(thread, ctx, syscall_registers),
+        SYS_CLOCK_GETRES => {
+            sys_clock_getres(thread, syscall_registers[0] as i32, syscall_registers[1])
+        }
         SYS_GETRLIMIT | SYS_SETRLIMIT | SYS_PRLIMIT64 => {
             sys_rlimit(thread, syscall_number, syscall_registers)
         }

@@ -9,6 +9,59 @@ terminal job control. Its filesystem layer uses [rCore FS](https://github.com/rc
 interfaces for APFS and SFS. [smoltcp](https://docs.rs/smoltcp/0.9.1/)
 provides TCP, UDP and raw sockets.
 
+NeoOS runs GCC, G++ and `rustc` inside the guest. GCC 9.5.0 has also
+[rebuilt itself on NeoOS](#compilers-in-neoos).
+
+## Kernel performance tests
+
+The NeoOS kernel passed the `stress-ng` file I/O and SMP scheduling tests.
+The figures below describe individual runs. Throughput varies with the
+workload and VM configuration.
+
+| Subsystem | Workload | Observed result |
+| --- | --- | --- |
+| SMP scheduling | `--cpu 8`, `--switch 4`, `--fork 4` | 99.88% CPU utilization across 8 cores, 1.93 million context switches/s and 1,800 forks/s |
+| IPC and fault handling | `--pipe 4`, `--fault 4` | 214,000 pipe ops/s and 8,813 fault iterations without a kernel panic |
+| Virtual memory | `--vm 4 --verify`, `--mmap` | 112,000 VM ops/s with no verification errors. No leaks observed after unmapping. |
+| APFS file I/O | `--hdd --verify`, `--dentry`, `fsync` | Read and write verification passed, including checks with `O_DIRECT`. |
+| Networking | `--sock`, `--sockfd` | External connections and SSH worked over `ens5f0`. Local socket tests exposed gaps in loopback, Unix sockets and Netlink support. |
+| System calls | Timers, `epoll`, `fcntl` | The runtime libraries and GCC bootstrap worked. Tests exposed gaps in `epoll`, `timer_create` and `fcntl` command 1038. |
+
+In a separate [APFS random-write test](doc/development.md#apfs-persistence-on-linux),
+four workers using `fsync` reached a median of 269,287 bogo ops/s over
+three 10-second runs on KVM with 36 vCPUs and 4 GiB of RAM. `stress-ng`
+unlinks its temporary files before writing, so this measures in-memory
+file operations and cannot establish durable disk IOPS.
+
+### What the tests uncovered
+
+- **Memory.** Merging mappings could take O(n²) time. The
+  [VMA index](doc/development.md#virtual-memory-areas) now locates the
+  insertion point in O(log n) time and checks at most two neighbors for a merge.
+- **APFS.** Concurrent `fsync` calls exposed the need for group commit.
+  [Directory tests](doc/development.md#memory-and-filesystem-counters) also
+  showed high CPU usage during repeated file creation and deletion.
+- **Compatibility.** The kernel now includes IPv4 loopback (`127.0.0.1`),
+  `AF_UNIX` sockets, read-only `AF_NETLINK` interface and address queries,
+  and `F_SET_FILE_RW_HINT` (`fcntl` command 1038).
+
+## Compilers in NeoOS
+
+The [three-stage GCC 9.5.0 bootstrap](doc/development.md#bootstrap-gcc-and-g-950-inside-neoos)
+passed the comparison between stages 2 and 3. The resulting GCC and G++
+compilers built and ran C11 and C++17 programs on NeoOS.
+
+The [POSIX threads build](doc/development.md#build-gcc-950-with-posix-threads-in-one-pass-inside-neoos)
+uses a single pass with `--disable-bootstrap --disable-lto`. The installed
+compiler reports the following configuration in the guest.
+
+```console
+$ gcc -v 2>&1 | grep -E '^(Target:|Thread model:|gcc version)'
+Target: x86_64-unknown-linux-musl
+Thread model: posix
+gcc version 9.5.0 (GCC)
+```
+
 ## Boot in QEMU
 
 On x86-64 Debian or Ubuntu, start with Rustup and a native C toolchain. Rustup reads

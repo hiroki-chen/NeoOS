@@ -4,9 +4,30 @@
 
 extern crate alloc;
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::ops::Range;
+use spin::RwLock;
 
 pub const BLOCK_SIZE: usize = 4096;
+
+/// Space charged by statfs for linked files. Sparse file lengths can
+/// collectively exceed usize even when every individual EOF fits in it.
+/// This lock is always taken last, never across allocation or device I/O.
+#[derive(Debug, Default)]
+pub(super) struct LinkedBlocks(RwLock<u128>);
+
+impl LinkedBlocks {
+    pub(super) fn total(&self) -> usize {
+        (*self.0.read()).min(usize::MAX as u128) as usize
+    }
+
+    pub(super) fn replace(&self, old: usize, new: usize) {
+        if old != new {
+            let mut total = self.0.write();
+            *total = *total - old as u128 + new as u128;
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DataError {
@@ -30,18 +51,32 @@ struct DiskRange {
     physical: usize,
 }
 
+/// Keep the smallest span covering edits to one page. The bytes between
+/// edits come from the same up-to-date view as a read through this inode.
+#[derive(Debug, Clone)]
+pub(super) struct Page {
+    pub bytes: Vec<u8>,
+    pub dirty: core::ops::Range<usize>,
+}
+
 #[derive(Debug)]
 pub(crate) struct FileData {
+    /// Only the live, named fork contributes. All hard links share this fork.
+    linked: Option<Arc<LinkedBlocks>>,
     extents: Vec<Extent>,
     /// Highest original byte (exclusive) still visible after truncation.
     base_len: usize,
     /// The last retained block has old bytes past the new EOF.
     trim_tail: bool,
     pub size: usize,
+    /// Lowest EOF since the current snapshot. A truncate followed by
+    /// regrowth must not expose bytes from the snapshot during rebase.
+    snapshot_limit: usize,
     /// Non-overlapping regions keyed by logical start, read before the base.
     ranges: BTreeMap<usize, DiskRange>,
-    /// Volatile writes on plain media or to unlinked open files.
-    pages: BTreeMap<usize, Vec<u8>>,
+    /// Shared by all handles until writeback. Unlinked files and plain
+    /// media keep these pages in memory for their entire lifetime.
+    pub(super) pages: BTreeMap<usize, Page>,
 }
 
 impl FileData {
@@ -57,13 +92,40 @@ impl FileData {
                 .ok_or(DataError::Invalid)?;
         }
         Ok(Self {
+            linked: None,
             size,
             base_len: size,
+            snapshot_limit: size,
             trim_tail: false,
             extents,
             ranges: BTreeMap::new(),
             pages: BTreeMap::new(),
         })
+    }
+
+    pub(super) fn attach(&mut self, usage: Arc<LinkedBlocks>, on_disk: usize) {
+        debug_assert!(self.linked.is_none());
+        usage.replace(on_disk, self.size.div_ceil(BLOCK_SIZE));
+        self.linked = Some(usage);
+    }
+
+    pub(super) fn native_blocks(&self) -> usize {
+        self.extents.iter().map(|e| e.len / BLOCK_SIZE).sum()
+    }
+
+    pub(super) fn unlink(&mut self) {
+        if let Some(usage) = self.linked.take() {
+            usage.replace(self.size.div_ceil(BLOCK_SIZE), 0);
+        }
+    }
+
+    fn set_size(&mut self, size: usize) {
+        if size != self.size {
+            if let Some(usage) = &self.linked {
+                usage.replace(self.size.div_ceil(BLOCK_SIZE), size.div_ceil(BLOCK_SIZE));
+            }
+            self.size = size;
+        }
     }
 
     /// Walk the original extents and the journal overlay once. Any byte
@@ -114,6 +176,75 @@ impl FileData {
             keep(pos, end);
         }
         clean
+    }
+
+    pub(super) fn freeze(&mut self) -> Self {
+        self.snapshot_limit = self.size;
+        Self {
+            linked: None,
+            extents: self.extents.clone(),
+            base_len: self.base_len,
+            trim_tail: self.trim_tail,
+            size: self.size,
+            snapshot_limit: self.snapshot_limit,
+            ranges: self.ranges.clone(),
+            pages: self.pages.clone(),
+        }
+    }
+
+    /// A file with no remaining directory entries has no on-disk owner.
+    /// Keep its native extents and any relocated log fragments out of the
+    /// allocator until the final handle closes or the file is truncated.
+    pub(super) fn pin_orphan(&self, container: u64, pins: &mut Vec<Range<u64>>) {
+        for extent in &self.extents {
+            let len = self.base_len.saturating_sub(extent.logical).min(extent.len);
+            if extent.physical_block != 0 && len != 0 {
+                pins.push(
+                    extent.physical_block..extent.physical_block + len.div_ceil(BLOCK_SIZE) as u64,
+                );
+            }
+        }
+        for (&offset, patch) in &self.ranges {
+            let block = (patch.physical / BLOCK_SIZE) as u64;
+            if block < container {
+                let end = patch.physical + (patch.end - offset);
+                pins.push(block..end.div_ceil(BLOCK_SIZE) as u64);
+            }
+        }
+    }
+
+    /// Every range comes from a single immutable source. A record never
+    /// crosses the journal cut, even after a partial overwrite splits it.
+    pub(super) fn retiring_patches<'a>(
+        &'a self,
+        retiring: &'a [Range<usize>; 2],
+    ) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+        self.ranges.iter().filter_map(|(&offset, patch)| {
+            retiring
+                .iter()
+                .any(|run| run.contains(&patch.physical))
+                .then_some((offset, patch.physical, patch.end - offset))
+        })
+    }
+
+    /// Change only the base. Patches appended after the cut are still
+    /// authoritative, including split fragments of overlapping writes.
+    pub(super) fn rebase_snapshot(
+        &mut self,
+        extents: Vec<Extent>,
+        size: usize,
+        suffix: &core::ops::Range<usize>,
+    ) {
+        if suffix.is_empty() {
+            self.rebase(extents);
+            return;
+        }
+        self.extents = extents;
+        self.base_len = size.min(self.snapshot_limit);
+        self.trim_tail = self.base_len < size && self.base_len % BLOCK_SIZE != 0;
+        self.ranges
+            .retain(|_, patch| suffix.contains(&patch.physical));
+        self.pages.clear();
     }
 
     /// Only after publishing the NXSB can we retire the journal overlay.
@@ -187,7 +318,7 @@ impl FileData {
             }
             let dst = &mut buf[done..done + n];
             if let Some(page) = self.pages.get(&(pos / BLOCK_SIZE)) {
-                dst.copy_from_slice(&page[within..within + n]);
+                dst.copy_from_slice(&page.bytes[within..within + n]);
             } else if let Err(err) = self.read_base(pos, dst, &mut read) {
                 return if done == 0 { Err(err) } else { Ok(done) };
             }
@@ -233,7 +364,7 @@ impl FileData {
         physical.checked_add(len).ok_or(DataError::Invalid)?;
         self.discard_ranges(offset, end);
         self.ranges.insert(offset, DiskRange { end, physical });
-        self.size = self.size.max(end);
+        self.set_size(self.size.max(end));
         Ok(())
     }
 
@@ -251,11 +382,21 @@ impl FileData {
             .map_err(|_| DataError::NoSpace)?;
         page.resize(BLOCK_SIZE, 0);
         let start = index * BLOCK_SIZE;
-        if preserve && start < self.base_len {
-            let n = (self.base_len - start).min(BLOCK_SIZE);
-            self.read_base(start, &mut page[..n], read)?;
+        if preserve && start < self.size {
+            let n = (self.size - start).min(BLOCK_SIZE);
+            // Two disjoint edits can later become one log record. Include
+            // older journal ranges and the boot archive in the gap.
+            if self.read_at(start, &mut page[..n], read)? != n {
+                return Err(DataError::Device);
+            }
         }
-        self.pages.insert(index, page);
+        self.pages.insert(
+            index,
+            Page {
+                bytes: page,
+                dirty: BLOCK_SIZE..BLOCK_SIZE,
+            },
+        );
         Ok(())
     }
 
@@ -270,8 +411,14 @@ impl FileData {
         self.load_page(index, src.len() < BLOCK_SIZE, read)?;
         self.discard_ranges(pos, pos + src.len());
         let page = self.pages.get_mut(&index).unwrap();
-        page[within..within + src.len()].copy_from_slice(src);
-        self.size = self.size.max(pos + src.len());
+        page.bytes[within..within + src.len()].copy_from_slice(src);
+        let end = within + src.len();
+        if page.dirty.is_empty() {
+            page.dirty = within..end;
+        } else {
+            page.dirty.start = page.dirty.start.min(within);
+            page.dirty.end = page.dirty.end.max(end);
+        }
         Ok(())
     }
 
@@ -287,15 +434,25 @@ impl FileData {
             let pos = offset + done;
             let n = (BLOCK_SIZE - pos % BLOCK_SIZE).min(buf.len() - done);
             if let Err(err) = self.write_page(pos, &buf[done..done + n], &mut read) {
-                return if done == 0 { Err(err) } else { Ok(done) };
+                if done == 0 {
+                    return Err(err);
+                }
+                break;
             }
             done += n;
+        }
+        // Only the first and last pages can be partial. A later page
+        // never needs bytes added earlier in this write. Charge the
+        // successful prefix once while the file is still locked.
+        if done != 0 {
+            self.set_size(self.size.max(offset + done));
         }
         Ok(done)
     }
 
     pub fn resize(&mut self, size: usize) {
         if size < self.size {
+            self.snapshot_limit = self.snapshot_limit.min(size);
             self.discard_ranges(size, self.size);
             if size < self.base_len {
                 self.base_len = size;
@@ -305,12 +462,17 @@ impl FileData {
             let within = size % BLOCK_SIZE;
             if within != 0 {
                 if let Some(page) = self.pages.get_mut(&index) {
-                    page[within..].fill(0);
+                    page.bytes[within..].fill(0);
+                    if page.dirty.start >= within {
+                        self.pages.remove(&index);
+                    } else {
+                        page.dirty.end = page.dirty.end.min(within);
+                    }
                 }
             }
             self.pages.split_off(&(index + usize::from(within != 0)));
         }
-        self.size = size;
+        self.set_size(size);
     }
 }
 

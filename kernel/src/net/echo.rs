@@ -11,7 +11,6 @@ use smoltcp::{
 };
 
 use crate::{
-    drivers::NETWORK_DRIVERS,
     error::{Errno, KResult},
     sync::mutex::SpinLock as Mutex,
 };
@@ -62,9 +61,8 @@ impl Echo {
             .into()
     }
 
-    pub fn interface() -> KResult<smoltcp::wire::Ipv4Cidr> {
-        let drivers = NETWORK_DRIVERS.read();
-        let nic = drivers.first().ok_or(Errno::ENETUNREACH)?;
+    pub fn interface(net: super::Network) -> KResult<smoltcp::wire::Ipv4Cidr> {
+        let nic = net.driver()?;
         let IpCidr::Ipv4(cidr) = nic.ip_addrs().first().copied().ok_or(Errno::ENETUNREACH)?;
         Ok(cidr)
     }

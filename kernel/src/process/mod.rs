@@ -28,6 +28,7 @@ pub mod alarm;
 pub mod credentials;
 pub mod event;
 mod init;
+pub mod posix_timer;
 pub(crate) use init::Embedded;
 pub mod ld;
 pub mod limits;
@@ -81,6 +82,7 @@ pub struct Process {
     pub execed: bool,
     pub cpu: usage::Accounting,
     pub real_timer: Option<alarm::Timer>,
+    pub timers: posix_timer::Timers,
     pub creds: credentials::Credentials,
     /// The thread lists.
     pub threads: Vec<u64>,
@@ -282,13 +284,15 @@ impl Process {
 
     #[inline]
     pub fn remove_file(&mut self, fd: u64) -> KResult<()> {
-        self.opened_files.remove(&fd).ok_or(Errno::EBADF)?;
+        let file = self.opened_files.remove(&fd).ok_or(Errno::EBADF)?;
+        crate::fs::record_lock::close(self.process_id, &file);
+        drop(file);
         if let Some(dir) = self.fd_dir.upgrade() {
             dir.remove_fd(fd);
         }
         for file in self.opened_files.values() {
             if let FileObject::Epoll(epoll) = file {
-                epoll.events.lock().remove(&fd);
+                epoll.prune();
             }
         }
         Ok(())
@@ -419,8 +423,10 @@ pub fn exit_process(process: &Arc<Mutex<Process>>, status: i32) {
     adopt_children(process);
     let mut p = process.lock();
     alarm::cancel(&mut p);
+    posix_timer::cancel_all(&mut p);
     p.stopped = false;
     p.wait_status = status;
+    crate::fs::record_lock::exit(p.process_id);
     p.opened_files.clear();
     if let Some(dir) = p.fd_dir.upgrade() {
         dir.clear_fds();

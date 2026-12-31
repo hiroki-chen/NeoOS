@@ -61,6 +61,8 @@ smoltcp = { version = "0.9.1", default-features = false, features = [
   "alloc",
   "log",
   "medium-ethernet",
+  "medium-ip",
+  "async",
   "socket-raw",
   "socket-icmp",
   "socket-udp",

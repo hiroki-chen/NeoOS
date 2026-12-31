@@ -25,7 +25,7 @@ use crate::{
     process::thread::{Thread, ThreadContext},
     sys::{
         Dirent, DirentType, EpollEvent, EpollFlags, EpollOp, PollEvents, Pollfd, Stat, StatFs,
-        AT_SYMLINK_NOFOLLOW, SEEK_CUR, SEEK_END, SEEK_SET,
+        Statx, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, SEEK_CUR, SEEK_END, SEEK_SET,
     },
     utils::{ptr::Ptr, split_path, update_inode_time, INODE_CHANGES},
 };
@@ -89,7 +89,14 @@ fn deadline(timeout: u64) -> Option<Duration> {
     (ms >= 0).then(|| tick_microsecond() + Duration::from_millis(ms as u64))
 }
 
-pub(super) fn readiness(file: &FileObject, events: u16) -> u16 {
+pub(crate) fn readiness(process: &crate::process::Process, file: &FileObject, events: u16) -> u16 {
+    if let FileObject::Epoll(e) = file {
+        return if e.readable(process) {
+            events & PollEvents::IN.bits()
+        } else {
+            0
+        };
+    }
     if let FileObject::File(f) = file {
         if let Some(pty) = f.pty() {
             return crate::sys::poll_mask(events, file.poll().unwrap_or_default(), pty.hung_up());
@@ -103,7 +110,13 @@ pub(super) fn readiness(file: &FileObject, events: u16) -> u16 {
         return PollEvents::ERR.bits();
     };
     let hung_up = matches!(file, FileObject::Socket(s) if s.hangup());
-    crate::sys::poll_mask(events, status, hung_up)
+    let mut mask = crate::sys::poll_mask(events, status, hung_up);
+    if events & PollEvents::RDHUP.bits() != 0
+        && matches!(file, FileObject::Socket(s) if s.read_shutdown())
+    {
+        mask |= PollEvents::RDHUP.bits();
+    }
+    mask
 }
 
 /// Upon successful completion, lseek() returns the resulting offset location as measured in bytes from the beginning of the
@@ -203,7 +216,7 @@ pub async fn sys_open(
     sys_openat(thread, regs).await
 }
 
-fn create_entry(
+pub(super) fn create_entry(
     proc: &Process,
     parent: &Arc<dyn INode>,
     name: &str,
@@ -320,6 +333,9 @@ fn prepare_open(
         Ok((inode, canonical, meta)) => {
             if exclusive {
                 return Err(Errno::EEXIST);
+            }
+            if meta.type_ == Kind::Socket {
+                return Err(Errno::ENXIO);
             }
             if meta.type_ == Kind::SymLink {
                 return Err(Errno::ELOOP);
@@ -447,14 +463,17 @@ pub async fn sys_sync_file(thread: &Arc<Thread>, fd: u64, data_only: bool) -> KR
         }
     };
     #[cfg(all(feature = "apfs", feature = "apfs_write"))]
-    if crate::process::scheduler::runnable() > 1
-        && inode
-            .as_any_ref()
-            .is::<crate::fs::apfs::AppleFileSystemInode>()
+    if let Some(node) = inode
+        .as_any_ref()
+        .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>()
     {
-        // One scheduling opportunity for ready writers to join this
-        // publication. No timer delay and no handoff on a lone writer.
-        crate::process::Yield::default().await;
+        if node.sync_is_complete() {
+            return Ok(0);
+        }
+        // Allow ready writers to join an actual publication.
+        if crate::process::scheduler::runnable() > 1 {
+            crate::process::Yield::default().await;
+        }
     }
     let result = if data_only {
         inode.sync_data()
@@ -554,7 +573,8 @@ pub async fn sys_ioctl(
     let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
     const FIONBIO: u32 = 0x5421;
     if cmd as u32 == FIONBIO {
-        let enabled = thread.vm().lock().get_slice::<i32>(arg1, 1)?[0] != 0;
+        let input = thread.vm().lock().get_slice::<i32>(arg1, 1)?;
+        let enabled = input[0] != 0;
         match file {
             FileObject::Socket(mut socket) => socket.set_nonblocking(enabled)?,
             FileObject::File(file) => file
@@ -570,15 +590,13 @@ pub async fn sys_ioctl(
         if cmd as u32 & 0xff00 == 0x8900 {
             return super::interface::ioctl(thread, cmd as u32, arg1);
         }
-        if let Some(local) = s
-            .as_any_ref()
-            .downcast_ref::<crate::net::unix::UnixSocket>()
-        {
-            match cmd as u32 {
-                0x541b => return write_user_record(thread, arg1, local.available() as i32),
-                _ => return Err(Errno::ENOTTY),
+        return match cmd as u32 {
+            0x541b | 0x5411 => {
+                let count = s.queued(cmd as u32 == 0x5411)?;
+                write_user_record(thread, arg1, count as i32)
             }
-        }
+            _ => Err(Errno::ENOTTY),
+        };
     }
     if let FileObject::File(f) = &file {
         if let Some(pipe) = f.pipe() {
@@ -627,7 +645,7 @@ pub async fn sys_poll(
             } else {
                 let proc = thread.parent.lock();
                 match proc.get_fd_ref(fd.fd as u64) {
-                    Ok(file) => readiness(file, fd.events),
+                    Ok(file) => readiness(&proc, file, fd.events),
                     Err(_) => PollEvents::INVAL.bits(),
                 }
             };
@@ -819,7 +837,7 @@ pub fn sys_fchdir(thread: &Thread, fd: u64) -> KResult<usize> {
     if (current.dev, current.inode) != (meta.dev, meta.inode) {
         return Err(Errno::ENOENT);
     }
-    proc.cwd = dir.path.clone();
+    proc.cwd = String::from(dir.path.as_ref());
     crate::fs::proc::PROC_FS.refresh(&proc);
     Ok(0)
 }
@@ -1110,6 +1128,40 @@ pub fn sys_newfstatat(
     let filename = read_path(thread, filename)?;
 
     do_stat(thread, dfd, filename, statbuf as *mut Stat, flag)
+}
+
+pub fn sys_statx(thread: &Thread, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    const AT_NO_AUTOMOUNT: u64 = 0x800;
+    const AT_STATX_SYNC_TYPE: u64 = 0x6000;
+    const STATX_RESERVED: u32 = 0x8000_0000;
+    let [dirfd, path, flags, mask, buf, ..] = regs;
+    let flags = flags as u32 as u64;
+    let mask = mask as u32;
+    // Metadata is local. FORCE_SYNC and DONT_SYNC are mutually exclusive.
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE) != 0
+        || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
+        || mask & STATX_RESERVED != 0
+    {
+        return Err(Errno::EINVAL);
+    }
+    let name = if path == 0 && flags & AT_EMPTY_PATH != 0 {
+        String::new()
+    } else {
+        read_path(thread, path)?
+    };
+    let (status, inode) = stat_at(thread, dirfd as u32 as u64, &name, flags)?;
+    #[cfg(feature = "apfs")]
+    let birth = inode
+        .as_ref()
+        .filter(|_| mask & Statx::BTIME != 0)
+        .and_then(|node| {
+            node.as_any_ref()
+                .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>()
+        })
+        .map(|node| node.creation_time());
+    #[cfg(not(feature = "apfs"))]
+    let birth = None;
+    write_user_record(thread, buf, Statx::new(status, birth, mask))
 }
 
 pub fn sys_accessat(
@@ -1520,19 +1572,26 @@ pub fn sys_fstat(
     let fd = syscall_registers[0];
     let stat = syscall_registers[1];
 
+    let (status, _) = stat_fd(thread, fd)?;
+    write_user_record(thread, stat, status)
+}
+
+fn stat_fd(thread: &Thread, fd: u64) -> KResult<(Stat, Option<Arc<dyn INode>>)> {
     let file = thread.parent.lock().get_fd_ref(fd)?.clone();
-    let status = match file {
-        FileObject::File(file) => Stat::from(file.metadata().map_err(fserror_to_kerror)?),
+    match file {
+        FileObject::File(file) => Ok((
+            Stat::from(file.metadata().map_err(fserror_to_kerror)?),
+            Some(file.inode),
+        )),
         FileObject::Socket(socket) => {
             let local = socket
                 .as_any_ref()
                 .downcast_ref::<crate::net::unix::UnixSocket>()
                 .ok_or(Errno::EBADF)?;
-            Stat::socket(local.inode())
+            Ok((Stat::socket(local.inode()), None))
         }
-        _ => return Err(Errno::EBADF),
-    };
-    write_user_record(thread, stat, status)
+        _ => Err(Errno::EBADF),
+    }
 }
 
 /// This system call is used to add, modify, or remove entries in the interest list of the epoll(7) instance referred to by the file descriptor epfd. It requests that the operation op be performed for the target file descriptor, fd.
@@ -1547,17 +1606,9 @@ pub fn sys_epoll_ctl(
     let fd = syscall_registers[2];
     let event = syscall_registers[3];
 
-    let mut proc = thread.parent.lock();
-    if fd == epfd {
-        return Err(Errno::EINVAL);
-    }
-    if !proc.fd_exists(fd) {
-        return Err(Errno::EBADF);
-    }
-
-    let epoll = proc.get_fd(epfd)?;
-
-    if let FileObject::Epoll(epoll) = epoll {
+    let proc = thread.parent.lock();
+    let file = proc.get_fd_ref(fd)?;
+    if let FileObject::Epoll(epoll) = proc.get_fd_ref(epfd)? {
         let op = EpollOp::try_from(op).map_err(|_| Errno::EINVAL)?;
         let event = if op == EpollOp::EpollCtlDel {
             EpollEvent {
@@ -1569,10 +1620,9 @@ pub fn sys_epoll_ctl(
             unsafe { input.read()? }
         };
 
-        epoll.epoll_ctl(fd, op, event)
+        epoll.epoll_ctl(fd, file, op, event)
     } else {
-        // Does not support epoll.
-        Err(Errno::EPERM)
+        Err(Errno::EINVAL)
     }
 }
 
@@ -1583,45 +1633,35 @@ pub fn sys_epoll_ctl(
 ///
 pub async fn sys_epoll_pwait(
     thread: &Arc<Thread>,
-    _ctx: &mut ThreadContext,
+    op: u64,
     regs: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
     let max = regs[2] as i32;
-    if max <= 0 {
+    if max <= 0 || max > i32::MAX / core::mem::size_of::<EpollEvent>() as i32 {
         return Err(Errno::EINVAL);
     }
-    let until = deadline(regs[3]);
+    let until = if op == super::SYS_EPOLL_PWAIT2 {
+        super::select::timeout(thread, regs[3], true)?
+    } else {
+        deadline(regs[3])
+    };
+    if op != super::SYS_EPOLL_WAIT {
+        super::select::temporary_mask(thread, regs[4], regs[5])?;
+    }
+    let epoll = {
+        let p = thread.parent.lock();
+        let FileObject::Epoll(e) = p.get_fd_ref(regs[0])? else {
+            return Err(Errno::EINVAL);
+        };
+        e.clone()
+    };
+    // Check the destination before consuming any one-shot or edge events.
+    thread
+        .vm()
+        .lock()
+        .get_mut_slice::<EpollEvent>(regs[1], max as usize)?;
     loop {
-        let mut result = Vec::new();
-        {
-            let proc = thread.parent.lock();
-            let FileObject::Epoll(epoll) = proc.get_fd_ref(regs[0])? else {
-                return Err(Errno::EINVAL);
-            };
-            let mut events = epoll.events.lock();
-            for (&fd, event) in events.iter_mut() {
-                let Ok(file) = proc.get_fd_ref(fd) else {
-                    continue;
-                };
-                let requested = event.events;
-                if requested == EpollFlags::EPOLLONESHOT {
-                    continue;
-                }
-                let bits = readiness(file, requested.bits() as u16);
-                if bits != 0 {
-                    result.push(EpollEvent {
-                        events: EpollFlags::from_bits_truncate(bits as u32),
-                        data: event.data,
-                    });
-                    if requested.contains(EpollFlags::EPOLLONESHOT) {
-                        event.events = EpollFlags::EPOLLONESHOT;
-                    }
-                    if result.len() == max as usize {
-                        break;
-                    }
-                }
-            }
-        }
+        let result = epoll.collect(&thread.parent.lock(), max as usize);
         if !result.is_empty() {
             let output = thread
                 .vm()
@@ -1716,7 +1756,7 @@ pub fn sys_epoll_create(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    let size = syscall_registers[0] as isize;
+    let size = syscall_registers[0] as i32;
     if size <= 0 {
         return Err(Errno::EINVAL);
     }
@@ -1734,6 +1774,9 @@ pub fn sys_epoll_create1(
 ) -> KResult<usize> {
     let flags = syscall_registers[0];
 
+    if flags & !0x80000 != 0 {
+        return Err(Errno::EINVAL);
+    }
     do_epoll_create(thread, flags != 0)
 }
 
@@ -1787,6 +1830,44 @@ pub fn sys_mkdirat(
     let mode = syscall_registers[2];
 
     create_at(thread, dirfd, pathname, Kind::Dir, mode)
+}
+
+pub async fn sys_flock(thread: &Thread, fd: u64, op: i32) -> KResult<usize> {
+    const LOCK_SH: i32 = 1;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+    let (inode, options) = {
+        let proc = thread.parent.lock();
+        let FileObject::File(file) = proc.get_fd_ref(fd)? else {
+            return Err(Errno::EOPNOTSUPP);
+        };
+        if file.ty.is_stream() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        (file.inode.clone(), file.file_option.clone())
+    };
+    let exclusive = match op & !LOCK_NB {
+        LOCK_SH => false,
+        LOCK_EX => true,
+        LOCK_UN => {
+            options.write().flock = None;
+            return Ok(0);
+        }
+        _ => return Err(Errno::EINVAL),
+    };
+    let meta = inode.metadata().map_err(fserror_to_kerror)?;
+    if !matches!(meta.type_, Kind::File | Kind::Dir) {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let key = (meta.dev, meta.inode);
+    while !options.write().try_flock(key, exclusive) {
+        if op & LOCK_NB != 0 {
+            return Err(Errno::EAGAIN);
+        }
+        wait_for_interrupt().await;
+    }
+    Ok(0)
 }
 
 /// fcntl() performs one of the operations on the open file descriptor fd. The operation is determined by cmd.
@@ -1869,13 +1950,30 @@ fn do_stat(
     statbuf: *mut Stat,
     flag: u64,
 ) -> KResult<usize> {
-    let follow_symlink = flag & AT_SYMLINK_NOFOLLOW == 0;
-    let (_, _, metadata) =
-        thread
-            .parent
-            .lock()
-            .resolve_with_metadata(dfd, &filename, follow_symlink)?;
-    write_user_record(thread, statbuf as u64, Stat::from(metadata))
+    let (status, _) = stat_at(thread, dfd, &filename, flag)?;
+    write_user_record(thread, statbuf as u64, status)
+}
+
+fn stat_at(
+    thread: &Thread,
+    dirfd: u64,
+    path: &str,
+    flags: u64,
+) -> KResult<(Stat, Option<Arc<dyn INode>>)> {
+    let path = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        if dirfd as i32 != AT_FDCWD as i32 {
+            return stat_fd(thread, dirfd);
+        }
+        "."
+    } else {
+        path
+    };
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let (node, _, metadata) = thread
+        .parent
+        .lock()
+        .resolve_with_metadata(dirfd, path, follow)?;
+    Ok((Stat::from(metadata), Some(node)))
 }
 
 pub fn sys_mknodat(thread: &Arc<Thread>, dirfd: u64, path: u64, mode: u64) -> KResult<usize> {

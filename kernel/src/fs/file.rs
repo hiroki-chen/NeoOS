@@ -18,7 +18,7 @@ use crate::{
     function, kwarn,
     memory::KernelFrameAllocator,
     mm::{
-        callback::{FileArenaCallback, FileMapMode},
+        callback::{Backing, FileArenaCallback, FileMapMode},
         Arena, ArenaType,
     },
     net::Socket,
@@ -45,18 +45,6 @@ bitflags! {
         }
 }
 
-/// flock - apply or remove an advisory lock on an open file.
-/// There are two types of locks that can be applied to a file using the FLOCK system call in Linux:
-/// * None (no lock!)
-/// * Shared locks
-/// * Exclusive locks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Flock {
-    NONE,
-    SHARED,
-    EXLUSIVE,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(C)]
 pub enum FileType {
@@ -73,12 +61,12 @@ impl FileType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct FileOption {
     /// How the file is opened.
     pub open_option: FileOpenOption,
-    /// File lock.
-    pub flock: Flock,
+    /// Owned by the open description until unlock or the last close.
+    pub(crate) flock: Option<super::flock::Lock>,
     /// Offset.
     pub offset: u64,
     /// Advisory write lifetime for this open file description, shared by dup and fork.
@@ -102,8 +90,9 @@ pub enum Seek {
 pub struct File {
     /// The INode `File` points to.
     pub inode: Arc<dyn INode>,
-    /// Canonical path at open time, or a synthetic descriptor name.
-    pub path: String,
+    /// Immutable open-time name. Pinning the file for a syscall must not
+    /// allocate and copy the path on every read or write.
+    pub path: Arc<str>,
     /// File descriptor flags are miscellaneous attributes of a file descriptor. These flags are associated with particular
     /// file descriptors, so that if you have created duplicate file descriptors from a single opening of a file, each
     /// descriptor has its own set of flags.
@@ -150,10 +139,10 @@ impl File {
                 None
             },
             inode,
-            path,
+            path: path.into(),
             fd_cloexec,
             file_option: Arc::new(RwLock::new(FileOption {
-                flock: Flock::NONE,
+                flock: None,
                 open_option,
                 offset: 0,
                 write_hint: 0,
@@ -233,17 +222,17 @@ impl File {
         vm.add(Arena {
             range: area.start_vaddr as u64..area.end_vaddr as u64,
             flags: prot.into(),
-            callback: Box::new(FileArenaCallback {
+            backing: Backing::File(Box::new(FileArenaCallback {
                 file: self.inode.clone(),
                 mode,
                 mem_start: area.start_vaddr as _,
                 file_start: area.offset as _,
                 file_end: (area.offset + (area.end_vaddr - area.start_vaddr)) as _,
                 frame_allocator: KernelFrameAllocator,
-            }),
+            })),
             // Heap ?!
             ty: ArenaType::Heap,
-            name: self.path.clone(),
+            name: self.path.to_string().into(),
         });
 
         Ok(())
@@ -556,8 +545,7 @@ impl FileObject {
     pub fn ioctl(&self, cmd: u64, args: [u64; 3]) -> KResult<usize> {
         match self {
             FileObject::File(file) => file.io_control(cmd, args[0]),
-            FileObject::Socket(socket) => Ok(0),
-            _ => unimplemented!(),
+            _ => Err(Errno::ENOTTY),
         }
     }
 
@@ -593,7 +581,15 @@ impl FileObject {
                 FcntlCommand::FGetfl => Ok(2 | if socket.nonblocking() { 0x800 } else { 0 }),
                 _ => Ok(0),
             },
-            FileObject::Epoll(_) => Ok(0),
+            FileObject::Epoll(e) => match FcntlCommand::from(cmd) {
+                FcntlCommand::FGetfd => Ok(e.epoll_cloexec as usize),
+                FcntlCommand::FSetfd => {
+                    e.epoll_cloexec = arg & 1 != 0;
+                    Ok(0)
+                }
+                FcntlCommand::FGetfl => Ok(2),
+                _ => Err(Errno::EINVAL),
+            },
         }
     }
 
@@ -609,7 +605,7 @@ impl FileObject {
                         let thread = current()?;
                         send_signal(
                             thread.parent.clone(),
-                            thread.id as i64,
+                            thread.id() as i64,
                             SigInfo::new(Signal::SIGPIPE as i32, 0),
                         );
                     }
@@ -632,6 +628,9 @@ impl FileObject {
                     .downcast_ref::<crate::fs::devfs::tty::TtyInode>()
                 {
                     tty.check_job(false, None).await?;
+                    if !buf.is_empty() {
+                        tty.wait_output(file.nonblocking()).await?;
+                    }
                 }
                 file.write_buf(buf)
             }
@@ -687,7 +686,11 @@ impl FileObject {
                 copy.set_cloexec(o_cloexec != 0);
                 Ok(Self::Socket(copy))
             }
-            _ => Err(Errno::EBADF),
+            Self::Epoll(e) => {
+                let mut copy = e.clone();
+                copy.epoll_cloexec = o_cloexec != 0;
+                Ok(Self::Epoll(copy))
+            }
         }
     }
 }

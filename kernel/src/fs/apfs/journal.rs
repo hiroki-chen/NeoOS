@@ -7,6 +7,7 @@ use super::{AppleFileSystem, AppleFileSystemInode, Device, DrecFlags, JDrecVal, 
 use crate::error::{Errno, KResult};
 use crate::{function, kinfo};
 use alloc::{sync::Arc, vec, vec::Vec};
+use core::ops::Range;
 use crc::{Crc, Table, CRC_32_ISO_HDLC};
 use rcore_fs::vfs::{FileSystem, FileType, FsError, FsInfo, INode, Result as FsResult};
 
@@ -18,6 +19,12 @@ use {
     crate::arch::cpu::tsc,
     stats::{status_polls, CommitStats},
 };
+
+#[path = "pressure.rs"]
+mod pressure;
+#[path = "writeback.rs"]
+mod writeback;
+pub(super) use pressure::Pressure;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "journal_crc.rs"]
@@ -35,6 +42,42 @@ static CRC: Crc<u32, Table<16>> = Crc::<u32, Table<16>>::new(&CRC_32_ISO_HDLC);
 // Version 1 is the original archive-based log, before native checkpoints.
 const LEGACY_MAGIC: &[u8; 8] = b"NEOCMT01";
 const MAGIC: &[u8; 8] = b"NEOCMT02";
+const SPLIT: &[u8; 8] = b"NEOCMT03";
+const PREPARED: &[u8; 8] = b"NEOPRE03";
+
+// The suffix appended while a checkpoint is being built stays in place.
+// The next append stream takes the larger contiguous side. A checkpoint
+// consumes the entire previous suffix, so at most two runs are ever live.
+fn window(held: &Range<usize>) -> Range<usize> {
+    if held.start - START > JOURNAL_SIZE - held.end {
+        START..held.start
+    } else {
+        held.end..JOURNAL_SIZE
+    }
+}
+
+fn header(xid: u64, held: &Range<usize>, end: usize, prepare: Option<u64>) -> [u8; SECTOR] {
+    let mut block = [0; SECTOR];
+    let magic = if let Some(previous) = prepare {
+        block[48..56].copy_from_slice(&previous.to_le_bytes());
+        PREPARED
+    } else if !held.is_empty() {
+        SPLIT
+    } else if xid == 0 {
+        LEGACY_MAGIC
+    } else {
+        MAGIC
+    };
+    block[8..16].copy_from_slice(magic);
+    block[16..24].copy_from_slice(&(end as u64).to_le_bytes());
+    block[24..32].copy_from_slice(&xid.to_le_bytes());
+    if prepare.is_some() || !held.is_empty() {
+        block[32..40].copy_from_slice(&(held.start as u64).to_le_bytes());
+        block[40..48].copy_from_slice(&(held.end as u64).to_le_bytes());
+    }
+    seal(&mut block);
+    block
+}
 
 pub(super) const CREATE: u8 = 1;
 pub(super) const MKDIR: u8 = 2;
@@ -49,6 +92,9 @@ pub(super) const MKFIFO: u8 = 10;
 pub(super) const FIFO_ATTR: u8 = 11;
 pub(super) const SYMLINK: u8 = 12;
 pub(super) const SYMLINK_ATTR: u8 = 13;
+pub(super) const RESERVE_CNID: u8 = 14;
+pub(super) const MKSOCK: u8 = 15;
+pub(super) const SOCKET_ATTR: u8 = 16;
 
 // Pending records in RAM can coexist with either Published or Staged.
 // The two intermediate barrier states are private to the journal writer.
@@ -66,7 +112,11 @@ pub(super) struct Journal {
     // Logical end including the unpublished suffix. FileData points at
     // final physical addresses even while records are in memory.
     end: usize,
+    held: Range<usize>,
+    stale_prepare: bool,
     pending: Vec<Record>,
+    cache: writeback::Cache,
+    activity: pressure::Activity,
     next_slot: usize,
     xid: u64,
     phase: Phase,
@@ -176,18 +226,20 @@ impl Record {
         payload
             .try_reserve_exact(bytes.len())
             .map_err(|_| FsError::NoDeviceSpace)?;
-        // Fault in each user page once. Checksum the resident snapshot
-        // while hot, never the possibly changing source. These loops run
-        // before taking the transaction, inode and journal locks for writes.
+        payload.extend_from_slice(bytes);
+        Ok(Self::from_payload(op, id, arg, payload))
+    }
+
+    // Only checksum the final resident bytes, never mutable user memory.
+    fn from_payload(op: u8, id: u64, arg: u64, payload: Vec<u8>) -> Self {
+        debug_assert!(payload.len() <= MAX_RECORD);
         #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
         let mut crc_cycles = 0;
         let mut sectors_crc = 0;
-        for chunk in bytes.chunks(4096) {
-            let start = payload.len();
-            payload.extend_from_slice(chunk);
+        for chunk in payload.chunks(4096) {
             #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
             let begin = tsc();
-            let (blocks, _) = payload[start..].as_chunks::<SECTOR>();
+            let (blocks, _) = chunk.as_chunks::<SECTOR>();
             #[cfg(target_arch = "x86_64")]
             let accelerated = journal_crc::try_update(sectors_crc, blocks.as_flattened());
             #[cfg(not(target_arch = "x86_64"))]
@@ -217,14 +269,14 @@ impl Record {
         header[4] = op;
         header[8..16].copy_from_slice(&id.to_le_bytes());
         header[16..24].copy_from_slice(&arg.to_le_bytes());
-        header[24..32].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-        Ok(Self {
+        header[24..32].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        Self {
             header,
             payload,
             sectors_crc,
             #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
             crc_cycles,
-        })
+        }
     }
 
     fn len(&self) -> usize {
@@ -327,15 +379,25 @@ pub(crate) fn journal_start(dev: &dyn Device, container_end: usize) -> KResult<O
 
 impl Journal {
     // Count only record sectors. The two header slots can never be used
-    // for records. end includes pending and staged records with padding.
+    // for records. Include reservations for pages without a disk address.
     fn info(&self) -> FsInfo {
-        let free = (JOURNAL_SIZE - self.end) / SECTOR;
+        let active = window(&self.held);
+        let free = (JOURNAL_SIZE
+            - START
+            - self.held.len()
+            - (self.end - active.start)
+            - self.cache.reserved)
+            / SECTOR;
         FsInfo {
             bsize: SECTOR,
             frsize: SECTOR,
             blocks: (JOURNAL_SIZE - START) / SECTOR,
             bfree: free,
-            bavail: if self.phase == Phase::Failed { 0 } else { free },
+            bavail: if self.phase == Phase::Failed {
+                0
+            } else {
+                self.remaining() / SECTOR
+            },
             files: 0,
             ffree: 0,
             namemax: 255,
@@ -347,9 +409,10 @@ impl Journal {
             return Ok(None);
         };
         let mut block = [0; SECTOR];
-        let mut best = None;
+        let mut best: Option<(usize, usize, Range<usize>)> = None;
         let mut previous = false;
         let mut virgin = false;
+        let mut stale_prepare = false;
         for slot in 0..2 {
             read(dev, start + SECTOR * slot, &mut block)?;
             if block == [0; SECTOR] {
@@ -363,11 +426,34 @@ impl Journal {
             }
             let base = match &block[8..16] {
                 b"NEOCMT01" => 0,
-                b"NEOCMT02" => word(&block, 24),
+                b"NEOCMT02" | b"NEOCMT03" | b"NEOPRE03" => word(&block, 24),
                 _ => return Err(Errno::EIO),
             };
             let end = word(&block, 16) as usize;
-            if !(START..=JOURNAL_SIZE).contains(&end) || end % SECTOR != 0 || base > xid {
+            let held = match &block[8..16] {
+                b"NEOCMT03" | b"NEOPRE03" => word(&block, 32) as usize..word(&block, 40) as usize,
+                _ => START..START,
+            };
+            if held.start < START
+                || held.start > held.end
+                || held.end > JOURNAL_SIZE
+                || held.start % SECTOR != 0
+                || held.end % SECTOR != 0
+                || (held.is_empty() && held.start != START)
+            {
+                return Err(Errno::EIO);
+            }
+            let active = window(&held);
+            if &block[8..16] == PREPARED
+                && word(&block, 48) == xid
+                && base == xid.checked_add(1).ok_or(Errno::EIO)?.max(2)
+            {
+                // NXSB did not switch. The other header still covers both
+                // generations. Overwrite this prepare before a later switch.
+                stale_prepare = true;
+                continue;
+            }
+            if !(active.start..=active.end).contains(&end) || end % SECTOR != 0 || base > xid {
                 // A newer commit may already have reused sectors from this
                 // generation. Never apply it to an older APFS snapshot.
                 return Err(Errno::EIO);
@@ -375,19 +461,23 @@ impl Journal {
             if base < xid {
                 // The APFS commit reached disk before the journal reset.
                 previous = true;
-            } else if best.is_none_or(|(prev, _)| end > prev) {
-                best = Some((end, 1 - slot));
+            } else if best.as_ref().is_none_or(|(prev, _, _)| end > *prev) {
+                best = Some((end, 1 - slot, held));
             }
         }
-        let (end, next_slot) = match best {
+        let (end, next_slot, held) = match best {
             Some(best) => best,
-            None if virgin || previous => (START, 0),
+            None if !stale_prepare && (virgin || previous) => (START, 0, START..START),
             None => return Err(Errno::EIO),
         };
         Ok(Some(Self {
             start,
             end,
+            activity: pressure::Activity::new(end != START || !held.is_empty()),
+            held,
+            stale_prepare,
             pending: Vec::new(),
+            cache: writeback::Cache::default(),
             next_slot,
             xid,
             phase: Phase::Published,
@@ -414,15 +504,10 @@ impl Journal {
                 self.stats.first_barrier(tsc().saturating_sub(begin));
             }
             self.phase = Phase::RecordsDurable;
-        } else if self.phase != Phase::Published || end != START {
+        } else if self.phase != Phase::Published || end != window(&self.held).start {
             return Err(Errno::EIO);
         }
-        let mut commit = [0u8; SECTOR];
-        let magic = if self.xid == 0 { LEGACY_MAGIC } else { MAGIC };
-        commit[8..16].copy_from_slice(magic);
-        commit[16..24].copy_from_slice(&(end as u64).to_le_bytes());
-        commit[24..32].copy_from_slice(&self.xid.to_le_bytes());
-        seal(&mut commit);
+        let commit = header(self.xid, &self.held, end, None);
         if dev.write_buf_at(self.start + self.next_slot * SECTOR, &commit)? != SECTOR {
             return Err(Errno::EIO);
         }
@@ -437,17 +522,70 @@ impl Journal {
         }
         self.phase = Phase::Published;
         self.next_slot ^= 1;
+        self.stale_prepare = false;
         self.end = end;
         Ok(())
     }
 
-    /// Keep enough headroom to finish the caller's write and metadata.
-    pub(super) fn needs_checkpoint(&self) -> bool {
-        self.phase != Phase::Failed && self.end >= JOURNAL_SIZE * 3 / 4
+    pub(super) fn dirty(&self) -> bool {
+        !self.held.is_empty() || self.end != START || self.cache.reserved != 0
     }
 
-    pub(super) fn dirty(&self) -> bool {
-        self.end != START
+    pub(super) fn cursor(&self) -> usize {
+        self.end
+    }
+
+    pub(super) fn retiring(&self) -> [Range<usize>; 2] {
+        [
+            self.start + self.held.start..self.start + self.held.end,
+            self.start + window(&self.held).start..self.start + self.end,
+        ]
+    }
+
+    pub(super) fn remaining(&self) -> usize {
+        window(&self.held).end - self.end - self.cache.reserved
+    }
+
+    /// Before switching NXSB, make both outcomes recoverable. The last
+    /// published header names the full log for the old NXSB. A prepared
+    /// header in the alternate slot names just the suffix for the new one.
+    pub(super) fn prepare(
+        &mut self,
+        dev: &dyn Device,
+        cut: usize,
+        xid: u64,
+    ) -> KResult<Range<usize>> {
+        if self.phase != Phase::Published
+            || !self.pending.is_empty()
+            || !(window(&self.held).start..=self.end).contains(&cut)
+            || xid != self.xid.checked_add(1).ok_or(Errno::EIO)?.max(2)
+        {
+            return Err(Errno::EIO);
+        }
+        let held = if cut == self.end {
+            START..START
+        } else {
+            cut..self.end
+        };
+        if !held.is_empty() || self.stale_prepare {
+            let prepared = header(xid, &held, window(&held).start, Some(self.xid));
+            if !matches!(
+                dev.write_buf_at(self.start + self.next_slot * SECTOR, &prepared),
+                Ok(SECTOR)
+            ) || dev.sync().is_err()
+            {
+                self.fail();
+                return Err(Errno::EIO);
+            }
+            self.next_slot ^= 1;
+        }
+        Ok(self.start + held.start..self.start + held.end)
+    }
+
+    pub(super) fn switch(&mut self, suffix: &Range<usize>) {
+        self.held = suffix.start - self.start..suffix.end - self.start;
+        self.end = window(&self.held).start;
+        self.activity = pressure::Activity::new(!self.held.is_empty());
     }
 
     /// Only call after flushing the new native checkpoint and switching all
@@ -460,7 +598,7 @@ impl Journal {
         // With both headers reset we can reuse the first record without
         // leaving a fallback header pointing at overwritten data.
         for _ in 0..2 {
-            if self.publish(dev, START).is_err() {
+            if self.publish(dev, window(&self.held).start).is_err() {
                 self.fail();
                 return Err(FsError::DeviceError);
             }
@@ -472,10 +610,11 @@ impl Journal {
         if self.phase == Phase::Failed {
             return Err(FsError::DeviceError);
         }
-        let end = self.end + record.len();
-        if end > JOURNAL_SIZE {
+        if record.len() > self.remaining() {
             return Err(FsError::NoDeviceSpace);
         }
+        let user_change = !matches!(record.header[4], WRITE | RESERVE_CNID);
+        let end = self.end + record.len();
         let physical = self.start + self.end + HEADER;
         let first = self.pending.first().map_or(self.end, Record::pos);
         self.pending
@@ -493,10 +632,14 @@ impl Journal {
             self.pending.clear();
         }
         self.end = end;
+        if user_change {
+            self.note_mutation();
+        }
         Ok(physical)
     }
 
     pub(super) fn flush(&mut self, dev: &dyn Device) -> FsResult<()> {
+        self.drain_pages(dev)?;
         self.flush_with(dev, &mut [])
     }
 
@@ -539,7 +682,7 @@ impl Journal {
                 record.finalize(end);
                 end += record.len();
             }
-            if end > JOURNAL_SIZE {
+            if end > window(&self.held).end {
                 return Err(FsError::NoDeviceSpace);
             }
             self.stage(dev, frames)?;
@@ -561,40 +704,51 @@ impl Journal {
         dev: &dyn Device,
         mut apply: impl FnMut(u8, u64, u64, usize, &[u8]) -> FsResult<()>,
     ) -> KResult<()> {
-        let mut pos = START;
         let mut record = vec![0; SECTOR];
-        while pos < self.end {
-            read(dev, self.start + pos, &mut record[..SECTOR])?;
-            let size = word(&record, 24) as usize;
-            if size > MAX_RECORD || word(&record, 32) != pos as u64 {
-                return Err(Errno::EIO);
+        for run in [self.held.clone(), window(&self.held).start..self.end] {
+            let mut pos = run.start;
+            while pos < run.end {
+                read(dev, self.start + pos, &mut record[..SECTOR])?;
+                let size = word(&record, 24) as usize;
+                if size > MAX_RECORD || word(&record, 32) != pos as u64 {
+                    return Err(Errno::EIO);
+                }
+                let len = (HEADER + size).next_multiple_of(SECTOR);
+                if len > run.end - pos {
+                    return Err(Errno::EIO);
+                }
+                record.resize(len, 0);
+                if len > SECTOR {
+                    read(dev, self.start + pos + SECTOR, &mut record[SECTOR..])?;
+                }
+                if !valid(&record) {
+                    return Err(Errno::EIO);
+                }
+                apply(
+                    record[4],
+                    word(&record, 8),
+                    word(&record, 16),
+                    self.start + pos + HEADER,
+                    &record[HEADER..HEADER + size],
+                )
+                .map_err(|_| Errno::EIO)?;
+                pos += len;
             }
-            let len = (HEADER + size).next_multiple_of(SECTOR);
-            if len > self.end - pos {
-                return Err(Errno::EIO);
-            }
-            record.resize(len, 0);
-            if len > SECTOR {
-                read(dev, self.start + pos + SECTOR, &mut record[SECTOR..])?;
-            }
-            if !valid(&record) {
-                return Err(Errno::EIO);
-            }
-            apply(
-                record[4],
-                word(&record, 8),
-                word(&record, 16),
-                self.start + pos + HEADER,
-                &record[HEADER..HEADER + size],
-            )
-            .map_err(|_| Errno::EIO)?;
-            pos += len;
         }
         Ok(())
     }
 }
 
 impl AppleFileSystemInode {
+    /// A published journal may still contain replayable records. Only
+    /// unpublished work needs a barrier or a scheduling handoff. The shared
+    /// guard serializes this check with reservations, staging and failures.
+    pub fn sync_is_complete(&self) -> bool {
+        self.apfs.journal.read().as_ref().is_some_and(|log| {
+            log.phase == Phase::Published && log.pending.is_empty() && log.cache.reserved == 0
+        })
+    }
+
     /// Keep individual frames readable by earlier kernels. Including each
     /// header in the 1 MiB limit fits one full frame in one AHCI request.
     pub fn write_direct_at(&self, offset: usize, buf: &[u8]) -> FsResult<usize> {
@@ -615,7 +769,8 @@ impl AppleFileSystemInode {
             frames.push(Record::new(WRITE, self.id, logical as u64, chunk)?);
             logical += chunk.len();
         }
-        let transaction = self.apfs.mutation()?;
+        self.apfs.before_mutation()?;
+        let transaction = self.apfs.transaction.write();
         let inode = self.inode_inner.read();
         if inode.nchildren_or_link == 0 {
             // An unlinked open file has no persistent name to replay.
@@ -623,11 +778,15 @@ impl AppleFileSystemInode {
             drop(transaction);
             return self.write_at(offset, buf);
         }
-        let mut data = data.write();
         let mut guard = self.apfs.journal.write();
         let log = guard.as_mut().ok_or(FsError::DeviceError)?;
+        // Order all earlier writes before the direct publication, including
+        // dirty pages of this inode. Share the direct write's barrier pair.
+        log.drain_pages(&*self.apfs.device)?;
+        let mut data = data.write();
         let mut physical = log.start + log.end + HEADER;
         log.flush_with(&*self.apfs.device, &mut frames)?;
+        log.note_mutation();
         for record in &frames {
             data.map_range(
                 word(&record.header, 16) as usize,
@@ -637,9 +796,7 @@ impl AppleFileSystemInode {
             .map_err(super::data_error)?;
             physical += record.len();
         }
-        self.apfs
-            .modified
-            .store(true, core::sync::atomic::Ordering::Release);
+        self.apfs.changed(&[self.id]);
         Ok(buf.len())
     }
 }
@@ -681,10 +838,14 @@ impl AppleFileSystem {
             let dir = || inode(id, DrecFlags::DT_DIR);
             let name = || core::str::from_utf8(data).map_err(|_| FsError::InvalidParam);
             match op {
-                CREATE | MKDIR | MKFIFO => {
+                RESERVE_CNID if id >= 16 && id < super::meta::OBJ_ID_MASK && data.is_empty() => {
+                    volume.occupied_inode_numbers.write().insert(id);
+                }
+                CREATE | MKDIR | MKFIFO | MKSOCK => {
                     let ty = match op {
                         CREATE => FileType::File,
                         MKFIFO => FileType::NamedPipe,
+                        MKSOCK => FileType::Socket,
                         _ => FileType::Dir,
                     };
                     dir()?.create(name()?, ty, arg as u32)?;
@@ -703,12 +864,13 @@ impl AppleFileSystem {
                     physical,
                     data.len(),
                 )?,
-                FILE_ATTR | DIR_ATTR | FIFO_ATTR | SYMLINK_ATTR
+                FILE_ATTR | DIR_ATTR | FIFO_ATTR | SOCKET_ATTR | SYMLINK_ATTR
                     if matches!(data.len(), 24 | 32) =>
                 {
                     let node = match op {
                         FILE_ATTR => file()?,
                         FIFO_ATTR => inode(id, DrecFlags::DT_FIFO)?,
+                        SOCKET_ATTR => inode(id, DrecFlags::DT_SOCK)?,
                         SYMLINK_ATTR => inode(id, DrecFlags::DT_LNK)?,
                         _ => dir()?,
                     };
@@ -737,7 +899,7 @@ impl AppleFileSystem {
         })?;
         kinfo!(
             "NeoOS journal replayed {} bytes on checkpoint {}",
-            journal.end - START,
+            journal.held.len() + (journal.end - window(&journal.held).start),
             xid
         );
         *self.journal.write() = Some(journal);
@@ -790,6 +952,12 @@ impl AppleFileSystem {
         let Some(_freeze) = self.transaction.try_write() else {
             return false;
         };
+        use core::sync::atomic::Ordering;
+        let _ = self
+            .checkpoint_delay
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |ticks| {
+                ticks.checked_sub(1)
+            });
         if let Some(log) = self
             .journal
             .write()
@@ -798,6 +966,13 @@ impl AppleFileSystem {
         {
             if let Err(FsError::DeviceError) = log.flush(&*self.device) {
                 kinfo!("APFS journal writeback failed, remount required");
+            } else if self.device.supports_checkpoints()
+                && log.pressure() != Pressure::Normal
+                && !self
+                    .defer_checkpoint
+                    .load(core::sync::atomic::Ordering::Acquire)
+            {
+                self.queue_checkpoint(log.pressure() >= Pressure::Urgent);
             }
         }
         true

@@ -92,6 +92,7 @@ pub(super) async fn select(
                     active &= !mask;
                     let file = process.get_fd_ref((i * 64 + bit as usize) as u64)?;
                     let events = PollEvents::from_bits_truncate(readiness(
+                        &process,
                         file,
                         (PollEvents::IN | PollEvents::OUT | PollEvents::PRI).bits(),
                     ));

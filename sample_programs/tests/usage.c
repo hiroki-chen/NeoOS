@@ -24,6 +24,27 @@ static long cpu_us(void) {
     return t.tv_sec * 1000000L + t.tv_nsec / 1000;
 }
 
+// GNU Wget probes the available clocks before timing a transfer.
+static int clock_resolutions(void) {
+    const clockid_t clocks[] = {
+        CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID,
+        CLOCK_THREAD_CPUTIME_ID, CLOCK_MONOTONIC_RAW, CLOCK_BOOTTIME,
+        CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC_COARSE,
+    };
+    for (size_t i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
+        clockid_t id = clocks[i];
+        int coarse = id == CLOCK_REALTIME_COARSE || id == CLOCK_MONOTONIC_COARSE;
+        struct timespec res = {-1, -1}, now;
+        CHECK(clock_getres(id, &res) == 0);
+        CHECK(res.tv_sec == 0 && res.tv_nsec == (coarse ? 10000000L : 1L));
+        CHECK(clock_gettime(id, &now) == 0 && now.tv_nsec % res.tv_nsec == 0);
+        CHECK(syscall(SYS_clock_getres, id, NULL) == 0);
+    }
+    CHECK(syscall(SYS_clock_getres, -1, NULL) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_clock_getres, CLOCK_REALTIME, (void *)1) == -1 && errno == EFAULT);
+    return 0;
+}
+
 // Mix resident and untouched pages in both a stack and a private mapping.
 // Protection changes before first touch must survive a subsequent fork.
 static int private_pages(void) {
@@ -59,6 +80,7 @@ static int private_pages(void) {
 }
 
 int main(void) {
+    CHECK(clock_resolutions() == 0);
     volatile unsigned char *p = mmap(NULL, 4097, PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(p != MAP_FAILED);

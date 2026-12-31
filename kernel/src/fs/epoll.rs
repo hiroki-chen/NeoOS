@@ -1,50 +1,289 @@
-//! Epoll instance related structs.
-
+//! Linux epoll interest lists. Keep only weak references: a watch must not
+//! prevent the last close of a pipe, socket or another epoll instance.
+use super::file::FileObject;
 use crate::{
     error::{Errno, KResult},
+    process::{thread::Thread, Process},
     sync::mutex::SpinLockNoInterrupt as Mutex,
-    sys::{EpollEvent, EpollOp},
+    sys::{EpollEvent, EpollFlags as Flags, EpollOp, PollEvents},
 };
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
-/// An epoll instance is an object created by a process to manage its set of file descriptors for event notification.
-/// The process can register multiple file descriptors with the epoll instance using the epoll_ctl system call, and
-/// specify which events it is interested in monitoring (such as read, write, or error events).
+pub type Description = Weak<dyn Send + Sync>;
+type Key = (u64, usize);
+type Set = Arc<Mutex<Interests>>;
+static LINKS: Mutex<()> = Mutex::new(());
+// Reverse index for drains between waits. An I/O completion only needs to
+// visit the edge-triggered watches of the affected open description.
+type EdgeIndex = BTreeMap<usize, Vec<Weak<AtomicU16>>>;
+static EDGES: Mutex<EdgeIndex> = Mutex::new(BTreeMap::new());
+static HAS_EDGES: AtomicBool = AtomicBool::new(false);
+
+fn description(file: &FileObject) -> Description {
+    match file {
+        FileObject::File(f) => Arc::downgrade(&f.file_option) as Description,
+        FileObject::Socket(s) => s.description(),
+        FileObject::Epoll(e) => Arc::downgrade(&e.set) as Description,
+    }
+}
+
+fn identity(target: &Description) -> usize {
+    target.as_ptr() as *const () as usize
+}
+
+struct Watch {
+    target: Description,
+    nested: Option<Weak<Mutex<Interests>>>,
+    event: EpollEvent,
+    disabled: bool,
+    last: Option<Arc<AtomicU16>>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let Some(last) = self.last.take() else { return };
+        let id = identity(&self.target);
+        let mut index = EDGES.lock();
+        if let Some(entries) = index.get_mut(&id) {
+            entries.retain(|entry| entry.as_ptr() != Arc::as_ptr(&last));
+            if entries.is_empty() {
+                index.remove(&id);
+            }
+        }
+        HAS_EDGES.store(!index.is_empty(), Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct Interests {
+    watches: BTreeMap<Key, Watch>,
+    next: Key,
+}
+
 #[derive(Clone)]
 pub struct EpollInstance {
-    pub(crate) events: Arc<Mutex<BTreeMap<u64, EpollEvent>>>,
-    /// Close this descriptor on exec.
+    set: Set,
     pub(crate) epoll_cloexec: bool,
+}
+
+// Only additions can introduce cycles. Serialize their check and insertion,
+// never acquire a parent while holding a child during the search.
+fn check_link(parent: &Set, child: &Set, depth: usize) -> KResult<()> {
+    if Arc::ptr_eq(parent, child) || depth > 4 {
+        return Err(Errno::ELOOP);
+    }
+    let children: Vec<_> = child
+        .lock()
+        .watches
+        .values()
+        .filter_map(|w| w.nested.as_ref()?.upgrade())
+        .collect();
+    for c in children {
+        check_link(parent, &c, depth + 1)?;
+    }
+    Ok(())
 }
 
 impl EpollInstance {
     pub fn new(epoll_cloexec: bool) -> Self {
         Self {
-            events: Arc::new(Mutex::new(BTreeMap::new())),
+            set: Arc::new(Mutex::new(Interests::default())),
             epoll_cloexec,
         }
     }
 
-    pub fn epoll_ctl(&mut self, fd: u64, op: EpollOp, event: EpollEvent) -> KResult<usize> {
-        let mut events = self.events.lock();
+    pub fn epoll_ctl(
+        &self,
+        fd: u64,
+        file: &FileObject,
+        op: EpollOp,
+        event: EpollEvent,
+    ) -> KResult<usize> {
+        use EpollOp::*;
+        let flags = event.events;
+        if flags.contains(Flags::EPOLLEXCLUSIVE)
+            && (op != EpollCtlAdd
+                || matches!(file, FileObject::Epoll(_))
+                || !(flags
+                    & !(Flags::EPOLLEXCLUSIVE
+                        | Flags::EPOLLIN
+                        | Flags::EPOLLOUT
+                        | Flags::EPOLLWAKEUP
+                        | Flags::EPOLLET
+                        | Flags::EPOLLERR
+                        | Flags::EPOLLHUP))
+                    .is_empty())
+        {
+            return Err(Errno::EINVAL);
+        }
+        let _guard = if op == EpollCtlAdd && matches!(file, FileObject::Epoll(_)) {
+            Some(LINKS.lock())
+        } else {
+            None
+        };
+        let nested = match file {
+            FileObject::Epoll(e) => {
+                if Arc::ptr_eq(&self.set, &e.set) {
+                    return Err(Errno::EINVAL);
+                }
+                if op == EpollCtlAdd {
+                    check_link(&self.set, &e.set, 1)?;
+                }
+                Some(Arc::downgrade(&e.set))
+            }
+            FileObject::File(f) if !f.ty.is_stream() && f.terminal().is_none() => {
+                return Err(Errno::EPERM)
+            }
+            _ => None,
+        };
+        let target = description(file);
+        let key = (fd, identity(&target));
+        let mut set = self.set.lock();
         match op {
-            EpollOp::EpollCtlAdd => {
-                if events.contains_key(&fd) {
+            EpollCtlAdd => {
+                if set.watches.contains_key(&key) {
                     return Err(Errno::EEXIST);
                 }
-                events.insert(fd, event);
             }
-            EpollOp::EpollCtlDel => {
-                events.remove(&fd).ok_or(Errno::ENOENT)?;
+            EpollCtlDel => {
+                set.watches.remove(&key).ok_or(Errno::ENOENT)?;
+                return Ok(0);
             }
-            EpollOp::EpollCtlMod => match events.get_mut(&fd) {
-                Some(epoll_event) => {
-                    *epoll_event = event;
+            EpollCtlMod => {
+                let old = set.watches.get(&key).ok_or(Errno::ENOENT)?.event.events;
+                if old.contains(Flags::EPOLLEXCLUSIVE) {
+                    return Err(Errno::EINVAL);
                 }
-                None => return Err(Errno::ENOENT),
-            },
+            }
         }
-
+        let last = flags.contains(Flags::EPOLLET).then(|| {
+            let last = Arc::new(AtomicU16::new(0));
+            let mut index = EDGES.lock();
+            index.entry(key.1).or_default().push(Arc::downgrade(&last));
+            HAS_EDGES.store(true, Ordering::Release);
+            last
+        });
+        set.watches.insert(
+            key,
+            Watch {
+                target,
+                nested,
+                event,
+                disabled: false,
+                last,
+            },
+        );
         Ok(0)
+    }
+
+    pub fn prune(&self) {
+        self.set
+            .lock()
+            .watches
+            .retain(|_, w| w.target.strong_count() != 0);
+    }
+
+    pub fn collect(&self, p: &Process, max: usize) -> Vec<EpollEvent> {
+        let mut out = Vec::new();
+        scan(&self.set, p, &mut out, max, 0);
+        out
+    }
+
+    pub fn readable(&self, p: &Process) -> bool {
+        scan(&self.set, p, &mut Vec::new(), 0, 0)
+    }
+}
+
+// max == 0 probes readability for nested epoll and poll/select without
+// consuming an edge or disabling a one-shot watch.
+fn scan(set: &Set, p: &Process, out: &mut Vec<EpollEvent>, max: usize, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let mut set = set.lock();
+    let start = set.next;
+    let mut next = start;
+    for range in [(start, (u64::MAX, usize::MAX)), ((0, 0), start)] {
+        for (&key, w) in set.watches.range_mut(range.0..range.1) {
+            if w.disabled || w.target.strong_count() == 0 {
+                continue;
+            }
+            let flags = w.event.events;
+            let mask = flags.bits() as u16;
+            let ready = if let Some(ref child) = w.nested {
+                if child
+                    .upgrade()
+                    .is_some_and(|c| scan(&c, p, out, 0, depth + 1))
+                {
+                    mask & PollEvents::IN.bits()
+                } else {
+                    0
+                }
+            } else {
+                let matches = |file: &&FileObject| identity(&description(file)) == key.1;
+                let Some(file) = p
+                    .get_fd_ref(key.0)
+                    .ok()
+                    .filter(matches)
+                    .or_else(|| p.opened_files.values().find(matches))
+                else {
+                    continue;
+                };
+                crate::syscall::readiness(p, file, mask)
+            };
+            let bits = match &w.last {
+                Some(last) => ready & !last.fetch_and(ready, Ordering::Relaxed),
+                None => ready,
+            };
+            if bits == 0 {
+                continue;
+            }
+            if max == 0 {
+                return true;
+            }
+            out.push(EpollEvent {
+                events: Flags::from_bits_truncate(ready as u32),
+                data: w.event.data,
+            });
+            w.disabled = flags.contains(Flags::EPOLLONESHOT);
+            if let Some(last) = &w.last {
+                last.store(ready, Ordering::Relaxed);
+            }
+            next = (key.0, key.1 + 1);
+            if out.len() == max {
+                set.next = next;
+                return true;
+            }
+        }
+    }
+    set.next = next;
+    max != 0 && !out.is_empty()
+}
+
+// A drain followed immediately by a refill must produce a new edge, even
+// if userspace never waited while the descriptor was empty.
+pub fn after_io(thread: &Thread, fd: u64) {
+    if !HAS_EDGES.load(Ordering::Acquire) {
+        return;
+    }
+    let p = thread.parent.lock();
+    let Ok(file) = p.get_fd_ref(fd) else {
+        return;
+    };
+    if matches!(file, FileObject::Epoll(_)) {
+        return;
+    }
+    let id = identity(&description(file));
+    let index = EDGES.lock();
+    if let Some(watches) = index.get(&id) {
+        let ready = crate::syscall::readiness(&p, file, u16::MAX);
+        for watch in watches.iter().filter_map(Weak::upgrade) {
+            watch.fetch_and(ready, Ordering::Relaxed);
+        }
     }
 }

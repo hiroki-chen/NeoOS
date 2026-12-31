@@ -25,6 +25,10 @@ mod arch {
 }
 mod time {
     pub use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub fn realtime() -> Result<std::time::Duration, std::time::SystemTimeError> {
+        SystemTime::now().duration_since(UNIX_EPOCH)
+    }
 }
 mod fs {
     pub use crate::apfs;

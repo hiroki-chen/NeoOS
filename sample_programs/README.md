@@ -38,6 +38,15 @@ sharing across descriptor duplication and fork, independent opens, reset,
 invalid values and unaligned buffers. Hints are advisory and do not change
 allocation or synchronization policy.
 
+Run `/bin/flock_test` in a writable directory to check shared and exclusive
+locks, nonblocking upgrades, inheritance across fork and release on last close.
+It also checks POSIX record lock conflicts, range splitting and release on
+close or process exit.
+
+Run `/bin/statx_test` in a writable directory to compare file metadata with
+`fstat`, check symlink and empty-path queries, and match the device mount
+ID against `/proc/self/mountinfo`.
+
 Run `/bin/security_test` in the guest to check I/O privileges, fault delivery,
 `getrandom`, the random character devices and ELF `AT_RANDOM`. The test
 expects two child processes to receive SIGSEGV on denied port reads.
@@ -62,7 +71,12 @@ lines and return to the prompt.
 
 Run `/bin/pty_test` to create independent pseudoterminals, attach a session,
 and start an interactive BusyBox ash using `forkpty`. It checks canonical
-and raw input, Ctrl+C, window changes, hangup and cleanup of devpts nodes.
+and raw input, Ctrl+C, window changes, hangup, flow control, packet mode,
+queue lengths, output draining and cleanup of devpts nodes.
+
+Run `/bin/events_test` to check epoll interest changes, edge and one-shot
+delivery, nested epoll, descriptor lifetime, `epoll_pwait2`, signal mask
+restoration, interval overruns and absolute POSIX timers.
 
 Run `/bin/ipc_test` for thread creation and join, thread-local storage,
 futex timeouts, `eventfd` counters and semaphore wakeups across fork,
@@ -89,15 +103,24 @@ writeback, invalidation through a second mapping, private mappings, and
 range validation across protection changes and holes. It also checks
 `truncate` by path and `syncfs` through a read-only descriptor.
 
+Run `/bin/madvise_test` in a writable directory to check zero-fill after
+`MADV_DONTNEED`, private and shared mappings across fork, file reloads,
+and ranges containing unmapped pages.
+
 Run `/bin/shared_mmap_test` to exercise the 176128-byte anonymous shared
 mapping used by stress-ng. It checks visibility across fork, including
 pages first written after fork, per-process page protections, replacement
 with `MAP_FIXED`, partial unmapping, and zeroing on reuse.
 
+Run `/bin/vma_test` in a writable directory to check local VMA merging
+through `/proc/self/maps`. It checks anonymous and file-backed ranges,
+permission changes, holes, lazy faults, and shared mapping boundaries.
+
 Run `time /bin/usage_test` to check CPU time across sleep, fork, wait and
 reaping. Running `time` alone should print BusyBox usage and return status 1.
-The test also checks sub-tick monotonic time, first access to a partial
-page, stack and mapping isolation after fork, and partial unmapping.
+The test also checks `clock_getres` for all eight supported clocks, sub-tick
+monotonic time, first access to a partial page, stack and mapping isolation
+after fork, and partial unmapping.
 
 Run `/bin/alarm_test` to check that real-time interval timers survive exec,
 start disarmed in forked children, interrupt blocked UDP receives, and stop
@@ -107,6 +130,31 @@ inheritance across fork, and reset on exec. This test works with `--no-net`.
 Run `/bin/tty_test` in the foreground. Type `x` at the first prompt and
 `xyz` at the second without pressing Enter. It checks terminal resizing,
 SIGWINCH, raw input, polling and VMIN/VTIME.
+
+Run `/bin/local_net_test` on an APFS image with or without an Ethernet adapter.
+It checks IPv4 loopback, TCP half-close with multiple blocked readers, UDP,
+musl `getifaddrs()`, multipart NETLINK_ROUTE dumps, and UNIX stream,
+sequenced-packet and datagram sockets. It verifies queue lengths,
+`SO_REUSEADDR`, peer credentials and file descriptor passing. Pathname
+sockets require a filesystem that supports socket nodes. Abstract names
+and socket pairs work without one.
+
+For a load test, run `stress-ng --sock 1 -t 30s --metrics-brief` and repeat
+with `--sock-if lo`. Check for nonzero operations and no worker failure lines
+even if the supervisor exits successfully. Use `--sockpair 1` for UNIX IPC.
+
+For a mixed terminal and socket test, use a stress-ng build with both
+the PTY and epoll stressors enabled. Some musl packages skip these tests.
+
+```sh
+stress-ng --sockfd 4 --sock 2 --pty 4 --pty-max 16 \
+    --timer 1 --timer-freq 100 --epoll 1 -t 10s --metrics-brief
+```
+
+Expect 12 workers to pass, zero skipped or failed workers and nonzero
+operation counts for all five stressors. To check interactive terminal I/O,
+attach to a detached tmux or screen session from the console, run
+`echo $((21+21))`, confirm that the pane displays `42` and detach again.
 
 For the TCP regression test, boot a fresh Linux image with
 `cargo krun --release --forward 18080:8080 --work-dir /tmp/neoos-tcp`.

@@ -1,14 +1,14 @@
 //! Native APFS transactions for labelled, single-volume mkapfs images.
 //!
-//! Keep clean data extents in place. Stage modified blocks and rebuilt
-//! trees outside the published allocation before switching the ring NXSB.
+//! Keep clean data extents and unchanged B-tree nodes in place. Stage new
+//! blocks outside the published allocation before switching the ring NXSB.
 //! The ring advertises exactly one live checkpoint. Block zero, used to
 //! locate the ring after a crash, is never overwritten while mounted.
 //! Unsupported layouts continue to use the durable redo log only.
 use super::{
     data::{DataError, Extent, FileData},
-    journal::Journal,
-    meta::{self, FsMap, JInodeKey, JInodeVal, BLOCK_SIZE as B, OBJ_ID_MASK},
+    journal::{self, Journal, Pressure},
+    meta::{self, FsMap, JInodeVal, BLOCK_SIZE as B, OBJ_ID_MASK},
     names, pack, read_object, read_object_unchecked, AppleFileSystem, Device, DrecFlags,
 };
 use crate::{
@@ -17,10 +17,27 @@ use crate::{
     time::{SystemTime, UNIX_EPOCH},
     utils::calc_fletcher64,
 };
-use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use core::{ffi::CStr, sync::atomic::Ordering};
-use rcore_fs::vfs::{FileSystem, FsError, Result as FsResult};
+use rcore_fs::vfs::{FsError, Result as FsResult};
 use spin::RwLock;
+
+#[path = "orphan.rs"]
+mod orphan;
+#[path = "spaceman.rs"]
+mod spaceman;
+use spaceman::{Chunk, SpaceMap};
+
+#[derive(Clone)]
+pub(super) struct Published {
+    trees: Arc<pack::Trees>,
+    space: Arc<SpaceMap>,
+}
 
 type Record = (Vec<u8>, Vec<u8>);
 type Block = (u64, Vec<u8>);
@@ -33,7 +50,7 @@ const IP_BASE: u64 = IP_BITMAP + 16;
 const CHECKPOINT_END: u64 = 65 + 5904;
 const SLOT_BLOCKS: u64 = (NX_OMAP - CHECKPOINT_END) / 2;
 const VOLUME: u64 = 0x402;
-const ROOT_TREE: u64 = 0x403;
+pub(super) const ROOT_TREE: u64 = 0x403;
 const BLOCKS_PER_CHUNK: u64 = B as u64 * 8;
 const CHUNKS_PER_CIB: u64 = (B as u64 - 40) / 32;
 pub(crate) const MAX_CONTAINER: usize = 20 << 30;
@@ -155,6 +172,7 @@ struct Batch {
     first: u64,
     data: Vec<u8>,
     used: usize,
+    written_blocks: usize,
 }
 
 impl Batch {
@@ -173,6 +191,7 @@ impl Batch {
     fn flush(&mut self, dev: &dyn Device) -> KResult<()> {
         if self.used > 0 {
             write_blocks(dev, self.first, &self.data[..self.used])?;
+            self.written_blocks += self.used / B;
             self.used = 0;
         }
         Ok(())
@@ -293,7 +312,8 @@ impl FreeSpace {
 }
 
 struct Fork {
-    data: Arc<RwLock<FileData>>,
+    id: u64,
+    data: FileData,
     size: usize,
     blocks: u64,
     extents: Vec<Extent>,
@@ -301,14 +321,13 @@ struct Fork {
 }
 
 impl Fork {
-    fn plan(data: Arc<RwLock<FileData>>, free: &mut FreeSpace) -> KResult<Self> {
-        let file = data.read();
-        let size = file.size;
+    fn plan(id: u64, data: FileData, free: &mut FreeSpace) -> KResult<Self> {
+        let size = data.size;
         let blocks = size.div_ceil(B) as u64;
         let end = size.checked_next_multiple_of(B).ok_or(Errno::ENOSPC)?;
-        let clean = file.unchanged_extents();
-        drop(file);
+        let clean = data.unchanged_extents();
         let mut fork = Self {
+            id,
             data,
             size,
             blocks,
@@ -353,7 +372,7 @@ impl Fork {
         batch: &mut Batch,
         mut read: impl FnMut(usize, &mut [u8]) -> Result<(), DataError>,
     ) -> KResult<()> {
-        let data = self.data.read();
+        let data = &self.data;
         for extent in &self.writes {
             let mut done = 0;
             while done < extent.len {
@@ -381,6 +400,7 @@ struct Image {
     extents: meta::FileExtentMap,
     data: Vec<Fork>,
     metadata: Vec<Block>,
+    index: pack::Trees,
     next: u64,
     next_oid: u64,
     next_cnid: u64,
@@ -402,17 +422,166 @@ fn omap_item(id: u64, xid: u64, physical: u64) -> Record {
     (key, value)
 }
 
-fn inode_value(
-    inode: &JInodeVal,
+// Capture only the serialized fields, names and byte mappings. The checkpoint
+// rebuilds extended fields from these values, so it need not clone the originals.
+struct Entry {
     parent: u64,
-    name: &[u8],
-    mode: u16,
-    fork: Option<&Fork>,
-) -> Vec<u8> {
-    // APFS packs a 92-byte prefix followed by an xfield table. Each
-    // xfield payload, including the NUL-terminated name, is padded to 8.
-    let mut value = vec![0; 92];
-    set64(&mut value, 0, parent);
+    file_id: u64,
+    date_added: u64,
+    flags: u16,
+    name: core::ops::Range<usize>,
+}
+
+struct FrozenNode {
+    prefix: [u8; 92],
+    stream_size: usize,
+    data: Option<FileData>,
+}
+
+struct Snapshot {
+    entries: Vec<Entry>,
+    names: Vec<u8>,
+    nodes: BTreeMap<u64, FrozenNode>,
+    base: FsMap,
+    siblings: u64,
+    changes: Option<BTreeSet<u64>>,
+    totals: [u64; 4],
+    children: BTreeMap<u64, i32>,
+}
+
+impl Snapshot {
+    fn capture(map: &FsMap, changes: Option<&BTreeSet<u64>>) -> KResult<Self> {
+        check(
+            !map.unsupported_records && map.dir_stat_map.is_empty() && map.phys_ext_map.is_empty(),
+        )?;
+        let mut names = Vec::new();
+        let mut entries =
+            Vec::with_capacity(changes.map_or(map.dir_record_map.len(), BTreeSet::len));
+        let mut children = BTreeMap::new();
+        let records = &map.dir_record_map;
+        let mut save = |parent, name: &[u8], v: &meta::JDrecVal| {
+            let start = names.len();
+            names.extend_from_slice(name);
+            entries.push(Entry {
+                name: start..names.len(),
+                parent,
+                file_id: v.file_id,
+                date_added: v.date_added,
+                flags: v.flags,
+            });
+        };
+        let (dirs, other) = if let Some(ids) = changes {
+            for &id in ids {
+                let count = records.children(id);
+                if count != 0 && id != meta::ROOT_DIR_RECORD_ID {
+                    children.insert(id, count);
+                }
+                for (parent, name) in records.names(id) {
+                    let key = meta::JDrecHashedKey::new(parent, name);
+                    let value = records.get(&key).ok_or(Errno::EINVAL)?;
+                    check(value.file_id == id)?;
+                    save(parent, name.as_bytes(), value);
+                }
+            }
+            records.counts()
+        } else {
+            let mut dirs = 0;
+            let mut other = 0;
+            for (k, v) in records.iter() {
+                let name = CStr::from_bytes_until_nul(&k.name)
+                    .map_err(|_| Errno::EINVAL)?
+                    .to_bytes();
+                if matches!(name, b"." | b"..") {
+                    continue;
+                }
+                let parent = k.hdr.get_oid();
+                if v.flags == DrecFlags::DT_DIR.bits() && v.file_id >= 16 {
+                    dirs += 1;
+                }
+                if v.flags == DrecFlags::DT_FIFO.bits() || v.flags == DrecFlags::DT_SOCK.bits() {
+                    other += 1;
+                }
+                if parent != meta::ROOT_DIR_RECORD_ID {
+                    *children.entry(parent).or_insert(0i32) += 1;
+                }
+                save(parent, name, v);
+            }
+            check((dirs, other) == records.counts())?;
+            (dirs, other)
+        };
+        let mut nodes = BTreeMap::new();
+        let mut symlinks = BTreeMap::new();
+        let mut capture = |id, value: &RwLock<JInodeVal>| -> KResult<()> {
+            if let Some(target) = map.symlinks.get(&id) {
+                symlinks.insert(id, target.clone());
+            }
+            let node = value.read();
+            check(node.private_id == id && node.internal_flags == 0)?;
+            let data = map.file_data.get(&id).map(|data| data.write().freeze());
+            let stream_size = if data.is_none() {
+                match node.get_dstream() {
+                    Ok(stream) => stream.size as usize,
+                    Err(Errno::ENOENT) => 0,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                0
+            };
+            nodes.insert(
+                id,
+                FrozenNode {
+                    prefix: inode_prefix(&node),
+                    stream_size,
+                    data,
+                },
+            );
+            Ok(())
+        };
+        if let Some(ids) = changes {
+            for &id in ids {
+                // Deletions still participate in the merge but have no new inode.
+                if let Some(value) = map.inode_map.get(&meta::JInodeKey::new(id)) {
+                    capture(id, value)?;
+                }
+            }
+        } else {
+            for (key, value) in &map.inode_map {
+                capture(key.hdr.get_oid(), value)?;
+            }
+        }
+        let mut siblings = 0;
+        for v in &entries {
+            let inode = nodes.get(&v.file_id).ok_or(Errno::EINVAL)?;
+            if v.flags != DrecFlags::DT_DIR.bits() && u32_at(&inode.prefix, 56) > 1 {
+                siblings += 1;
+            }
+        }
+        let base = FsMap {
+            committed_data_blocks: map.committed_data_blocks,
+            file_extent_map: map.file_extent_map.clone(),
+            symlinks,
+            ..FsMap::default()
+        };
+        let links = map.symlinks.len() as u64;
+        let files = (map.inode_map.len() as u64)
+            .checked_sub(2 + dirs + other + links)
+            .ok_or(Errno::EINVAL)?;
+        Ok(Self {
+            entries,
+            names,
+            nodes,
+            base,
+            siblings,
+            changes: changes.cloned(),
+            totals: [files, dirs, links, other],
+            children,
+        })
+    }
+}
+
+fn inode_prefix(inode: &JInodeVal) -> [u8; 92] {
+    let mut value = [0; 92];
+    set64(&mut value, 0, inode.parent_id);
     set64(&mut value, 8, inode.private_id);
     set64(&mut value, 16, inode.create_time);
     set64(&mut value, 24, inode.mod_time);
@@ -424,7 +593,20 @@ fn inode_value(
     set32(&mut value, 68, inode.bsd_flags);
     set32(&mut value, 72, inode.owner);
     set32(&mut value, 76, inode.group);
-    set16(&mut value, 80, (inode.mode & !meta::S_IFMT) | mode);
+    set16(&mut value, 80, inode.mode & !meta::S_IFMT);
+    value
+}
+
+fn inode_value(
+    inode: &[u8; 92],
+    parent: u64,
+    name: &[u8],
+    mode: u16,
+    fork: Option<&Fork>,
+) -> Vec<u8> {
+    let mut value = inode.to_vec();
+    set64(&mut value, 0, parent);
+    set16(&mut value, 80, u16_at(inode, 80) | mode);
     let payload = (name.len() + 1).next_multiple_of(8);
     let stream = fork.filter(|f| f.size > 0);
     value.extend((1 + u16::from(stream.is_some())).to_le_bytes());
@@ -458,6 +640,7 @@ impl Image {
             extents: BTreeMap::new(),
             data: Vec::new(),
             metadata: Vec::new(),
+            index: pack::Trees::default(),
             next,
             next_oid,
             next_cnid,
@@ -470,11 +653,12 @@ impl Image {
 
     /// The two input windows and the output buffer are each capped at
     /// 1 MiB and released before publication and the in-memory rebase.
-    fn stage(&mut self, dev: &dyn Device) -> KResult<()> {
+    fn stage(&mut self, dev: &dyn Device) -> KResult<usize> {
         let mut batch = Batch {
             first: 0,
             data: scratch(dev)?,
             used: 0,
+            written_blocks: 0,
         };
         let native_end = self.layout.blocks as usize * B;
         let capacity = dev.capacity().ok_or(Errno::EIO)?;
@@ -489,62 +673,65 @@ impl Image {
                 }
             })?;
         }
-        self.metadata.sort_unstable_by_key(|&(addr, _)| addr);
-        for (addr, block) in &self.metadata {
-            batch.reserve(dev, *addr, B)?.copy_from_slice(block);
+        let mut pending = self
+            .metadata
+            .iter()
+            .map(|(addr, b)| (*addr, b.as_slice()))
+            .chain(
+                self.index
+                    .nodes()
+                    .filter(|node| node.xid() == self.layout.xid)
+                    .map(|node| (node.addr, node.bytes.as_slice())),
+            )
+            .collect::<Vec<_>>();
+        pending.sort_unstable_by_key(|&(addr, _)| addr);
+        for (addr, block) in pending {
+            batch.reserve(dev, addr, B)?.copy_from_slice(block);
         }
-        batch.flush(dev)
+        batch.flush(dev)?;
+        Ok(batch.written_blocks)
     }
 
-    fn catalog(&mut self, map: &mut FsMap) -> KResult<(pack::Records, pack::Records)> {
+    fn catalog(
+        &mut self,
+        map: &mut Snapshot,
+        case_insensitive: bool,
+    ) -> KResult<(pack::Records, pack::Records)> {
         let mut items = pack::Records::default();
         let mut refs = pack::Records::default();
         let mut names = BTreeMap::new();
-        let mut children = BTreeMap::new();
-        let mut folded_names = Vec::new();
+        let children = &map.children;
         let mut normalized = Vec::new();
-        for (k, v) in &map.dir_record_map {
-            let parent = k.hdr.get_oid();
+        for v in &map.entries {
+            let parent = v.parent;
             let id = v.file_id;
-            let name = CStr::from_bytes_until_nul(&k.name)
-                .map_err(|_| Errno::EINVAL)?
-                .to_str()
-                .map_err(|_| Errno::EINVAL)?;
-            if matches!(name, "." | "..") {
-                continue;
-            }
-            let node = map
-                .inode_map
-                .get(&JInodeKey::new(id))
-                .ok_or(Errno::EINVAL)?;
+            let name =
+                core::str::from_utf8(&map.names[v.name.clone()]).map_err(|_| Errno::EINVAL)?;
+            let node = map.nodes.get(&id).ok_or(Errno::EINVAL)?;
             let mode = match DrecFlags::from_bits(v.flags) {
                 Some(DrecFlags::DT_DIR) => meta::S_IFDIR,
                 Some(DrecFlags::DT_REG) => meta::S_IFREG,
                 Some(DrecFlags::DT_FIFO) => meta::S_IFIFO,
+                Some(DrecFlags::DT_SOCK) => meta::S_IFSOCK,
                 Some(DrecFlags::DT_LNK) => meta::S_IFLNK,
                 _ => return Err(Errno::EINVAL),
             };
             let dir = mode == meta::S_IFDIR;
             if parent == meta::ROOT_DIR_RECORD_ID {
                 check(dir && matches!((id, name), (2, "root") | (3, "private-dir")))?;
-            } else {
-                *children.entry(parent).or_insert(0i32) += 1;
             }
-            // validate() admits only the case-insensitive mkapfs profile.
             if !names::supported(name) {
                 return Err(Errno::EOPNOTSUPP);
             }
-            let offset = normalized.len();
-            let hash = names::hash_into(name, true, &mut normalized) << meta::J_DREC_HASH_SHIFT;
-            folded_names.push((parent, offset..normalized.len()));
+            let field = names::name_len_and_hash(name, case_insensitive, &mut normalized);
             let mut dkey = key(parent, meta::APFS_TYPE_DIR_REC);
-            dkey.extend((hash | ((name.len() + 1) as u32)).to_le_bytes());
+            dkey.extend(field.to_le_bytes());
             dkey.extend(name.as_bytes());
             dkey.push(0);
             let mut value = id.to_le_bytes().to_vec();
             value.extend(v.date_added.to_le_bytes());
             value.extend(v.flags.to_le_bytes());
-            if !dir && node.read().nchildren_or_link > 1 {
+            if !dir && u32_at(&node.prefix, 56) > 1 {
                 // Every name of a multiply linked inode needs its own
                 // dentry xfield, sibling link and reverse sibling map.
                 let sibling = self.next_cnid;
@@ -569,22 +756,9 @@ impl Image {
             check(entry.0 == mode)?;
             entry.3 += 1;
         }
-        // Compare full normalized names within each parent. Hash
-        // collisions are possible and do not imply duplicate names.
-        let compare = |a: &(u64, core::ops::Range<usize>), b: &(u64, core::ops::Range<usize>)| {
-            a.0.cmp(&b.0)
-                .then_with(|| normalized[a.1.clone()].cmp(&normalized[b.1.clone()]))
-        };
-        folded_names.sort_unstable_by(compare);
         check(
-            folded_names
-                .windows(2)
-                .all(|pair| !compare(&pair[0], &pair[1]).is_eq()),
-        )?;
-        drop(folded_names);
-        drop(normalized);
-        check(
-            names.len() == map.inode_map.len() && names.contains_key(&2) && names.contains_key(&3),
+            names.len() == map.nodes.len()
+                && (map.changes.is_some() || (names.contains_key(&2) && names.contains_key(&3))),
         )?;
         for parent in children.keys() {
             check(
@@ -594,22 +768,22 @@ impl Image {
             )?;
         }
         for (id, (mode, parent, index, links)) in names {
-            let node = map.inode_map.get(&JInodeKey::new(id)).unwrap().clone();
-            let inode = node.read();
-            check(inode.private_id == id && inode.internal_flags == 0)?;
+            let node = map.nodes.get_mut(&id).ok_or(Errno::EINVAL)?;
+            let inode = &node.prefix;
+            let count = u32_at(inode, 56) as i32;
             let fork = if mode == meta::S_IFDIR {
                 check(
                     links == 1
-                        && inode.parent_id == parent
-                        && children.get(&id).copied().unwrap_or(0) == inode.nchildren_or_link,
+                        && u64_at(inode, 0) == parent
+                        && children.get(&id).copied().unwrap_or(0) == count,
                 )?;
                 if id >= 16 {
                     self.dirs += 1;
                 }
                 None
             } else if mode == meta::S_IFLNK {
-                check(links == 1 && inode.nchildren_or_link == 1)?;
-                let target = map.symlinks.get(&id).ok_or(Errno::EINVAL)?;
+                check(links == 1 && count == 1)?;
+                let target = map.base.symlinks.get(&id).ok_or(Errno::EINVAL)?;
                 let mut attr = key(id, meta::APFS_TYPE_XATTR);
                 attr.extend((meta::SYMLINK_XATTR.len() as u16).to_le_bytes());
                 attr.extend(meta::SYMLINK_XATTR);
@@ -620,15 +794,18 @@ impl Image {
                 items.push((attr, value));
                 self.symlinks += 1;
                 None
-            } else if mode == meta::S_IFIFO {
-                check(links == inode.nchildren_or_link)?;
+            } else if matches!(mode, meta::S_IFIFO | meta::S_IFSOCK) {
+                check(links == count)?;
                 self.other += 1;
                 None
             } else {
-                check(links == inode.nchildren_or_link)?;
+                check(links == count)?;
                 self.files += 1;
-                let data = map.data_for(id, &inode)?;
-                let fork = Fork::plan(data, &mut self.free)?;
+                let data = match node.data.take() {
+                    Some(data) => data,
+                    None => map.base.load_data(id, node.stream_size)?,
+                };
+                let fork = Fork::plan(id, data, &mut self.free)?;
                 if fork.blocks > 0 {
                     items.push((
                         key(id, meta::APFS_TYPE_DSTREAM_ID),
@@ -668,28 +845,23 @@ impl Image {
             // Dentry keys store the name after the 12-byte key header,
             // followed by a NUL. Offsets stay valid until the final sort.
             let dkey = items.key(index);
-            let value = inode_value(&inode, parent, &dkey[12..dkey.len() - 1], mode, fork);
+            let value = inode_value(inode, parent, &dkey[12..dkey.len() - 1], mode, fork);
             items.push((key(id, meta::APFS_TYPE_INODE), value));
         }
-        check(self.symlinks == map.symlinks.len() as u64)?;
-        // Rotate the type into the low bits to order by (oid, type).
-        items.sort_keys_by(|a, b| {
-            u64_at(a, 0)
-                .rotate_left(4)
-                .cmp(&u64_at(b, 0).rotate_left(4))
-                .then_with(|| {
-                    if a.len() == 8 {
-                        return core::cmp::Ordering::Equal;
-                    }
-                    if u64_at(a, 0) >> 60 == meta::APFS_TYPE_DIR_REC as u64 {
-                        (u32_at(a, 8) >> 10)
-                            .cmp(&(u32_at(b, 8) >> 10))
-                            .then_with(|| a[12..].cmp(&b[12..]))
-                    } else {
-                        u64_at(a, 8).cmp(&u64_at(b, 8))
-                    }
-                })
-        });
+        check(self.symlinks == map.base.symlinks.len() as u64)?;
+        if let Some(changes) = &map.changes {
+            // The base fork map already contains all untouched extents.
+            // Reuse it for allocation and rebuild only changed forks.
+            let mut extents = (*map.base.file_extent_map).clone();
+            extents.retain(|k, _| !changes.contains(&k.hdr.get_oid()));
+            for (k, v) in core::mem::take(&mut self.extents) {
+                extents.insert(k, v);
+            }
+            self.extents = extents;
+            [self.files, self.dirs, self.symlinks, self.other] = map.totals;
+        }
+        check(self.symlinks == map.totals[2])?;
+        items.sort_keys_by(|a, b| pack::Kind::Catalog.cmp(a, b));
         // Reused and newly allocated runs can occur in any physical order.
         refs.sort_keys_by(|a, b| u64_at(a, 0).cmp(&u64_at(b, 0)));
         Ok((items, refs))
@@ -712,37 +884,139 @@ impl Image {
         Ok(root)
     }
 
-    fn trees(&mut self, map: &mut FsMap, mut volume: Vec<u8>) -> KResult<()> {
-        let (catalog, refs) = self.catalog(map)?;
+    fn trees(
+        &mut self,
+        map: &mut Snapshot,
+        mut volume: Vec<u8>,
+        old: Option<&pack::Trees>,
+        mut slots: Vec<u64>,
+    ) -> KResult<()> {
+        let case_insensitive = u64_at(&volume, 56) == meta::APFS_INCOMPAT_CASE_INSENSITIVE;
+        let (items, refs) = self.catalog(map, case_insensitive)?;
+        let (mut catalog, references) = if let Some(changes) = &map.changes {
+            let old = old.ok_or(Errno::EINVAL)?;
+            (
+                old.catalog.merge(pack::Kind::Catalog, changes, &items)?,
+                old.extents.merge(pack::Kind::Extents, changes, &refs)?,
+            )
+        } else {
+            (items.slices(), refs.slices())
+        };
+        // NeoOS lookups already distinguish case. If folding would lose a
+        // name, change the mkapfs profile and all directory keys together
+        // in this CoW checkpoint. Include unchanged entries from old leaves.
+        let mut keys = Vec::new();
+        if !pack::Tree::unique_names(&catalog, case_insensitive)? {
+            check(case_insensitive)?;
+            pack::Tree::make_case_sensitive(&mut catalog, &mut keys)?;
+            // Canonically equivalent spellings still cannot coexist.
+            check(pack::Tree::unique_names(&catalog, false)?)?;
+            kinfo!(
+                "APFS checkpoint {} preparing case-sensitive volume after a name conflict",
+                self.layout.xid
+            );
+            set64(
+                &mut volume,
+                56,
+                meta::APFS_INCOMPAT_NORMALIZATION_INSENSITIVE,
+            );
+        }
+        check(references.len() == self.extents.len())?;
+        #[cfg(test)]
+        {
+            // Compare the merged physical tree with a full rebuild from the
+            // logical map, including owner changes at equal record counts.
+            let mut expected: Vec<_> = self
+                .extents
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        value.phys_block_num,
+                        value.block_len() as u64,
+                        key.hdr.get_oid(),
+                    )
+                })
+                .collect();
+            expected.sort_unstable();
+            for ((key, value), (start, blocks, owner)) in references.iter().zip(expected) {
+                assert_eq!(
+                    u64_at(key, 0),
+                    start | ((meta::APFS_TYPE_EXTENT as u64) << 60)
+                );
+                assert_eq!(u64_at(value, 0), blocks | (1 << 60));
+                assert_eq!(u64_at(value, 8), owner);
+                assert_eq!(u32_at(value, 16), 1);
+            }
+        }
         let xid = self.layout.xid;
-        let nodes = pack::tree(catalog, xid, ROOT_TREE, &mut self.next_oid, 14, false, None)?;
-        // Four header objects, catalog, volume OMAP, extent references
-        // and the empty snapshot tree. Assign physical addresses only once.
-        let needed = 4
-            + nodes.len() as u64
-            + pack::uniform_blocks(nodes.len(), 16, 16, true) as u64
-            + pack::uniform_blocks(self.extents.len(), 8, 20, false) as u64
-            + 1;
-        if needed > SLOT_BLOCKS {
+        let compact = pack::Tree::packed_size(&catalog)?;
+        let needed = 5
+            + compact
+            + pack::uniform_blocks(compact, 16, 16, true)
+            + pack::uniform_blocks(self.extents.len(), 8, 20, false);
+        let pool = needed > SLOT_BLOCKS as usize || slots.len() < needed - 5;
+        if pool {
+            // Only the four location-dependent header objects and the empty
+            // snapshot root need a contiguous run. Nodes can live anywhere.
             let run = self
                 .free
-                .take_metadata(needed, self.layout.legacy_bank().start)?;
+                .take_metadata(5, self.layout.legacy_bank().start)?;
             self.layout.meta_start = run.start;
             self.layout.meta_end = run.end;
             self.next = run.start + 4;
         }
-        let mut omap = Vec::with_capacity(nodes.len());
         let base = self.layout.meta_start;
-        for (oid, node) in nodes {
-            omap.push(omap_item(oid, xid, self.next));
-            self.metadata.push((self.next, node));
-            self.next += 1;
-        }
-        omap.sort_unstable_by_key(|(k, _)| u64_at(k, 0));
-        let volmap = self.physical_tree(omap, 11)?;
-        let extents = self.physical_tree(refs, 15)?;
         let snapshots = self.physical_tree(Vec::new(), 16)?;
-        check(self.next == base + needed && self.next <= self.layout.meta_end)?;
+        check(self.next == base + 5)?;
+        // Never mix reserved and data-pool blocks in one tree generation.
+        // Compact on migration or when old fences become excessively sparse.
+        let empty = pack::Trees::default();
+        let previous = old
+            .filter(|trees| {
+                (trees.catalog.root() >= self.layout.data_start()) == pool
+                    && trees.nodes().count() <= (needed - 5) * 3 / 2
+            })
+            .unwrap_or(&empty);
+        let mut allocate = || {
+            if pool {
+                self.free.take_metadata(1, u64::MAX).map(|run| run.start)
+            } else {
+                slots.pop().ok_or(Errno::ENOSPC)
+            }
+        };
+        let catalog = previous.catalog.update(
+            &catalog,
+            pack::Kind::Catalog,
+            xid,
+            &mut self.next_oid,
+            &mut allocate,
+        )?;
+        let mut records = pack::Records::default();
+        for node in catalog.nodes() {
+            records.push(omap_item(node.oid(), node.xid(), node.addr));
+        }
+        records.sort_keys_by(|a, b| pack::Kind::Omap.cmp(a, b));
+        let omap = previous.omap.update(
+            &records.slices(),
+            pack::Kind::Omap,
+            xid,
+            &mut self.next_oid,
+            &mut allocate,
+        )?;
+        let extent_tree = previous.extents.update(
+            &references,
+            pack::Kind::Extents,
+            xid,
+            &mut self.next_oid,
+            &mut allocate,
+        )?;
+        let volmap = omap.root();
+        let extents = extent_tree.root();
+        self.index = pack::Trees {
+            catalog,
+            omap,
+            extents: extent_tree,
+        };
 
         let mut nx_next = base + 2;
         self.metadata.extend(pack::tree(
@@ -767,9 +1041,14 @@ impl Image {
         }
         // Count the volume's trees and extents, excluding its own APSB
         // and the container-level OMAP and OMAP root.
-        let data_blocks = self.data.iter().map(|f| f.blocks).sum::<u64>();
-        let allocated = self.next - base - 3 + data_blocks;
-        let reused = data_blocks
+        let data_blocks = self
+            .extents
+            .values()
+            .map(|v| v.block_len() as u64)
+            .sum::<u64>();
+        let allocated = self.next - base - 3 + data_blocks + self.index.nodes().count() as u64;
+        let reused = self.index.nodes().filter(|node| node.xid() < xid).count() as u64
+            + data_blocks
             - self
                 .data
                 .iter()
@@ -808,73 +1087,6 @@ impl Image {
         self.metadata.push((base + 2, volume));
         Ok(())
     }
-
-    /// Rebuild the spaceman and its directly addressed CIBs. The currently valid and preceding
-    /// internal-pool bitmaps stay out of the free ring.
-    fn spaceman(&mut self, sm: &mut [u8]) -> KResult<()> {
-        let layout = &self.layout;
-        let xid = layout.xid;
-        let mut bitmap = vec![0; B * layout.chunks as usize];
-        mark(&mut bitmap, 0, CHECKPOINT_END);
-        mark(&mut bitmap, IP_BITMAP, IP_BASE + layout.pool_blocks);
-        mark(&mut bitmap, layout.meta_start, self.next);
-        for extent in self.data.iter().flat_map(|f| &f.extents) {
-            let start = extent.physical_block;
-            mark(&mut bitmap, start, start + (extent.len / B) as u64);
-        }
-        let mut ip = vec![0; B];
-        let mut cibs = vec![vec![0; B]; layout.cibs as usize];
-        let mut available = 0;
-        for (i, bits) in bitmap.chunks_exact(B).enumerate() {
-            let start = i as u64 * BLOCKS_PER_CHUNK;
-            let count = (layout.blocks - start).min(BLOCKS_PER_CHUNK);
-            let used = bits.iter().map(|b| b.count_ones()).sum::<u32>();
-            let cib = &mut cibs[i / CHUNKS_PER_CIB as usize];
-            let pos = 40 + (i % CHUNKS_PER_CIB as usize) * 32;
-            set64(cib, pos, xid);
-            set64(cib, pos + 8, start);
-            set32(cib, pos + 16, count as u32);
-            set32(cib, pos + 20, count as u32 - used);
-            available += count - used as u64;
-            if used != 0 {
-                let addr = layout.ip_start + i as u64;
-                set64(cib, pos + 24, addr);
-                self.metadata.push((addr, bits.to_vec()));
-                mark(&mut ip, addr - IP_BASE, addr - IP_BASE + 1);
-            }
-        }
-        for (i, mut cib) in cibs.into_iter().enumerate() {
-            let addr = layout.ip_start + layout.chunks + i as u64;
-            let left = layout.chunks - i as u64 * CHUNKS_PER_CIB;
-            set32(&mut cib, 24, 0x4000_0007);
-            set32(&mut cib, 32, i as u32);
-            set32(&mut cib, 36, left.min(CHUNKS_PER_CIB) as u32);
-            seal(&mut cib, addr, xid)?;
-            self.metadata.push((addr, cib));
-            mark(&mut ip, addr - IP_BASE, addr - IP_BASE + 1);
-            set64(sm, 384 + 8 * i, addr);
-        }
-        let current = ((xid - 1) % 16) as u16;
-        let previous = (current + 15) % 16;
-        self.metadata.push((IP_BITMAP + current as u64, ip));
-        set64(sm, 72, available);
-        set16(sm, 320, (current + 1) % 16);
-        set16(sm, 322, previous);
-        set64(sm, 336, xid);
-        set16(sm, 344, current);
-        for i in 0u16..16 {
-            set16(
-                sm,
-                352 + 2 * i as usize,
-                if i == current || i == previous {
-                    u16::MAX
-                } else {
-                    (i + 1) % 16
-                },
-            );
-        }
-        Ok(())
-    }
 }
 
 fn mark(bits: &mut [u8], start: u64, end: u64) {
@@ -901,6 +1113,7 @@ fn allocations(
     allocated: u64,
     map: &FsMap,
     expected: &mut [u8],
+    trees: Option<&pack::Trees>,
 ) -> KResult<FreeSpace> {
     let data_blocks = map.committed_data_blocks as u64;
     let metadata = allocated.checked_sub(data_blocks).ok_or(Errno::EINVAL)?;
@@ -910,6 +1123,31 @@ fn allocations(
     if old.xid == 1 {
         check(base == NX_OMAP && map.file_extent_map.is_empty())?;
         mark(expected, base, base + 8);
+    } else if let Some(index) = trees {
+        check(metadata == 2 + index.nodes().count() as u64)?;
+        if base == old.meta_start {
+            mark(expected, base, base + 5);
+            for node in index.nodes() {
+                let addr = node.addr;
+                check(
+                    (CHECKPOINT_END..CHECKPOINT_END + 2 * SLOT_BLOCKS).contains(&addr)
+                        && (addr - CHECKPOINT_END) % SLOT_BLOCKS >= 5
+                        && expected[addr as usize / 8] & (1 << (addr % 8)) == 0,
+                )?;
+                mark(expected, addr, addr + 1);
+            }
+        } else {
+            check(
+                base >= old.data_start()
+                    && base + 5 <= old.blocks
+                    && base != old.legacy_bank().start,
+            )?;
+            used.push(base..base + 5);
+            for node in index.nodes() {
+                check(bounds.contains(&node.addr))?;
+                used.push(node.addr..node.addr + 1);
+            }
+        }
     } else if base == old.meta_start {
         let end = base + 3 + metadata;
         check(end <= old.meta_end)?;
@@ -937,7 +1175,7 @@ fn allocations(
     }
 
     let mut count = 0;
-    for (key, value) in &map.file_extent_map {
+    for (key, value) in map.file_extent_map.iter() {
         let blocks = value.block_len() as u64;
         let start = value.phys_block_num;
         check(
@@ -981,7 +1219,9 @@ fn validate(
     vol: &[u8],
     old: &Layout,
     map: &FsMap,
-) -> KResult<FreeSpace> {
+    trees: Option<&pack::Trees>,
+    cached: Option<&Arc<SpaceMap>>,
+) -> KResult<(FreeSpace, Vec<u64>, Option<Arc<SpaceMap>>)> {
     let xid = old.xid;
     let fresh = xid == 1;
     let base = u64_at(nx, 160);
@@ -1012,7 +1252,11 @@ fn validate(
             && &vol[32..36] == b"APSB"
             && u64_at(vol, 40) == 2
             && u64_at(vol, 48) == 0
-            && u64_at(vol, 56) == meta::APFS_INCOMPAT_CASE_INSENSITIVE
+            && matches!(
+                u64_at(vol, 56),
+                meta::APFS_INCOMPAT_CASE_INSENSITIVE
+                    | meta::APFS_INCOMPAT_NORMALIZATION_INSENSITIVE
+            )
             && u64_at(vol, 72) == 0
             && u64_at(vol, 80) == 0
             && u64_at(vol, 128) == base + 3
@@ -1058,36 +1302,58 @@ fn validate(
             && u32_at(sm, 332) == 352
             && u16_at(sm, 344) == ((xid - 1) % 16) as u16,
     )?;
-    let first_cib = if fresh {
-        IP_BASE + 1
-    } else {
-        old.ip_start + old.chunks
-    };
+    if let Some(index) = trees {
+        check(u64_at(vol, 152) == base + 4 && u64_at(vol, 144) == index.extents.root())?;
+    }
+    // Only the sole mounted writer can create this cache, and only
+    // after publishing the NXSB. On remount always verify every chunk.
+    if let Some(space) = cached {
+        check(
+            space.xid == xid
+                && space.base == base
+                && space.free == u64_at(sm, 72)
+                && space.cibs.len() == old.cibs as usize
+                && space.chunks.len() == old.chunks as usize
+                && space
+                    .cibs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &addr)| addr == u64_at(sm, 384 + i * 8)),
+        )?;
+        return Ok((space.allocator(), space.slots(), Some(space.clone())));
+    }
+    let mut ip = vec![0; B];
     let mut cibs = Vec::new();
+    let mut addresses = Vec::new();
     for index in 0..old.cibs {
         let addr = u64_at(sm, 384 + 8 * index as usize);
-        check(addr == first_cib + index)?;
+        check(if fresh {
+            addr == IP_BASE + 1 + index
+        } else {
+            old.valid_slot(addr, old.chunks + index)
+        })?;
         let cib = read_object(&fs.device, addr)?;
         let left = old.chunks - index * CHUNKS_PER_CIB;
         check(
             u64_at(&cib, 8) == addr
-                && u64_at(&cib, 16) == xid
+                && (1..=xid).contains(&u64_at(&cib, 16))
                 && u32_at(&cib, 24) == 0x4000_0007
                 && u32_at(&cib, 32) as u64 == index
                 && u32_at(&cib, 36) as u64 == left.min(CHUNKS_PER_CIB),
         )?;
+        mark(&mut ip, addr - IP_BASE, addr - IP_BASE + 1);
+        addresses.push(addr);
         cibs.push(cib);
     }
     let mut expected = vec![0; old.chunks as usize * B];
     mark(&mut expected, 0, CHECKPOINT_END);
     mark(&mut expected, IP_BITMAP, IP_BASE + old.pool_blocks);
-    let space = allocations(old, base, u64_at(vol, 88), map, &mut expected)?;
-    if base >= old.data_start() && base != old.legacy_bank().start {
+    let space = allocations(old, base, u64_at(vol, 88), map, &mut expected, trees)?;
+    if trees.is_none() && base >= old.data_start() && base != old.legacy_bank().start {
         let end = base + 3 + u64_at(vol, 88) - map.committed_data_blocks as u64;
         check(u64_at(vol, 152) == end - 1 && (base + 4..end - 1).contains(&u64_at(vol, 144)))?;
     }
-    let mut ip = vec![0; B];
-    mark(&mut ip, first_cib - IP_BASE, first_cib - IP_BASE + old.cibs);
+    let mut chunks = Vec::new();
     let mut free = 0;
     for (i, bits) in expected.chunks_exact(B).enumerate() {
         let start = i as u64 * BLOCKS_PER_CHUNK;
@@ -1096,7 +1362,7 @@ fn validate(
         let cib = &cibs[i / CHUNKS_PER_CIB as usize];
         let off = 40 + (i % CHUNKS_PER_CIB as usize) * 32;
         check(
-            u64_at(cib, off) == xid
+            (1..=u64_at(cib, 16)).contains(&u64_at(cib, off))
                 && u64_at(cib, off + 8) == start
                 && u32_at(cib, off + 16) == count
                 && u32_at(cib, off + 20) == available,
@@ -1107,35 +1373,142 @@ fn validate(
             check(bits.iter().all(|&b| b == 0))?;
         } else {
             check(
-                addr == old.ip_start + i as u64 && read_object_unchecked(&fs.device, addr)? == bits,
+                (if fresh {
+                    addr == old.ip_start + i as u64
+                } else {
+                    old.valid_slot(addr, i as u64)
+                }) && read_object_unchecked(&fs.device, addr)? == bits,
             )?;
             mark(&mut ip, addr - IP_BASE, addr - IP_BASE + 1);
         }
+        chunks.push(Arc::new(Chunk::new(
+            old,
+            i,
+            u64_at(cib, off),
+            addr,
+            bits.to_vec(),
+        )));
     }
     check(
         free == u64_at(sm, 72)
             && read_object_unchecked(&fs.device, IP_BITMAP + u16_at(sm, 344) as u64)? == ip,
     )?;
-    Ok(space)
+    let index = SpaceMap {
+        xid,
+        base,
+        chunks,
+        cibs: addresses,
+        free,
+    };
+    check(space.0 == index.allocator().0)?;
+    let slots = index.slots();
+    Ok((space, slots, trees.is_some().then(|| Arc::new(index))))
 }
 
 impl AppleFileSystem {
+    pub(super) fn changed(&self, ids: &[u64]) {
+        self.changed_inodes.write().extend(ids.iter().copied());
+        self.modified.store(true, Ordering::Release);
+    }
+
     pub(super) fn mutation(&self) -> FsResult<spin::RwLockReadGuard<'_, ()>> {
-        if self.device.supports_checkpoints()
-            && !self.defer_checkpoint.load(Ordering::Acquire)
-            && self
-                .journal
-                .read()
-                .as_ref()
-                .is_some_and(Journal::needs_checkpoint)
-        {
-            self.sync()?;
-        }
+        self.before_mutation()?;
         Ok(self.transaction.read())
     }
 
+    fn pressure(&self) -> Pressure {
+        self.journal
+            .read()
+            .as_ref()
+            .map_or(Pressure::Normal, Journal::pressure)
+    }
+
+    pub(super) fn before_mutation(&self) -> FsResult<()> {
+        if !self.device.supports_checkpoints()
+            || self.defer_checkpoint.load(Ordering::Acquire)
+            || self.checkpoint_delay.load(Ordering::Acquire) != 0
+        {
+            return Ok(());
+        }
+        match self.pressure() {
+            Pressure::Normal => {}
+            Pressure::Throttle => {
+                // Wait behind an in-flight publication without pinning its
+                // transaction. One waiter can reclaim space for all writers.
+                let _writer = self.checkpoint_writer.write();
+                if self.pressure() == Pressure::Throttle
+                    && !self.defer_checkpoint.load(Ordering::Acquire)
+                    && self.checkpoint_delay.load(Ordering::Acquire) == 0
+                {
+                    self.run_checkpoint()?;
+                }
+            }
+            level => self.queue_checkpoint(level == Pressure::Urgent),
+        }
+        Ok(())
+    }
+
+    // Do not acquire the writer lock before dispatch. A synchronous sync
+    // on the chosen CPU must be able to finish before the task is polled.
+    pub(super) fn queue_checkpoint(&self, urgent: bool) {
+        if self.checkpoint_delay.load(Ordering::Acquire) != 0
+            || self.checkpoint_writer.writer_count() != 0
+            || self.checkpoint_queued.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let Some(fs) = self.self_ptr.upgrade() else {
+            return;
+        };
+        #[cfg(target_os = "none")]
+        {
+            use crate::{
+                arch::cpu::{cpu_id, CPU_NUM},
+                process::scheduler::{claim_idle_cpu, TaskInfo, FIFO_SCHEDULER},
+            };
+            let cpu = claim_idle_cpu().unwrap_or_else(|| {
+                let count = CPU_NUM.get().copied().unwrap_or(1);
+                if count > 1 {
+                    1 + cpu_id() % (count - 1)
+                } else {
+                    0
+                }
+            });
+            FIFO_SCHEDULER.spawn(
+                async move {
+                    fs.background_checkpoint();
+                },
+                Arc::new(core::sync::atomic::AtomicUsize::new(cpu)),
+                urgent.then(TaskInfo::urgent),
+            );
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = urgent;
+            std::thread::spawn(move || fs.background_checkpoint());
+        }
+    }
+
+    fn background_checkpoint(&self) {
+        if let Some(_writer) = self.checkpoint_writer.try_write() {
+            if self.pressure() != Pressure::Normal && !self.defer_checkpoint.load(Ordering::Acquire)
+            {
+                if self.run_checkpoint().is_err() {
+                    self.checkpoint_delay.store(4, Ordering::Release);
+                    kinfo!("APFS background checkpoint failed, retaining redo log");
+                }
+            }
+        }
+        self.checkpoint_queued.store(false, Ordering::Release);
+    }
+
     pub(super) fn sync_checkpoint(&self) -> FsResult<()> {
-        let _freeze = self.transaction.write();
+        let _writer = self.checkpoint_writer.write();
+        self.run_checkpoint()
+    }
+
+    fn run_checkpoint(&self) -> FsResult<()> {
+        let freeze = self.transaction.write();
         let mut guard = self.journal.write();
         let Some(log) = guard.as_mut() else {
             if self.modified.load(Ordering::Acquire) {
@@ -1148,15 +1521,23 @@ impl AppleFileSystem {
         log.flush(&*self.device)?;
         let import_pending = !self.has_native_checkpoint() && self.modified.load(Ordering::Acquire);
         if self.device.supports_checkpoints() && (log.dirty() || import_pending) {
-            match self.commit(log) {
+            drop(guard);
+            let mut changes = core::mem::take(&mut *self.changed_inodes.write());
+            let result = self.commit(freeze, &changes);
+            if result.is_err() {
+                self.changed_inodes.write().append(&mut changes);
+            }
+            match result {
                 Ok(()) => {
                     self.defer_checkpoint.store(false, Ordering::Release);
+                    self.checkpoint_delay.store(0, Ordering::Release);
                     return Ok(());
                 }
                 // Unsupported profiles and oversized live sets remain
                 // durable in the redo log. Avoid retrying on every write.
-                Err(Errno::EBUSY) => {}
+                Err(Errno::EBUSY) => self.checkpoint_delay.store(4, Ordering::Release),
                 Err(reason @ (Errno::ENOSPC | Errno::EOPNOTSUPP)) => {
+                    self.checkpoint_delay.store(4, Ordering::Release);
                     if !self.defer_checkpoint.swap(true, Ordering::AcqRel) {
                         kinfo!(
                             "APFS checkpoint deferred ({:?}), retaining redo log",
@@ -1170,16 +1551,16 @@ impl AppleFileSystem {
         self.device.sync().map_err(|_| FsError::DeviceError)
     }
 
-    fn commit(&self, log: &mut Journal) -> KResult<()> {
+    fn commit(
+        &self,
+        freeze: spin::RwLockWriteGuard<'_, ()>,
+        changes: &BTreeSet<u64>,
+    ) -> KResult<()> {
         let volumes = self.volumn_lists.read();
         let [volume] = volumes.as_slice() else {
             return Err(Errno::EOPNOTSUPP);
         };
         let mut map = volume.fs_map.write();
-        map.unlinked.retain(|weak| weak.strong_count() > 0);
-        if !map.unlinked.is_empty() {
-            return Err(Errno::EBUSY);
-        }
         let (xid, blocks, desc, data) = {
             let nx = self.superblock.read();
             check(
@@ -1200,6 +1581,14 @@ impl AppleFileSystem {
                 nx.nx_xp_data_index as u64,
             )
         };
+        let mut pins = Vec::new();
+        map.unlinked.retain(|weak| {
+            let Some(handle) = weak.upgrade() else {
+                return false;
+            };
+            handle.read().pin_orphan(blocks, &mut pins);
+            true
+        });
         let old = Layout::new(blocks, xid)?;
         let mut nx = read_object(&self.device, 2 + desc)?;
         check(
@@ -1216,18 +1605,84 @@ impl AppleFileSystem {
         })?;
         let vol = read_object(&self.device, base + 2)?;
         let mut sm = read_object(&self.device, 65 + data + 3)?;
-        let free = validate(self, &nx, &sm, &vol, &old, &map)?;
-        check(
-            !map.unsupported_records && map.dir_stat_map.is_empty() && map.phys_ext_map.is_empty(),
-        )?;
+        // The first publication after mount also incorporates any
+        // replayed records. Later small transactions use the retained tree.
+        let cached = self.published.read().clone();
+        let delta = cached
+            .as_ref()
+            .filter(|_| !changes.is_empty() && changes.len() < map.inode_map.len() / 2);
+        let mut snapshot = Snapshot::capture(&map, delta.map(|_| changes))?;
         let mut occupied = volume.occupied_inode_numbers.write();
         let next_cnid = (occupied.last().copied().unwrap_or(0) + 1).max(u64_at(&vol, 176));
-        check((16..=OBJ_ID_MASK).contains(&next_cnid))?;
+        let limit = next_cnid
+            .checked_add(snapshot.siblings)
+            .ok_or(Errno::ENOSPC)?;
+        check(next_cnid >= 16 && limit <= OBJ_ID_MASK)?;
+        let (cut, retiring) = {
+            let mut guard = self.journal.write();
+            let log = guard.as_mut().ok_or(Errno::EIO)?;
+            // Sibling records share the CNID namespace with new files.
+            // Persist the reservation so a concurrent CREATE gets the
+            // same ID on replay with either side of the NXSB switch.
+            if snapshot.siblings != 0 && log.remaining() != 0 {
+                let reserve = journal::Record::new(journal::RESERVE_CNID, limit - 1, 0, &[])
+                    .map_err(|_| Errno::ENOMEM)?;
+                log.append(&*self.device, reserve).map_err(|_| Errno::EIO)?;
+                occupied.insert(limit - 1);
+                log.flush(&*self.device).map_err(|_| Errno::EIO)?;
+            }
+            (log.cursor(), log.retiring())
+        };
+        drop(occupied);
+        drop(map);
+        drop(freeze);
+        // The snapshot root at base+4 distinguishes the scattered layout.
+        // Older writers put it last. Migrate those layouts in one bulk pass.
+        let previous = if xid > 1 && u64_at(&vol, 152) == base + 4 {
+            Some(match &cached {
+                Some(index) => index.trees.clone(),
+                None => Arc::new(pack::Trees::load(
+                    &self.device,
+                    base,
+                    u64_at(&vol, 144),
+                    xid,
+                    blocks,
+                )?),
+            })
+        } else {
+            None
+        };
+        let (mut free, slots, old_space) = validate(
+            self,
+            &nx,
+            &sm,
+            &vol,
+            &old,
+            &snapshot.base,
+            previous.as_deref(),
+            cached.as_ref().map(|index| &index.space),
+        )?;
+        let pinned = !pins.is_empty();
+        free.exclude(pins);
         let xid = xid + 1;
         let mut image = Image::new(Layout::new(blocks, xid)?, free, u64_at(&nx, 88), next_cnid);
-        image.trees(&mut map, vol)?;
-        image.spaceman(&mut sm)?;
-        let free_blocks = u64_at(&sm, 72);
+        if let Err(err) = image.trees(&mut snapshot, vol, previous.as_deref(), slots) {
+            // Final close can release space without a namespace mutation.
+            // Retry instead of latching a permanent low-space deferral.
+            return Err(if pinned && err == Errno::ENOSPC {
+                Errno::EBUSY
+            } else {
+                err
+            });
+        }
+        check(image.next_cnid == limit)?;
+        let space = Arc::new(image.spaceman(
+            &mut sm,
+            old_space.as_deref(),
+            previous.as_deref().map(|trees| (trees, &snapshot)),
+        )?);
+        drop(snapshot);
+        let free_blocks = space.free;
         let next_desc = (desc + 2) % 64;
         let next_data = (data + 4) % 5904;
         // Preserve the empty reaper and both empty free queue roots.
@@ -1285,8 +1740,45 @@ impl AppleFileSystem {
         // No writes until every extent and tree has fit and all source
         // metadata has been checked. A crash here leaves the old NXSB.
         let dev = &*self.device;
-        image.stage(dev)?;
+        let mut staged = image.stage(dev)?;
         dev.sync()?;
+        let data_blocks = image
+            .extents
+            .values()
+            .map(meta::JFileExtentVal::block_len)
+            .sum();
+        let tree_blocks = image.index.nodes().count();
+        let reused = image.index.nodes().filter(|n| n.xid() < xid).count();
+        let published = Published {
+            trees: Arc::new(image.index),
+            space,
+        };
+        // Stop writers only for the cutover. The frozen image is durable,
+        // and all operations after cut must survive either recovery path.
+        let (_freeze, mut map) = loop {
+            let freeze = self.transaction.write();
+            let map = volume.fs_map.write();
+            // A final unlink can race staging. Only the frozen prefix
+            // retires. Newer ranges already belong to the retained suffix.
+            let jobs: Vec<_> = map
+                .unlinked
+                .iter()
+                .filter_map(|weak| weak.upgrade())
+                .filter(|handle| handle.read().retiring_patches(&retiring).next().is_some())
+                .collect();
+            if jobs.is_empty() {
+                break (freeze, map);
+            }
+            drop(map);
+            drop(freeze);
+            for handle in jobs {
+                staged += image.free.relocate(dev, &mut handle.write(), &retiring)?;
+            }
+        };
+        let mut guard = self.journal.write();
+        let log = guard.as_mut().ok_or(Errno::EIO)?;
+        log.flush(dev).map_err(|_| Errno::EIO)?;
+        let suffix = log.prepare(dev, cut, xid)?;
         // The publication write might have reached storage even on a
         // short write or failed barrier. Require remount before appending.
         if write_blocks(dev, 2 + next_desc, &nx)
@@ -1296,28 +1788,63 @@ impl AppleFileSystem {
             log.fail();
             return Err(Errno::EIO);
         }
-        map.file_extent_map = image.extents;
-        map.committed_data_blocks = image.data.iter().map(|fork| fork.blocks as usize).sum();
-        for fork in image.data {
-            fork.data.write().rebase(fork.extents);
+        let retired = core::mem::replace(&mut map.file_extent_map, Arc::new(image.extents));
+        map.committed_data_blocks = data_blocks;
+        for fork in &mut image.data {
+            if let Some(data) = map.file_data.get(&fork.id) {
+                data.write().rebase_snapshot(
+                    core::mem::take(&mut fork.extents),
+                    fork.size,
+                    &suffix,
+                );
+            } else if map.inode_map.contains_key(&meta::JInodeKey::new(fork.id)) {
+                // A cold, sparse stream can acquire real blocks in the
+                // first full checkpoint. A concurrent unlink already
+                // removed the old charge and must not be charged again.
+                map.linked_blocks
+                    .replace(fork.data.native_blocks(), fork.blocks as usize);
+            }
         }
         self.spaceman.write().sm_dev[0].sm_free_count = free_blocks;
         // Drop dead IDs, but preserve the allocation high-water mark even
         // if the highest ID was deleted or is a hard-link sibling.
-        occupied.retain(|id| map.inode_map.contains_key(&JInodeKey::new(*id)));
-        occupied.insert(image.next_cnid - 1);
+        let mut occupied = volume.occupied_inode_numbers.write();
+        let high = occupied
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .max(image.next_cnid - 1);
+        // Allocation only needs the high-water mark. Keep the full set
+        // intact until the lock is released so its drop cannot stall I/O.
+        let old_ids = core::mem::take(&mut *occupied);
+        occupied.insert(high);
+        drop(occupied);
         let mut sb = self.superblock.write();
         // Copy the integer-only NX prefix just serialized above.
         sb.as_mut()
             .copy_from_slice(&nx[..core::mem::size_of::<meta::NxSuperBlock>()]);
         sb.sync();
         self.native.store(true, Ordering::Release);
-        self.modified.store(false, Ordering::Release);
+        drop(sb);
+        self.modified.store(!suffix.is_empty(), Ordering::Release);
+        self.published.write().replace(published);
+        log.switch(&suffix);
         log.checkpointed(dev, xid).map_err(|_| Errno::EIO)?;
+        drop(guard);
+        drop(map);
+        drop(_freeze);
+        drop(retired);
+        drop(old_ids);
+        // Count actual checkpoint transfers, including the final NXSB.
+        let written = staged + 1;
         kinfo!(
-            "APFS checkpoint {} committed ({} blocks), redo log recycled",
+            "APFS checkpoint {} committed ({} blocks written), redo log {}recycled, trees {}/{} reused, suffix {} bytes",
             xid,
-            image.next - image.layout.meta_start + map.committed_data_blocks as u64
+            written,
+            if suffix.is_empty() { "" } else { "prefix " },
+            reused,
+            tree_blocks,
+            suffix.len()
         );
         Ok(())
     }
@@ -1341,6 +1868,40 @@ mod tests {
         assert_eq!(key("Straße"), key("STRASSE"));
         assert_eq!(key("ﬃ"), key("ffi"));
         assert_ne!(key("目录"), key("文件"));
+    }
+
+    #[test]
+    fn directory_rehash_preserves_distinct_names_and_checks_normalization() {
+        // Give every name the same hash to exercise comparisons inside a
+        // bucket, including a nonadjacent pair and a different parent.
+        let entry = |parent, name: &str| {
+            let mut k = key(parent, meta::APFS_TYPE_DIR_REC);
+            k.extend(((name.len() + 1) as u32).to_le_bytes());
+            k.extend(name.as_bytes());
+            k.push(0);
+            k
+        };
+        let mut items = pack::Records::default();
+        for (parent, name) in [(2, "A"), (2, "B"), (3, "a")] {
+            items.push((entry(parent, name), Vec::new()));
+        }
+        assert!(pack::Tree::unique_names(&items.slices(), true).unwrap());
+        items.push((entry(2, "a"), Vec::new()));
+        items.sort_keys_by(|a, b| pack::Kind::Catalog.cmp(a, b));
+        let mut records = items.slices();
+        assert!(!pack::Tree::unique_names(&records, true).unwrap());
+        let mut keys = Vec::new();
+        pack::Tree::make_case_sensitive(&mut records, &mut keys).unwrap();
+        assert!(pack::Tree::unique_names(&records, false).unwrap());
+        assert!(records.is_sorted_by(|(a, _), (b, _)| pack::Kind::Catalog.cmp(a, b).is_lt()));
+
+        let mut items = pack::Records::default();
+        for name in ["É", "E\u{301}"] {
+            items.push((entry(2, name), Vec::new()));
+        }
+        let mut records = items.slices();
+        pack::Tree::make_case_sensitive(&mut records, &mut keys).unwrap();
+        assert!(!pack::Tree::unique_names(&records, false).unwrap());
     }
 
     #[test]
@@ -1382,7 +1943,7 @@ mod tests {
 
         let mut bitmap = vec![0; B * layout.chunks as usize];
         let map = FsMap::default();
-        let free = allocations(&layout, run.start, needed - 3, &map, &mut bitmap).unwrap();
+        let free = allocations(&layout, run.start, needed - 3, &map, &mut bitmap, None).unwrap();
         assert_eq!(
             free.0,
             vec![run.end..layout.blocks, layout.data_start()..run.start]
@@ -1392,10 +1953,11 @@ mod tests {
             layout.blocks - needed + 1,
             needed - 3,
             &map,
-            &mut bitmap
+            &mut bitmap,
+            None
         )
         .is_err());
-        assert!(allocations(&layout, run.start, SLOT_BLOCKS - 3, &map, &mut bitmap).is_err());
+        assert!(allocations(&layout, run.start, SLOT_BLOCKS - 3, &map, &mut bitmap, None).is_err());
     }
 
     #[test]
@@ -1405,7 +1967,7 @@ mod tests {
         let size = 11usize << 30;
         let file = Arc::new(RwLock::new(FileData::new(size, vec![]).unwrap()));
         let mut free = FreeSpace(vec![start..layout.blocks]);
-        let initial = Fork::plan(file.clone(), &mut free).unwrap();
+        let initial = Fork::plan(1, file.write().freeze(), &mut free).unwrap();
         assert!(initial.blocks > layout.legacy_bank().end - layout.legacy_bank().start);
         assert_eq!(initial.writes.len(), 1);
         file.write().rebase(initial.extents);
@@ -1418,10 +1980,10 @@ mod tests {
         let first_free = start + initial.blocks;
         let mut short = FreeSpace(vec![first_free..first_free + 15]);
         assert!(matches!(
-            Fork::plan(file.clone(), &mut short),
+            Fork::plan(1, file.write().freeze(), &mut short),
             Err(Errno::ENOSPC)
         ));
-        let patch = Fork::plan(file, &mut free).unwrap();
+        let patch = Fork::plan(1, file.write().freeze(), &mut free).unwrap();
         assert_eq!(
             patch.writes,
             [Extent {
@@ -1444,10 +2006,19 @@ mod tests {
         let layout = Layout::new(boundary + 128, 2).unwrap();
         assert_eq!(layout.cibs, 2);
         let mut image = Image::new(layout, FreeSpace(vec![boundary..boundary + 128]), 0x464, 16);
-        let data = Arc::new(RwLock::new(FileData::new(3 * B, vec![]).unwrap()));
-        image.data.push(Fork::plan(data, &mut image.free).unwrap());
+        image.extents.insert(
+            meta::JFileExtentKey {
+                hdr: meta::JKey { obj_id_and_type: 1 },
+                logical_addr: 0,
+            },
+            meta::JFileExtentVal {
+                len_and_flags: 3 * B as u64,
+                phys_block_num: boundary,
+                crypto_id: 0,
+            },
+        );
         let mut sm = vec![0; B];
-        image.spaceman(&mut sm).unwrap();
+        image.spaceman(&mut sm, None, None).unwrap();
         let get = |id| {
             &image
                 .metadata
@@ -1477,7 +2048,7 @@ mod tests {
             16,
         );
         let mut sm = vec![0; B];
-        image.spaceman(&mut sm).unwrap();
+        image.spaceman(&mut sm, None, None).unwrap();
         assert_eq!(u16_at(&sm, 344), 0);
         assert_eq!(u16_at(&sm, 320), 1);
         assert_eq!(u16_at(&sm, 322), 15);

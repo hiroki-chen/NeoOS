@@ -24,6 +24,7 @@ lazy_static! {
     pub static ref TTY: Arc<TtyInode> = Arc::new(TtyInode::new());
     // MountFS keys /dev/pts by inode. A fixed tty or ptmx number can
     // alias that mount point when the number of CPUs in sysfs changes.
+    static ref CONSOLE_INODE: usize = INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize;
     static ref TTY_INODE: usize = INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize;
     static ref PTMX_INODE: usize = INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize;
 }
@@ -33,6 +34,16 @@ const TCSETS: u32 = 0x5402;
 const TCSETSW: u32 = 0x5403;
 const TCSETSF: u32 = 0x5404;
 const VINTR: usize = 0;
+const TCGETA: u32 = 0x5405;
+const TCSETA: u32 = 0x5406;
+const TCSETAW: u32 = 0x5407;
+const TCSETAF: u32 = 0x5408;
+const TCSBRK: u32 = 0x5409;
+const TCXONC: u32 = 0x540a;
+const TCFLSH: u32 = 0x540b;
+const TCSBRKP: u32 = 0x5425;
+const TIOCSBRK: u32 = 0x5427;
+const TIOCCBRK: u32 = 0x5428;
 const TIOCSWINSZ: u32 = 0x5414;
 const TIOCGWINSZ: u32 = 0x5413;
 const TIOCGPGRP: u32 = 0x540f;
@@ -160,6 +171,8 @@ const VKILL: usize = 3;
 const VEOF: usize = 4;
 const VTIME: usize = 5;
 const VMIN: usize = 6;
+const VSTART: usize = 8;
+const VSTOP: usize = 9;
 const VSUSP: usize = 10;
 const VEOL: usize = 11;
 const VREPRINT: usize = 12;
@@ -182,7 +195,13 @@ struct Input {
     hung_up: bool,
     slaves: usize,
     opened: bool,
+    // Bytes already delivered to the master, separate from transmit flow.
     output: VecDeque<u8>,
+    output_stopped: bool,
+    master_stopped: bool,
+    xoff: bool,
+    packet_mode: bool,
+    packet_status: u8,
     size: Winsize,
     resize: [u8; 10],
     resize_pos: usize,
@@ -209,7 +228,48 @@ impl Input {
         self.quoted = false;
     }
 
+    fn stopped(&self, master: bool) -> bool {
+        if master {
+            self.master_stopped
+        } else {
+            self.output_stopped || self.xoff
+        }
+    }
+
+    fn set_flow(&mut self, master: bool, manual: bool, stop: bool) {
+        if master {
+            self.master_stopped = stop;
+            return;
+        }
+        let before = self.stopped(false);
+        if manual {
+            self.output_stopped = stop;
+            if !stop {
+                self.xoff = false;
+            }
+        } else {
+            self.xoff = stop;
+        }
+        let after = self.stopped(false);
+        if self.packet_mode && before != after {
+            // TIOCPKT_STOP and TIOCPKT_START supersede one another.
+            self.packet_status = (self.packet_status & !12) | if after { 4 } else { 8 };
+        }
+    }
+
     fn configure(&mut self, next: Termios, flush: bool) {
+        if next.c_iflag & InputModes::IXON.bits() == 0 {
+            self.set_flow(false, false, false);
+        }
+        if self.packet_mode && (self.termios.c_iflag ^ next.c_iflag) & InputModes::IXON.bits() != 0
+        {
+            self.packet_status = (self.packet_status & !48)
+                | if next.c_iflag & InputModes::IXON.bits() == 0 {
+                    16
+                } else {
+                    32
+                };
+        }
         let old_canon = self.modes().contains(LocalModes::ICANON);
         self.termios = next;
         if flush {
@@ -312,6 +372,15 @@ impl Input {
         }
         let cc = self.termios.c_cc;
         let key = |i: usize| !quoted && ch != 0 && ch == cc[i];
+        if !quoted && flags.contains(InputModes::IXON) {
+            if key(VSTOP) || key(VSTART) {
+                self.set_flow(false, false, key(VSTOP));
+                return;
+            }
+            if self.xoff && flags.contains(InputModes::IXANY) {
+                self.set_flow(false, false, false);
+            }
+        }
         if local.contains(LocalModes::ISIG) {
             let signal = if key(VINTR) {
                 Some(Signal::SIGINT)
@@ -506,7 +575,23 @@ impl TtyInode {
     /// Terminal-setting ioctls have the same rules as writes with TOSTOP.
     pub async fn check_job(&self, read: bool, ioctl: Option<u32>) -> KResult<()> {
         if let Some(cmd) = ioctl {
-            if !matches!(cmd, TCSETS | TCSETSW | TCSETSF | TIOCSPGRP | TIOCSWINSZ) {
+            if !matches!(
+                cmd,
+                TCSETS
+                    | TCSETA
+                    | TCSETAW
+                    | TCSETAF
+                    | TCSETSW
+                    | TCSETSF
+                    | TIOCSPGRP
+                    | TIOCSWINSZ
+                    | TCSBRK
+                    | TCSBRKP
+                    | TIOCSBRK
+                    | TIOCCBRK
+                    | TCXONC
+                    | TCFLSH
+            ) {
                 return Ok(());
             }
         } else if !read && !self.input.lock().modes().contains(LocalModes::TOSTOP) {
@@ -607,6 +692,16 @@ impl TtyInode {
         }
     }
 
+    pub async fn wait_output(&self, nonblock: bool) -> KResult<()> {
+        while self.input.lock().stopped(false) {
+            if nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            wait_for_interrupt().await;
+        }
+        Ok(())
+    }
+
     pub async fn read(&self, buf: &mut [u8], nonblock: bool) -> KResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -701,9 +796,10 @@ impl INode for TtyInode {
     }
 
     fn poll(&self) -> rcore_fs::vfs::Result<PollStatus> {
+        let input = self.input.lock();
         Ok(PollStatus {
-            read: self.input.lock().readable(),
-            write: true,
+            read: input.readable(),
+            write: !input.stopped(false),
             error: false,
         })
     }
@@ -715,7 +811,7 @@ impl INode for TtyInode {
     fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
         Ok(Metadata {
             dev: 1,
-            inode: *TTY_INODE,
+            inode: *CONSOLE_INODE,
             size: 0,
             blk_size: 0,
             blocks: 0,
@@ -723,11 +819,11 @@ impl INode for TtyInode {
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
             type_: FileType::CharDevice,
-            mode: 0o666,
+            mode: 0o600,
             nlinks: 1,
             uid: 0,
             gid: 0,
-            rdev: make_rdev(5, 0),
+            rdev: make_rdev(5, 1),
         })
     }
 

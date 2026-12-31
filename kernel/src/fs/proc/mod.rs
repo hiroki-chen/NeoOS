@@ -69,6 +69,7 @@ fn net_dev() -> String {
 
 mod meminfo;
 mod system;
+pub(crate) use system::mount_id;
 mod task;
 
 lazy_static! {
@@ -328,7 +329,7 @@ impl ProcInode {
     pub(crate) fn set_fd(self: &Arc<Self>, fd: u64, file: &FileObject) {
         let id = INODE_COUNT.fetch_add(1, Ordering::Relaxed);
         let path = match file {
-            FileObject::File(f) => f.path.clone(),
+            FileObject::File(f) => String::from(f.path.as_ref()),
             FileObject::Socket(socket) => {
                 let ino = socket
                     .as_any_ref()

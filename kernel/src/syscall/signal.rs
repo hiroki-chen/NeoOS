@@ -151,7 +151,11 @@ pub fn sys_kill(thread: &Thread, args: [u64; SYSCALL_REGS_NUM], syscall: u64) ->
         }
         let target = search_by_thread(tid as u64)?;
         let mut target = target.lock();
-        if syscall == super::SYS_TGKILL && target.process_id != pid as u64 {
+        // An exec can retire or renumber this TID between the table lookup
+        // and taking the process lock. Do not queue a signal for a stale ID.
+        if !target.threads.contains(&(tid as u64))
+            || (syscall == super::SYS_TGKILL && target.process_id != pid as u64)
+        {
             return Err(Errno::ESRCH);
         }
         signal_target(&uid, session, &mut target, tid as i64, &info)?;

@@ -22,8 +22,10 @@ pub mod devfs;
 pub mod epoll;
 pub mod eventfd;
 pub mod file;
+pub(crate) mod flock;
 pub mod pipe;
 pub mod proc;
+pub(crate) mod record_lock;
 
 #[cfg(feature = "apfs")]
 pub mod apfs;

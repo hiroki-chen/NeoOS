@@ -15,9 +15,59 @@ use crate::{
 
 use super::{check_permission, AccessType, ArenaFlags};
 
-pub trait ArenaCallback: Debug + Send + Sync + 'static {
-    fn clone_as_box(&self) -> Box<dyn ArenaCallback>;
+/// Most anonymous mappings only need the optional shared page owner.
+/// Store it inline so splitting a private mapping needs no callback allocation.
+/// Keep the larger file metadata out of the VMA tree nodes.
+#[derive(Clone, Debug)]
+pub enum Backing {
+    Anonymous(UserArenaCallback<KernelFrameAllocator>),
+    File(Box<FileArenaCallback>),
+    System(SystemArenaCallback<KernelFrameAllocator>),
+    Reserved(DummyArenaCallback<KernelFrameAllocator>),
+}
 
+impl Backing {
+    pub(super) fn can_join(&self, right: &Self, at: u64) -> bool {
+        match (self, right) {
+            (Self::Anonymous(a), Self::Anonymous(b)) => match (&a.shared, &b.shared) {
+                (None, None) => true,
+                // Independent mappings each own their own frames and fork counts.
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            },
+            (Self::File(a), Self::File(b)) => {
+                if a.mode != b.mode || !Arc::ptr_eq(&a.file, &b.file) {
+                    return false;
+                }
+                let offset = a.offset(at);
+                // A zero-filled ELF tail cannot be followed by more file
+                // bytes in the same VMA. Fragments of one tail may rejoin.
+                offset == b.offset(at)
+                    && (a.file_end == b.file_end || offset <= a.file_end.min(b.file_end))
+            }
+            (Self::System(_), Self::System(_)) => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn append(&mut self, right: &Self) {
+        if let (Self::File(a), Self::File(b)) = (self, right) {
+            // Preserve the left origin for lazy faults and extend the read limit.
+            a.file_end = b.file_end;
+        }
+    }
+
+    pub(super) fn callback(&self) -> &dyn ArenaCallback {
+        match self {
+            Self::Anonymous(a) => a,
+            Self::File(f) => f.as_ref(),
+            Self::System(s) => s,
+            Self::Reserved(r) => r,
+        }
+    }
+}
+
+pub trait ArenaCallback: Debug + Send + Sync + 'static {
     fn clone_and_map(
         &self,
         dst: &mut dyn PageTableBehaviors,
@@ -58,12 +108,6 @@ pub trait ArenaCallback: Debug + Send + Sync + 'static {
 
     fn shared_anon(&self) -> Option<&SharedAnon> {
         None
-    }
-}
-
-impl Clone for Box<dyn ArenaCallback> {
-    fn clone(&self) -> Self {
-        self.clone_as_box()
     }
 }
 
@@ -221,6 +265,25 @@ impl UserArenaCallback<KernelFrameAllocator> {
 }
 
 impl FileArenaCallback {
+    /// Refill from the original file on the next fault. Dirty shared
+    /// pages remain resident until writeback has preserved their contents.
+    pub(super) fn discard_page(
+        &self,
+        table: &mut dyn PageTableBehaviors,
+        addr: VirtAddr,
+    ) -> KResult<()> {
+        let entry = table.get_entry(addr)?;
+        if !entry.present() || (self.mode != FileMapMode::Private && entry.dirty()) {
+            return Ok(());
+        }
+        let frame = entry.target();
+        entry.set_present(false);
+        entry.set_target(phys!(0));
+        entry.clear_dirty();
+        entry.update();
+        self.frame_allocator.dealloc(frame.as_u64())
+    }
+
     pub fn offset(&self, addr: u64) -> u64 {
         page_frame_number(self.file_start)
             + (page_frame_number(addr) - page_frame_number(self.mem_start))
@@ -267,10 +330,6 @@ impl ArenaCallback for FileArenaCallback {
             .map(|m| (m.dev, m.inode))
             .unwrap_or_default();
         (self.offset(start), dev, ino)
-    }
-
-    fn clone_as_box(&self) -> Box<dyn ArenaCallback> {
-        Box::new(self.clone())
     }
 
     fn clone_and_map(
@@ -414,10 +473,6 @@ impl<A> ArenaCallback for SystemArenaCallback<A>
 where
     A: FrameAlloc,
 {
-    fn clone_as_box(&self) -> Box<dyn ArenaCallback> {
-        Box::new(self.clone())
-    }
-
     fn clone_and_map(
         &self,
         dst: &mut dyn PageTableBehaviors,
@@ -531,10 +586,6 @@ impl<A> ArenaCallback for DummyArenaCallback<A>
 where
     A: FrameAlloc,
 {
-    fn clone_as_box(&self) -> Box<dyn ArenaCallback> {
-        Box::new(self.clone())
-    }
-
     fn clone_and_map(
         &self,
         dst: &mut dyn PageTableBehaviors,
@@ -571,10 +622,6 @@ where
 {
     fn shared_anon(&self) -> Option<&SharedAnon> {
         self.shared.as_deref()
-    }
-
-    fn clone_as_box(&self) -> Box<dyn ArenaCallback> {
-        Box::new(self.clone())
     }
 
     fn sparse(&self) -> bool {

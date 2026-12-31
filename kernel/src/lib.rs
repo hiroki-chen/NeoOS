@@ -12,6 +12,7 @@
 #![allow(unreachable_code)]
 #![allow(dead_code)]
 #![feature(c_size_t)]
+#![feature(btree_cursors)]
 #![feature(linkage)]
 #![feature(alloc_error_handler)]
 

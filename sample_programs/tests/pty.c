@@ -83,9 +83,48 @@ static int shell(void) {
     return 0;
 }
 
+static int flow(void) {
+    int m, s, n = -1, on = 1;
+    struct termios t;
+    unsigned char buf[8];
+    CHECK(!openpty(&m, &s, NULL, NULL, NULL));
+    CHECK(!tcgetattr(s, &t));
+    cfmakeraw(&t);
+    t.c_iflag |= IXON;
+    t.c_cc[VSTOP] = '!';
+    t.c_cc[VSTART] = '+';
+    CHECK(!tcsetattr(s, TCSANOW, &t));
+    CHECK(!fcntl(s, F_SETFL, O_NONBLOCK));
+    CHECK(!tcflow(s, TCOOFF));
+    struct pollfd p = {s, POLLOUT, 0};
+    CHECK(poll(&p, 1, 0) == 0);
+    CHECK(write(s, "x", 1) == -1 && errno == EAGAIN);
+    CHECK(!tcflow(s, TCOON) && poll(&p, 1, 100) == 1);
+    CHECK(write(s, "xy", 2) == 2 && !tcdrain(s));
+    CHECK(!ioctl(s, TIOCOUTQ, &n) && n == 0);
+    CHECK(ready(m, 200) && !ioctl(m, FIONREAD, &n) && n == 2);
+    CHECK(read(m, buf, sizeof buf) == 2 && !memcmp(buf, "xy", 2));
+    CHECK(!tcflow(s, TCIOFF) && !tcflow(s, TCION));
+    CHECK(read(m, buf, 1) == 1 && buf[0] == '!');
+    CHECK(read(m, buf, 1) == 1 && buf[0] == '+');
+    CHECK(ioctl(s, TCXONC, 4) == -1 && errno == EINVAL);
+    CHECK(!ioctl(m, TIOCPKT, &on));
+    CHECK(write(m, "!", 1) == 1 && ready(m, 200) == 1);
+    CHECK(read(m, buf, sizeof buf) == 1 && buf[0] == TIOCPKT_STOP);
+    CHECK(write(s, "x", 1) == -1 && errno == EAGAIN);
+    CHECK(write(m, "+", 1) == 1 && ready(m, 200) == 1);
+    CHECK(read(m, buf, sizeof buf) == 1 && buf[0] == TIOCPKT_START);
+    CHECK(write(s, "z", 1) == 1 && read(m, buf, sizeof buf) == 2);
+    CHECK(buf[0] == TIOCPKT_DATA && buf[1] == 'z' && !ready(s, 0));
+    close(m);
+    close(s);
+    return 0;
+}
+
 int main(void) {
+    CHECK(!flow());
     // Device nodes must not alias each other or the /dev/pts mount point.
-    const char *devices[] = {"/dev/ptmx", "/dev/tty", "/dev/urandom",
+    const char *devices[] = {"/dev/ptmx", "/dev/tty", "/dev/console", "/dev/urandom",
                              "/dev/random", "/dev/zero", "/dev/ttyS0"};
     struct stat nodes[sizeof(devices) / sizeof(devices[0])];
     for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {

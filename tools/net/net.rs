@@ -5,10 +5,6 @@ extern crate alloc;
 macro_rules! kdebug {
     ($($arg:tt)*) => {};
 }
-macro_rules! kwarn {
-    ($($arg:tt)*) => {};
-}
-
 #[path = "../../kernel/src/error.rs"]
 mod error;
 #[path = "../../kernel/src/sync/irq_alloc.rs"]
@@ -311,6 +307,45 @@ fn small_heap_blocks_preserve_alignment_and_can_be_reclaimed() {
         returned += 1;
     });
     assert_eq!(returned, 1);
+    heap.reclaim(|_, _| panic!("double free"));
+}
+
+#[test]
+fn page_bursts_reuse_aligned_blocks_and_reclaim_once() {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::collections::BTreeSet;
+    let heap = irq_alloc::IrqSafeAllocator::new(System);
+    let bytes = Layout::from_size_align(4096, 1).unwrap();
+    let page = Layout::from_size_align(4096, 4096).unwrap();
+    let mut live = BTreeSet::new();
+    for _ in 0..4097 {
+        let p = unsafe { heap.alloc(bytes) };
+        assert!(!p.is_null());
+        assert_eq!(p.addr() % 4096, 0);
+        assert!(live.insert(p));
+    }
+    // Overflow the cache once and keep the first 4096 blocks for reuse.
+    for &p in &live {
+        unsafe { heap.dealloc(p, bytes) };
+    }
+    live.pop_last();
+    let mut reused = Vec::new();
+    for _ in 0..4096 {
+        let p = unsafe { heap.alloc(page) };
+        assert!(live.remove(&p));
+        reused.push(p);
+    }
+    heap.reclaim(|_, _| panic!("reclaimed a live page"));
+    for p in reused {
+        unsafe { heap.dealloc(p, page) };
+        live.insert(p);
+    }
+    heap.reclaim(|ptr, layout| {
+        assert_eq!(layout, page);
+        assert!(live.remove(&ptr.as_ptr()));
+        unsafe { System.dealloc(ptr.as_ptr(), layout) };
+    });
+    assert!(live.is_empty());
     heap.reclaim(|_, _| panic!("double free"));
 }
 

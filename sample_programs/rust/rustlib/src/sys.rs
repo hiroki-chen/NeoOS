@@ -325,6 +325,7 @@ pub const SYS_MEMFD_CREATE: u64 = 319;
 pub const SYS_KEXEC_FILE_LOAD: u64 = 320;
 pub const SYS_BPF: u64 = 321;
 pub const SYS_EXECVEAT: u64 = 322;
+pub const SYS_STATX: u64 = 332;
 
 fn syscall(syscall_num: u64, syscall_registers: &[u64]) -> i32 {
     if syscall_registers.len() > 6 {

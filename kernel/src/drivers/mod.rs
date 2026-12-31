@@ -1,6 +1,7 @@
 pub mod block;
 pub mod intel_e1000;
 pub mod keyboard;
+mod loopback;
 pub mod pci_bus;
 pub mod rtc;
 pub mod serial;
@@ -59,5 +60,5 @@ lazy_static! {
     /// Block driver.
     pub static ref BLOCK_DRIVERS: RwLock<Vec<Arc<dyn BlockDriver>>> = RwLock::new(Vec::new());
     /// Each network poll sees one complete list, even during registration.
-    pub static ref NETWORK_DRIVERS: RcuLock<Vec<Arc<dyn NetworkDriver>>> = RcuLock::new(Vec::new());
+    pub static ref NETWORK_DRIVERS: RcuLock<Vec<Arc<dyn NetworkDriver>>> = RcuLock::new(alloc::vec![Arc::new(loopback::Loopback::new()) as Arc<dyn NetworkDriver>]);
 }

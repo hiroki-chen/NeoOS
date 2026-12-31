@@ -276,14 +276,16 @@ fn checkpoint_reuses_space_without_erasing_the_tail() {
     let disk = TestDisk::new();
     let mut log = disk.open();
     log.append_sync(&disk, WRITE, 33, 2, b"payload").unwrap();
-    log.end = JOURNAL_SIZE * 3 / 4 - SECTOR;
-    assert!(!log.needs_checkpoint());
+    log.end = START + (128 << 20) - SECTOR;
+    assert_eq!(log.pressure(), Pressure::Normal);
     log.end += SECTOR;
-    assert!(log.needs_checkpoint());
+    assert_eq!(log.pressure(), Pressure::Background);
+    log.end = START + JOURNAL_SIZE / 2;
+    assert_eq!(log.pressure(), Pressure::Urgent);
     log.end = JOURNAL_SIZE;
-    assert!(log.needs_checkpoint());
+    assert_eq!(log.pressure(), Pressure::Throttle);
     log.checkpointed(&disk, 2).unwrap();
-    assert!(!log.needs_checkpoint());
+    assert_eq!(log.pressure(), Pressure::Normal);
     assert_eq!(disk.0.read().writes, 4);
     assert_eq!(disk.0.read().flushes, 4);
     assert_eq!(
@@ -493,4 +495,96 @@ fn staged_only_batches_require_both_barriers_before_retirement() {
             assert!(replay == expected);
         }
     }
+}
+
+fn values(disk: &TestDisk, xid: u64) -> Vec<Vec<u8>> {
+    let journal = Journal::open(disk, SECTOR, xid).unwrap().unwrap();
+    let mut records = Vec::new();
+    journal
+        .replay(disk, |_, _, _, _, data| {
+            records.push(data.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    records
+}
+
+#[test]
+fn prepared_header_selects_a_complete_log_or_just_its_tail() {
+    let disk = TestDisk::new();
+    let mut log = disk.open();
+    log.append_sync(&disk, WRITE, 33, 0, b"before").unwrap();
+    let cut = log.cursor();
+    log.append_sync(&disk, WRITE, 33, 0, b"after").unwrap();
+    let suffix = log.prepare(&disk, cut, 2).unwrap();
+    assert_eq!(
+        values(&disk, 0),
+        vec![b"before".to_vec(), b"after".to_vec()]
+    );
+    assert_eq!(values(&disk, 2), vec![b"after"]);
+    log.switch(&suffix);
+    log.checkpointed(&disk, 2).unwrap();
+    log.append_sync(&disk, WRITE, 33, 0, b"third").unwrap();
+    let cut = log.cursor();
+    log.append_sync(&disk, WRITE, 33, 0, b"fourth").unwrap();
+    let suffix = log.prepare(&disk, cut, 3).unwrap();
+    assert_eq!(
+        values(&disk, 2),
+        vec![b"after".to_vec(), b"third".to_vec(), b"fourth".to_vec()]
+    );
+    assert_eq!(values(&disk, 3), vec![b"fourth"]);
+    log.switch(&suffix);
+    log.checkpointed(&disk, 3).unwrap();
+    let empty = log.prepare(&disk, log.cursor(), 4).unwrap();
+    log.switch(&empty);
+    log.checkpointed(&disk, 4).unwrap();
+    assert!(values(&disk, 4).is_empty());
+    assert_eq!(log.remaining(), JOURNAL_SIZE - START);
+}
+
+#[test]
+fn interrupted_prepare_is_not_replayed_after_a_later_empty_cut() {
+    let disk = TestDisk::new();
+    let mut log = disk.open();
+    log.append_sync(&disk, WRITE, 33, 0, b"before").unwrap();
+    let cut = log.cursor();
+    log.append_sync(&disk, WRITE, 33, 0, b"after").unwrap();
+    log.prepare(&disk, cut, 2).unwrap();
+    // Crash before the NXSB write, then retry including all records.
+    let mut retry = disk.open();
+    let empty = retry.prepare(&disk, retry.cursor(), 2).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(values(&disk, 0).len(), 2);
+    assert!(values(&disk, 2).is_empty());
+}
+
+#[test]
+fn torn_split_header_keeps_the_other_durable_generation() {
+    for fail in 0..3 {
+        let disk = TestDisk::new();
+        let mut log = disk.open();
+        log.append_sync(&disk, WRITE, 33, 0, b"one").unwrap();
+        let cut = log.cursor();
+        log.append_sync(&disk, WRITE, 33, 0, b"two").unwrap();
+        let before = disk.0.read().writes;
+        disk.0.write().fail_write = before + 1 + fail;
+        let suffix = log.prepare(&disk, cut, 2);
+        if fail == 0 {
+            assert!(suffix.is_err());
+            assert_eq!(values(&disk, 0), vec![b"one", b"two"]);
+        } else {
+            log.switch(&suffix.unwrap());
+            assert!(log.checkpointed(&disk, 2).is_err());
+            assert_eq!(values(&disk, 2), vec![b"two"]);
+        }
+        assert_eq!(log.phase, Phase::Failed);
+    }
+}
+
+#[test]
+fn split_window_excludes_the_pinned_suffix_on_either_side() {
+    assert_eq!(window(&(START..START)), START..JOURNAL_SIZE);
+    let cut = JOURNAL_SIZE * 3 / 4;
+    assert_eq!(window(&(cut..JOURNAL_SIZE)), START..cut);
+    assert_eq!(window(&(START..cut / 2)), cut / 2..JOURNAL_SIZE);
 }

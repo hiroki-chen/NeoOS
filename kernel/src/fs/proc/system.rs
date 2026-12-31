@@ -116,6 +116,31 @@ pub(super) fn filesystems() -> String {
     out
 }
 
+fn mount_device(fs: &str) -> usize {
+    match fs {
+        "devfs" => DEVICE_ID,
+        "devpts" => DEVPTS_ID,
+        "proc" => PROC_ID,
+        "sysfs" => SYS_ID,
+        "apfs-journal" => JOURNAL_ID,
+        _ => 0,
+    }
+}
+
+/// The fixed mount namespace has one mount per device. Use the same
+/// numbering as /proc/self/mountinfo, including on images missing a mount.
+pub(crate) fn mount_id(dev: usize) -> Option<u64> {
+    crate::fs::MOUNTS
+        .get()?
+        .lines()
+        .position(|line| {
+            line.split_whitespace()
+                .nth(2)
+                .is_some_and(|fs| mount_device(fs) == dev)
+        })
+        .map(|i| i as u64 + 1)
+}
+
 pub(super) fn mountinfo() -> String {
     // Parent mounts precede children in /proc/mounts. Device IDs match stat(2).
     let mut out = String::new();
@@ -129,19 +154,19 @@ pub(super) fn mountinfo() -> String {
             continue;
         };
         let id = i + 1;
-        let (parent, device) = match fs {
+        let device = mount_device(fs);
+        let parent = match fs {
             "devfs" => {
                 dev_id = id;
-                (1, DEVICE_ID)
+                1
             }
-            "devpts" => (dev_id, DEVPTS_ID),
-            "proc" => (1, PROC_ID),
+            "devpts" => dev_id,
             "sysfs" => {
                 sys_id = id;
-                (1, SYS_ID)
+                1
             }
-            "apfs-journal" => (sys_id, JOURNAL_ID),
-            _ => (1, 0),
+            "apfs-journal" => sys_id,
+            _ => 1,
         };
         let _ = writeln!(
             out,

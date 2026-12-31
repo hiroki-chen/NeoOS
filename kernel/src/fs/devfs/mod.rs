@@ -39,7 +39,10 @@ lazy_static! {
         devices.push(("zero".into(), Arc::new(ZeroINode::new())));
         devices.push(("random".into(), Arc::new(Random::new(8))));
         devices.push(("urandom".into(), Arc::new(Random::new(9))));
-        devices.push(("tty".into(), TTY.clone()));
+        // /dev/tty is an alias resolved in the opening process's session.
+        // The boot descriptors have a concrete, reopenable console name.
+        devices.push(("tty".into(), Arc::new(tty::Pty::Controlling)));
+        devices.push(("console".into(), TTY.clone()));
         devices.push(("ptmx".into(), Arc::new(tty::Pty::Multiplexer)));
         let pts = DeviceINode::new(DEVICE_ID, Some(Arc::downgrade(&fs.mount_point)));
         *pts.fs.write() = Arc::downgrade(&fs);

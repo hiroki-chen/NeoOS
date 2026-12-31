@@ -7,6 +7,7 @@ use num_enum::TryFromPrimitive;
 use rcore_fs::vfs::PollStatus;
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
+    socket::AnySocket,
     wire::{IpAddress, Ipv4Address},
 };
 
@@ -31,6 +32,7 @@ mod echo;
 #[cfg(any(feature = "raw_socket", test))]
 mod raw;
 
+pub mod netlink;
 pub mod tcp;
 pub mod udp;
 pub mod unix;
@@ -42,10 +44,67 @@ pub use tcp::*;
 pub use udp::*;
 
 lazy_static! {
-    /// A static managed socket sets which store alive and available socket fds for us.
-    pub static ref SOCKET_SET: Mutex<SocketSet<'static>> = Mutex::new(SocketSet::new(Vec::new()));
+    /// Both stacks share a lock for atomic wildcard bind and listener updates.
+    pub(crate) static ref SOCKET_SET: Mutex<SocketSets> = Mutex::new(SocketSets(core::array::from_fn(|_| SocketSet::new(Vec::new()))));
     /// A port record map.
     pub static ref PORT_IN_USE: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+}
+
+// smoltcp drains all outgoing sockets when polling an interface. A shared
+// set would let the first poll consume another interface's outbound packets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Network {
+    Loopback,
+    Ethernet,
+}
+impl Network {
+    const ALL: [Self; 2] = [Self::Loopback, Self::Ethernet];
+    fn route(ip: core::net::IpAddr) -> Self {
+        if ip.is_loopback() {
+            Self::Loopback
+        } else {
+            Self::Ethernet
+        }
+    }
+    fn driver(self) -> KResult<alloc::sync::Arc<dyn crate::drivers::intel_e1000::NetworkDriver>> {
+        NETWORK_DRIVERS
+            .read()
+            .iter()
+            .find(|nic| nic.network() == self)
+            .cloned()
+            .ok_or(Errno::ENETUNREACH)
+    }
+    fn matches(self, local: SocketAddr) -> bool {
+        local.ip().is_unspecified() || Self::route(local.ip()) == self
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Handle {
+    net: Network,
+    id: SocketHandle,
+}
+
+pub(crate) struct SocketSets([SocketSet<'static>; 2]);
+impl SocketSets {
+    pub(crate) fn stack(&mut self, net: Network) -> &mut SocketSet<'static> {
+        &mut self.0[net as usize]
+    }
+    fn add<T: AnySocket<'static>>(&mut self, net: Network, s: T) -> Handle {
+        Handle {
+            net,
+            id: self.stack(net).add(s),
+        }
+    }
+    fn get<T: AnySocket<'static>>(&self, h: Handle) -> &T {
+        self.0[h.net as usize].get(h.id)
+    }
+    fn get_mut<T: AnySocket<'static>>(&mut self, h: Handle) -> &mut T {
+        self.stack(h.net).get_mut(h.id)
+    }
+    fn remove(&mut self, h: Handle) {
+        self.stack(h.net).remove(h.id);
+    }
 }
 
 pub const RECVBUF_LEN: usize = 4096;
@@ -71,7 +130,11 @@ fn socket_timeout(value: &[u8]) -> KResult<Option<Duration>> {
 static POLL_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn request_poll() {
-    POLL_PENDING.store(true, Ordering::Release);
+    if !POLL_PENDING.swap(true, Ordering::AcqRel) {
+        if let Some(&bsp) = crate::arch::cpu::BSP_ID.get() {
+            crate::arch::interrupt::ipi::wake_cpu(bsp as usize);
+        }
+    }
 }
 
 pub fn poll_pending() -> bool {
@@ -106,6 +169,12 @@ pub async fn retry<T>(
                     && !socket.nonblocking()
                     && deadline.is_none_or(|end| tick_microsecond() < end) =>
             {
+                if !write {
+                    if let Some(tcp) = socket.as_any_ref().downcast_ref::<TcpStream>() {
+                        tcp.wait_receive(deadline.is_some()).await;
+                        continue;
+                    }
+                }
                 wait_for_interrupt().await
             }
             result => return result,
@@ -122,6 +191,7 @@ pub fn convert_addr(src: &SocketAddrV4) -> IpAddress {
 /// Socket types.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum SocketType {
+    Netlink,
     Unix,
     /// A UDP socket.
     Udp,
@@ -155,7 +225,7 @@ pub enum Shutdown {
 
 /// A UDP or raw handle shared by duplicated descriptors.
 #[derive(Debug)]
-struct SocketWrapper(SocketHandle);
+struct SocketWrapper(Handle);
 impl Drop for SocketWrapper {
     fn drop(&mut self) {
         SOCKET_SET.lock().remove(self.0);
@@ -164,6 +234,13 @@ impl Drop for SocketWrapper {
 
 /// Defines a set of socket-like behaviors for tcp, udp, quic, etc. protocols.
 pub trait Socket: Send + Sync {
+    /// Shared open description, used to distinguish dup from descriptor reuse.
+    fn description(&self) -> crate::fs::epoll::Description;
+    /// Input bytes ready for read, or bytes awaiting transmission.
+    fn queued(&self, _output: bool) -> KResult<usize> {
+        Err(Errno::ENOTTY)
+    }
+
     fn clone_as_box(&self) -> Box<dyn Socket>;
 
     fn cloexec(&self) -> bool {
@@ -175,6 +252,9 @@ pub trait Socket: Send + Sync {
     }
     fn write_timeout(&self) -> Option<Duration> {
         self.timeout()
+    }
+    fn read_shutdown(&self) -> bool {
+        false
     }
     fn hangup(&self) -> bool {
         false

@@ -1,22 +1,85 @@
-//! Unnamed AF_UNIX socket pairs. Stream and record endpoints use the
-//! regular socket retry/poll paths and never touch the IP stack.
+//! Local sockets. Pathnames resolve through the VFS, abstract addresses are
+//! length-delimited byte strings. Only live bound endpoints own names.
 use super::{Mutex, Shutdown, Socket, SocketType};
 use crate::{
     error::{Errno, KResult},
-    sys::SocketOptions,
+    fs::file::FileObject,
+    sys::{SocketOptions, AF_UNIX},
 };
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{any::Any, net::SocketAddr, time::Duration};
-use rcore_fs::vfs::PollStatus;
+use rcore_fs::vfs::{INode, PollStatus};
 
 pub const CAPACITY: usize = 65536;
 const MAX_RECORDS: usize = 1024;
+const DGRAM: u32 = 2;
+const STREAM: u32 = 1;
+const MAX_BACKLOG: usize = 128;
+
+#[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
+pub enum Key {
+    Abstract(u32, Vec<u8>),
+    Path(usize, usize),
+}
+
+static NAMES: Mutex<BTreeMap<Key, Weak<Endpoint>>> = Mutex::new(BTreeMap::new());
+// Only connect needs to lock the state of two endpoints simultaneously.
+static CONNECT: Mutex<()> = Mutex::new(());
+
+type Address = Arc<[u8]>;
+
+pub type Rights = Arc<[FileObject]>;
+// Positions are stream bytes or record numbers (including empty datagrams).
+// A control message marks a boundary for recvmsg.
+struct Control {
+    start: u64,
+    end: u64,
+    files: Rights,
+}
 
 #[derive(Default)]
-struct Half {
+struct Inbox {
+    cursor: u64,
+    controls: VecDeque<Control>,
+    queued_fds: usize,
     data: VecDeque<u8>,
-    records: VecDeque<usize>,
-    read_closed: bool,
+    records: VecDeque<(usize, Option<Address>)>,
+    closed: bool,
+    eof: bool,
+    only_from: Option<usize>,
+}
+
+impl Inbox {
+    fn readable(&self) -> bool {
+        self.closed || self.eof || !self.data.is_empty() || !self.records.is_empty()
+    }
+}
+
+// Peers retain only the receive queue, never the other endpoint. This keeps
+// close observable even with two mutually connected or self-connected sockets.
+#[derive(Clone)]
+struct Peer {
+    inbox: Arc<Mutex<Inbox>>,
+    address: Address,
+    inode: usize,
+}
+
+#[derive(Default)]
+struct State {
+    listener_cred: Option<[u32; 3]>,
+    peer_cred: Option<[u32; 3]>,
+    address: Option<Address>,
+    key: Option<Key>,
+    node: Option<Arc<dyn INode>>,
+    backlog: Option<usize>,
+    pending: VecDeque<UnixSocket>,
+    peer: Option<Peer>,
+    reuse_addr: bool,
     write_closed: bool,
     nonblocking: bool,
     rx_timeout: Option<Duration>,
@@ -24,23 +87,41 @@ struct Half {
 }
 
 struct Endpoint {
-    pair: Arc<Mutex<[Half; 2]>>,
-    side: usize,
+    state: Mutex<State>,
+    inbox: Arc<Mutex<Inbox>>,
     kind: u32,
     inode: usize,
 }
 
 impl Endpoint {
     fn shutdown(&self, how: Shutdown) {
-        let mut pair = self.pair.lock();
-        let local = &mut pair[self.side];
+        let mut state = self.state.lock();
         if how != Shutdown::Write {
-            local.read_closed = true;
-            local.data.clear();
-            local.records.clear();
+            let mut inbox = self.inbox.lock();
+            inbox.closed = true;
+            inbox.data.clear();
+            inbox.records.clear();
+            inbox.controls.clear();
+            inbox.queued_fds = 0;
         }
         if how != Shutdown::Read {
-            local.write_closed = true;
+            state.write_closed = true;
+            if self.kind != DGRAM {
+                if let Some(peer) = &state.peer {
+                    peer.inbox.lock().eof = true;
+                }
+            }
+        }
+        super::request_poll();
+    }
+    fn peer(&self, state: &State) -> Peer {
+        Peer {
+            inbox: self.inbox.clone(),
+            address: state
+                .address
+                .clone()
+                .unwrap_or_else(|| Address::from((AF_UNIX as u16).to_ne_bytes())),
+            inode: self.inode,
         }
     }
 }
@@ -48,6 +129,25 @@ impl Endpoint {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.shutdown(Shutdown::Both);
+        if let Some(key) = self.state.lock().key.take() {
+            let mut names = NAMES.lock();
+            if names
+                .get(&key)
+                .is_some_and(|weak| core::ptr::eq(weak.as_ptr(), self))
+            {
+                names.remove(&key);
+            }
+        }
+    }
+}
+
+// Never keep a full listener or datagram queue open across a blocked
+// connect/sendto. On retry, a closed peer must fail even if the name was reused.
+pub struct Target(Weak<Endpoint>);
+
+impl Target {
+    fn upgrade(&self) -> KResult<Arc<Endpoint>> {
+        self.0.upgrade().ok_or(Errno::ECONNREFUSED)
     }
 }
 
@@ -58,22 +158,61 @@ pub struct UnixSocket {
     cloexec: bool,
 }
 
+// Capture Linux ucred at connect/listen/socketpair time. The caller at
+// getsockopt time may have forked or changed identity since then.
+fn credentials() -> KResult<[u32; 3]> {
+    let thread = crate::process::thread::current()?;
+    let p = thread.parent.lock();
+    Ok([
+        p.process_id as u32,
+        p.creds.uid.effective,
+        p.creds.gid.effective,
+    ])
+}
+
 impl UnixSocket {
-    pub fn pair(kind: u32, nonblocking: bool, cloexec: bool, inode: usize) -> [Self; 2] {
-        let pair = Arc::new(Mutex::new(core::array::from_fn(|_| Half {
-            nonblocking,
-            ..Half::default()
-        })));
-        core::array::from_fn(|side| Self {
+    pub fn peer_credentials(&self) -> [u32; 3] {
+        self.end
+            .state
+            .lock()
+            .peer_cred
+            .unwrap_or([0, u32::MAX, u32::MAX])
+    }
+
+    fn with_inode(kind: u32, inode: usize) -> Self {
+        Self {
             end: Arc::new(Endpoint {
-                pair: pair.clone(),
-                side,
+                state: Mutex::new(State::default()),
+                inbox: Arc::new(Mutex::new(Inbox::default())),
                 kind,
-                inode: inode + side,
+                inode,
             }),
             fd: 0,
-            cloexec,
-        })
+            cloexec: false,
+        }
+    }
+    pub fn new(kind: u32) -> Self {
+        let inode = crate::fs::INODE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Self::with_inode(kind, inode as usize)
+    }
+    pub fn pair(kind: u32, nonblocking: bool, cloexec: bool, inode: usize) -> KResult<[Self; 2]> {
+        let cred = credentials()?;
+        let mut ends = [
+            Self::with_inode(kind, inode),
+            Self::with_inode(kind, inode + 1),
+        ];
+        for i in 0..2 {
+            ends[i].cloexec = cloexec;
+            let peer = ends[1 - i].as_peer();
+            let mut state = ends[i].end.state.lock();
+            state.nonblocking = nonblocking;
+            state.peer_cred = Some(cred);
+            state.peer = Some(peer);
+        }
+        Ok(ends)
+    }
+    fn as_peer(&self) -> Peer {
+        self.end.peer(&self.end.state.lock())
     }
     pub fn kind(&self) -> u32 {
         self.end.kind
@@ -82,101 +221,211 @@ impl UnixSocket {
         self.end.inode
     }
     pub fn available(&self) -> usize {
-        let pair = self.end.pair.lock();
-        let local = &pair[self.end.side];
-        local.records.front().copied().unwrap_or(local.data.len())
+        let inbox = self.end.inbox.lock();
+        inbox.records.front().map_or(inbox.data.len(), |r| r.0)
+    }
+    pub fn name(&self, peer: bool) -> KResult<Address> {
+        if peer {
+            return self
+                .end
+                .state
+                .lock()
+                .peer
+                .as_ref()
+                .map(|p| p.address.clone())
+                .ok_or(Errno::ENOTCONN);
+        }
+        Ok(self.as_peer().address)
+    }
+    pub fn bind_name(
+        &self,
+        addr: Vec<u8>,
+        create: impl FnOnce() -> KResult<(Key, Option<Arc<dyn INode>>)>,
+    ) -> KResult<()> {
+        let mut state = self.end.state.lock();
+        if state.address.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        let (key, node) = create()?;
+        let mut names = NAMES.lock();
+        if names
+            .get(&key)
+            .is_some_and(|entry| entry.strong_count() != 0)
+        {
+            return Err(Errno::EADDRINUSE);
+        }
+        state.address = Some(addr.into());
+        state.node = node;
+        state.key = Some(key.clone());
+        names.insert(key, Arc::downgrade(&self.end));
+        Ok(())
+    }
+    pub fn lookup(&self, key: &Key) -> KResult<Target> {
+        let weak = NAMES.lock().get(key).cloned().ok_or(Errno::ECONNREFUSED)?;
+        let target = Target(weak);
+        if target.upgrade()?.kind != self.kind() {
+            return Err(Errno::EPROTOTYPE);
+        }
+        Ok(target)
     }
 
-    pub fn receive(&self, buf: &mut [u8], flags: u64) -> KResult<usize> {
-        const MSG_PEEK: u64 = 2;
-        const MSG_TRUNC: u64 = 0x20;
-        let i = self.end.side;
-        let mut pair = self.end.pair.lock();
-        let eof = pair[1 - i].write_closed;
-        let local = &mut pair[i];
-        let record = local.records.front().copied();
-        if local.read_closed || (buf.is_empty() && self.kind() == 1) {
-            return Ok(0);
+    pub fn connect_to(&self, target: &Target) -> KResult<()> {
+        let other = target.upgrade()?;
+        let cred = credentials()?;
+        let _guard = CONNECT.lock();
+        if self.kind() == DGRAM {
+            let peer = other.peer(&other.state.lock());
+            let mut state = self.end.state.lock();
+            self.end.inbox.lock().only_from = Some(peer.inode);
+            state.peer = Some(peer);
+            return Ok(());
         }
-        if record.is_none() && local.data.is_empty() {
-            return if eof { Ok(0) } else { Err(Errno::EAGAIN) };
+        if Arc::ptr_eq(&self.end, &other) {
+            return Err(Errno::EINVAL);
         }
-        let len = record.unwrap_or(local.data.len());
-        let n = len.min(buf.len());
-        let (a, b) = local.data.as_slices();
+        let mut client = self.end.state.lock();
+        if client.peer.is_some() {
+            return Err(Errno::EISCONN);
+        }
+        if client.backlog.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        let mut server = other.state.lock();
+        if server.pending.len() >= server.backlog.ok_or(Errno::ECONNREFUSED)? {
+            return Err(Errno::EAGAIN);
+        }
+        let child = Self::new(self.kind());
+        {
+            let mut state = child.end.state.lock();
+            state.peer_cred = Some(cred);
+            client.peer_cred = server.listener_cred;
+            state.address = server.address.clone();
+            state.reuse_addr = server.reuse_addr;
+            state.rx_timeout = server.rx_timeout;
+            state.tx_timeout = server.tx_timeout;
+            state.peer = Some(self.end.peer(&client));
+            client.peer = Some(child.end.peer(&state));
+        }
+        server.pending.push_back(child);
+        super::request_poll();
+        Ok(())
+    }
+    pub fn accept(&self) -> KResult<Box<dyn Socket>> {
+        let mut state = self.end.state.lock();
+        state.backlog.ok_or(Errno::EINVAL)?;
+        let child = state.pending.pop_front().ok_or(Errno::EAGAIN)?;
+        super::request_poll();
+        Ok(Box::new(child))
+    }
+
+    pub fn receive(&self, buf: &mut [u8], flags: u64) -> KResult<(usize, Option<Address>)> {
+        self.receive_msg(buf, flags).map(|(n, a, _)| (n, a))
+    }
+
+    pub fn receive_msg(
+        &self,
+        buf: &mut [u8],
+        flags: u64,
+    ) -> KResult<(usize, Option<Address>, Option<Rights>)> {
+        let state = self.end.state.lock();
+        if self.kind() != DGRAM && state.peer.is_none() {
+            return Err(Errno::ENOTCONN);
+        }
+        let mut inbox = self.end.inbox.lock();
+        if inbox.closed || (buf.is_empty() && self.kind() == STREAM) {
+            return Ok((0, None, None));
+        }
+        if inbox.records.is_empty() && inbox.data.is_empty() {
+            return if inbox.eof {
+                Ok((0, None, None))
+            } else {
+                Err(Errno::EAGAIN)
+            };
+        }
+        let (len, addr) = inbox
+            .records
+            .front()
+            .cloned()
+            .unwrap_or((inbox.data.len(), None));
+        let mut n = len.min(buf.len());
+        if self.kind() == STREAM {
+            if let Some(c) = inbox.controls.front() {
+                n = n.min((c.end - inbox.cursor) as usize);
+            }
+        }
+        let end = inbox.cursor + if self.kind() == STREAM { n as u64 } else { 1 };
+        let rights = inbox
+            .controls
+            .front()
+            .filter(|c| c.start < end)
+            .map(|c| c.files.clone());
+        let (a, b) = inbox.data.as_slices();
         let first = n.min(a.len());
         buf[..first].copy_from_slice(&a[..first]);
         buf[first..n].copy_from_slice(&b[..n - first]);
-        if flags & MSG_PEEK == 0 {
-            local.data.drain(..record.unwrap_or(n));
-            local.records.pop_front();
+        if flags & 2 == 0 {
+            let drain = if self.kind() == STREAM { n } else { len };
+            inbox.data.drain(..drain);
+            inbox.records.pop_front();
+            inbox.cursor = end;
+            if let Some(files) = &rights {
+                inbox.controls.pop_front();
+                inbox.queued_fds -= files.len();
+            }
+            super::request_poll();
         }
-        Ok(if flags & MSG_TRUNC != 0 {
-            record.unwrap_or(n)
+        let size = if flags & 0x20 != 0 && self.kind() != STREAM {
+            len
         } else {
             n
-        })
+        };
+        Ok((size, addr, rights))
     }
-}
-
-impl Socket for UnixSocket {
-    fn clone_as_box(&self) -> Box<dyn Socket> {
-        Box::new(self.clone())
+    pub fn send_to(&self, buf: &[u8], dst: Option<&Target>) -> KResult<usize> {
+        self.send_msg(buf, dst, None)
     }
-    fn cloexec(&self) -> bool {
-        self.cloexec
-    }
-    fn set_cloexec(&mut self, enabled: bool) {
-        self.cloexec = enabled;
-    }
-    fn set_fd(&mut self, fd: u64) {
-        self.fd = fd;
-    }
-    fn as_raw_fd(&self) -> KResult<u64> {
-        Ok(self.fd)
-    }
-    fn nonblocking(&self) -> bool {
-        self.end.pair.lock()[self.end.side].nonblocking
-    }
-    fn set_nonblocking(&mut self, value: bool) -> KResult<()> {
-        self.end.pair.lock()[self.end.side].nonblocking = value;
-        Ok(())
-    }
-    fn hangup(&self) -> bool {
-        let pair = self.end.pair.lock();
-        let (local, peer) = (&pair[self.end.side], &pair[1 - self.end.side]);
-        (local.read_closed || peer.write_closed) && (local.write_closed || peer.read_closed)
-    }
-    fn poll(&self) -> KResult<PollStatus> {
-        let pair = self.end.pair.lock();
-        let (local, peer) = (&pair[self.end.side], &pair[1 - self.end.side]);
-        Ok(PollStatus {
-            read: local.read_closed
-                || peer.write_closed
-                || !local.data.is_empty()
-                || !local.records.is_empty(),
-            write: local.write_closed
-                || peer.read_closed
-                || (peer.data.len() < CAPACITY && peer.records.len() < MAX_RECORDS),
-            error: false,
-        })
-    }
-    fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
-        self.receive(buf, 0).map(|n| (n, None))
-    }
-    fn write(&self, buf: &[u8], dst: Option<SocketAddr>) -> KResult<usize> {
-        if dst.is_some() {
+    pub fn send_msg(
+        &self,
+        buf: &[u8],
+        dst: Option<&Target>,
+        rights: Option<&Rights>,
+    ) -> KResult<usize> {
+        if dst.is_some() && self.kind() != DGRAM {
             return Err(Errno::EISCONN);
         }
-        let i = self.end.side;
-        let mut pair = self.end.pair.lock();
-        if pair[i].write_closed || pair[1 - i].read_closed {
+        let dst = dst.map(Target::upgrade).transpose()?;
+        let state = self.end.state.lock();
+        if state.write_closed {
             return Err(Errno::EPIPE);
         }
-        let peer = &mut pair[1 - i];
+        let target = match &dst {
+            Some(other) => &other.inbox,
+            None => {
+                &state
+                    .peer
+                    .as_ref()
+                    .ok_or(if self.kind() == DGRAM {
+                        Errno::EDESTADDRREQ
+                    } else {
+                        Errno::ENOTCONN
+                    })?
+                    .inbox
+            }
+        };
+        let mut peer = target.lock();
+        if peer.closed {
+            return Err(if self.kind() == DGRAM {
+                Errno::ECONNREFUSED
+            } else {
+                Errno::EPIPE
+            });
+        }
+        if peer.only_from.is_some_and(|inode| inode != self.inode()) {
+            return Err(Errno::EPERM);
+        }
         let space = CAPACITY - peer.data.len();
         let n = buf.len().min(space);
-        let record = self.kind() != 1;
+        let record = self.kind() != STREAM;
         if record && buf.len() > CAPACITY {
             return Err(Errno::EMSGSIZE);
         }
@@ -188,47 +437,152 @@ impl Socket for UnixSocket {
         peer.data.try_reserve(n).map_err(|_| Errno::ENOMEM)?;
         if record {
             peer.records.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-            peer.records.push_back(n);
+        }
+        if let Some(files) = rights.filter(|_| record || n != 0) {
+            if peer.queued_fds + files.len() > MAX_RECORDS {
+                return Err(Errno::EAGAIN);
+            }
+            peer.controls.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+            let start = peer.cursor
+                + (if record {
+                    peer.records.len()
+                } else {
+                    peer.data.len()
+                }) as u64;
+            let end = start + if record { 1 } else { n as u64 };
+            peer.controls.push_back(Control {
+                start,
+                end,
+                files: files.clone(),
+            });
+            peer.queued_fds += files.len();
+        }
+        if record {
+            peer.records.push_back((n, state.address.clone()));
         }
         peer.data.extend(&buf[..n]);
+        super::request_poll();
         Ok(n)
     }
+}
+
+impl Socket for UnixSocket {
+    fn queued(&self, output: bool) -> KResult<usize> {
+        if output {
+            let state = self.end.state.lock();
+            return Ok(state.peer.as_ref().map_or(0, |p| p.inbox.lock().data.len()));
+        }
+        Ok(self.available())
+    }
+    fn clone_as_box(&self) -> Box<dyn Socket> {
+        Box::new(self.clone())
+    }
+    fn cloexec(&self) -> bool {
+        self.cloexec
+    }
+    fn set_cloexec(&mut self, enabled: bool) {
+        self.cloexec = enabled
+    }
+    fn set_fd(&mut self, fd: u64) {
+        self.fd = fd
+    }
+    fn as_raw_fd(&self) -> KResult<u64> {
+        Ok(self.fd)
+    }
+    fn nonblocking(&self) -> bool {
+        self.end.state.lock().nonblocking
+    }
+    fn set_nonblocking(&mut self, value: bool) -> KResult<()> {
+        self.end.state.lock().nonblocking = value;
+        Ok(())
+    }
+    fn read_shutdown(&self) -> bool {
+        let inbox = self.end.inbox.lock();
+        inbox.closed || inbox.eof
+    }
+    fn hangup(&self) -> bool {
+        let state = self.end.state.lock();
+        self.read_shutdown()
+            && (state.write_closed || state.peer.as_ref().is_some_and(|p| p.inbox.lock().closed))
+    }
+    fn poll(&self) -> KResult<PollStatus> {
+        let state = self.end.state.lock();
+        if state.backlog.is_some() {
+            return Ok(PollStatus {
+                read: !state.pending.is_empty(),
+                write: false,
+                error: false,
+            });
+        }
+        let read = self.end.inbox.lock().readable();
+        let write = state.write_closed
+            || state.peer.as_ref().is_none_or(|p| {
+                let peer = p.inbox.lock();
+                peer.closed || (peer.data.len() < CAPACITY && peer.records.len() < MAX_RECORDS)
+            });
+        Ok(PollStatus {
+            read,
+            write,
+            error: false,
+        })
+    }
+    fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
+        self.receive(buf, 0).map(|(n, _)| (n, None))
+    }
+    fn write(&self, buf: &[u8], dst: Option<SocketAddr>) -> KResult<usize> {
+        if dst.is_some() {
+            return Err(Errno::EISCONN);
+        }
+        self.send_to(buf, None)
+    }
     fn shutdown(&mut self, how: Shutdown) -> KResult<()> {
+        if self.end.state.lock().peer.is_none() {
+            return Err(Errno::ENOTCONN);
+        }
         self.end.shutdown(how);
         Ok(())
     }
     fn bind(&mut self, _: SocketAddr) -> KResult<()> {
         Err(Errno::EINVAL)
     }
-    fn listen(&mut self, _: usize) -> KResult<()> {
-        Err(Errno::EOPNOTSUPP)
+    fn listen(&mut self, backlog: usize) -> KResult<()> {
+        if self.kind() == DGRAM {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let cred = credentials()?;
+        let mut state = self.end.state.lock();
+        if state.address.is_none() || state.peer.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        state.listener_cred = Some(cred);
+        state.backlog = Some(backlog.clamp(1, MAX_BACKLOG));
+        Ok(())
     }
     fn connect(&mut self, _: SocketAddr) -> KResult<()> {
-        Err(Errno::EISCONN)
+        Err(Errno::EINVAL)
     }
     fn setsockopt(&mut self, key: SocketOptions, value: Vec<u8>) -> KResult<()> {
-        if !matches!(key, SocketOptions::SoRcvTimeo | SocketOptions::SoSndTimeo) {
-            return Err(Errno::ENOPROTOOPT);
-        }
-        if value.len() != 16 {
-            return Err(Errno::EINVAL);
-        }
-        let sec = i64::from_ne_bytes(value[..8].try_into().unwrap());
-        let us = i64::from_ne_bytes(value[8..].try_into().unwrap());
-        if sec < 0 || !(0..1_000_000).contains(&us) {
-            return Err(Errno::EINVAL);
-        }
-        let t = Duration::new(sec as u64, us as u32 * 1000);
-        let local = &mut self.end.pair.lock()[self.end.side];
-        if key == SocketOptions::SoRcvTimeo {
-            local.rx_timeout = (!t.is_zero()).then_some(t);
-        } else {
-            local.tx_timeout = (!t.is_zero()).then_some(t);
+        let mut state = self.end.state.lock();
+        match key {
+            // SO_REUSEADDR does not override an existing Unix pathname.
+            SocketOptions::SoReuseAddr => {
+                state.reuse_addr =
+                    i32::from_ne_bytes(value.get(..4).ok_or(Errno::EINVAL)?.try_into().unwrap())
+                        != 0
+            }
+            SocketOptions::SoRcvTimeo => state.rx_timeout = super::socket_timeout(&value)?,
+            SocketOptions::SoSndTimeo => state.tx_timeout = super::socket_timeout(&value)?,
+            _ => return Err(Errno::ENOPROTOOPT),
         }
         Ok(())
     }
     fn getsockopt(&self, key: SocketOptions) -> KResult<Vec<u8>> {
         let t = match key {
+            SocketOptions::SoReuseAddr => {
+                return Ok(i32::from(self.end.state.lock().reuse_addr)
+                    .to_ne_bytes()
+                    .to_vec())
+            }
             SocketOptions::SoError => return Ok(0u32.to_ne_bytes().to_vec()),
             SocketOptions::SoRcvTimeo => self.timeout(),
             SocketOptions::SoSndTimeo => self.write_timeout(),
@@ -240,19 +594,22 @@ impl Socket for UnixSocket {
         Ok(bytes)
     }
     fn timeout(&self) -> Option<Duration> {
-        self.end.pair.lock()[self.end.side].rx_timeout
+        self.end.state.lock().rx_timeout
     }
     fn write_timeout(&self) -> Option<Duration> {
-        self.end.pair.lock()[self.end.side].tx_timeout
+        self.end.state.lock().tx_timeout
     }
     fn set_timeout(&mut self, timeout: Duration) {
-        self.end.pair.lock()[self.end.side].rx_timeout = Some(timeout);
+        self.end.state.lock().rx_timeout = Some(timeout);
     }
     fn peer_addr(&self) -> Option<SocketAddr> {
         None
     }
     fn addr(&self) -> Option<SocketAddr> {
         None
+    }
+    fn description(&self) -> crate::fs::epoll::Description {
+        alloc::sync::Arc::downgrade(&self.end) as crate::fs::epoll::Description
     }
     fn as_any_ref(&self) -> &dyn Any {
         self

@@ -40,6 +40,13 @@ fn push_folded(c: char, out: &mut Vec<u8>) {
     }
 }
 
+/// Encode the directory key's 22-bit hash and NUL-inclusive byte length.
+pub(super) fn name_len_and_hash(name: &str, case_insensitive: bool, scratch: &mut Vec<u8>) -> u32 {
+    scratch.clear();
+    let hash = hash_into(name, case_insensitive, scratch);
+    (hash << meta::J_DREC_HASH_SHIFT) | (name.len() + 1) as u32
+}
+
 /// Append NFD UTF-32LE without a BOM or terminator. Hash just this name,
 /// even when the caller retains the bytes of earlier names for comparison.
 pub(super) fn hash_into(name: &str, case_insensitive: bool, out: &mut Vec<u8>) -> u32 {

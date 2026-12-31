@@ -223,6 +223,7 @@ pub struct EpollEvent {
 bitflags! {
     // For `sys_poll`. see <https://man7.org/linux/man-pages/man2/poll.2.html>.
     pub struct PollEvents: u16 {
+        const RDHUP = 0x2000;
         /// There is data to read.
         const IN = 0x0001;
         const PRI = 0x0002;
@@ -581,7 +582,11 @@ impl From<Metadata> for Stat {
             st_rdev: metadata.rdev as _,
             st_size: metadata.size as _,
             st_blksize: metadata.blk_size as _,
-            st_blocks: metadata.blocks as _,
+            // The VFS counts filesystem blocks. Linux stat and statx
+            // report allocation in 512-byte units regardless of I/O size.
+            st_blocks: metadata
+                .blocks
+                .saturating_mul((metadata.blk_size / 512).max(1)) as u64,
             st_atim: Timespec {
                 tv_sec: metadata.atime.sec as _,
                 tv_nsec: metadata.atime.nsec as _,
@@ -598,6 +603,100 @@ impl From<Metadata> for Stat {
             st_mtime: nanos(metadata.mtime),
             st_ctime: nanos(metadata.ctime),
         }
+    }
+}
+
+#[derive(Default)]
+#[repr(C)]
+struct StatxTimestamp {
+    sec: i64,
+    nsec: u32,
+    reserved: u32,
+}
+
+impl From<Timespec> for StatxTimestamp {
+    fn from(t: Timespec) -> Self {
+        Self {
+            sec: t.tv_sec as i64,
+            nsec: t.tv_nsec as u32,
+            reserved: 0,
+        }
+    }
+}
+
+/// Linux statx ABI. Explicitly initialize all padding and extension fields.
+#[derive(Default)]
+#[repr(C)]
+pub struct Statx {
+    mask: u32,
+    blksize: u32,
+    attributes: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    spare: u16,
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    attributes_mask: u64,
+    atime: StatxTimestamp,
+    btime: StatxTimestamp,
+    ctime: StatxTimestamp,
+    mtime: StatxTimestamp,
+    rdev_major: u32,
+    rdev_minor: u32,
+    dev_major: u32,
+    dev_minor: u32,
+    mnt_id: u64,
+    reserved: [u64; 13],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Statx>() == 256);
+    assert!(core::mem::offset_of!(Statx, atime) == 0x40);
+    assert!(core::mem::offset_of!(Statx, mnt_id) == 0x90);
+};
+
+impl Statx {
+    pub const BTIME: u32 = 0x800;
+    pub const MNT_ID: u32 = 0x1000;
+
+    pub fn new(stat: Stat, birth: Option<rcore_fs::vfs::Timespec>, requested: u32) -> Self {
+        const BASIC_STATS: u32 = 0x7ff;
+        let major = |d: u64| ((d >> 8) & 0xfff | (d >> 32) & 0xfffff000) as u32;
+        let minor = |d: u64| (d & 0xff | (d >> 12) & 0xffffff00) as u32;
+        let mut out = Self {
+            mask: BASIC_STATS,
+            blksize: stat.st_blksize as u32,
+            nlink: stat.st_nlink as u32,
+            uid: stat.st_uid,
+            gid: stat.st_gid,
+            mode: stat.st_mode as u16,
+            ino: stat.st_ino,
+            size: stat.st_size,
+            blocks: stat.st_blocks,
+            atime: stat.st_atim.into(),
+            ctime: stat.st_ctim.into(),
+            mtime: stat.st_mtim.into(),
+            rdev_major: major(stat.st_rdev),
+            rdev_minor: minor(stat.st_rdev),
+            dev_major: major(stat.st_dev),
+            dev_minor: minor(stat.st_dev),
+            ..Self::default()
+        };
+        if let Some(t) = birth {
+            out.mask |= Self::BTIME;
+            out.btime.sec = t.sec;
+            out.btime.nsec = t.nsec as u32;
+        }
+        if requested & Self::MNT_ID != 0 {
+            if let Some(id) = crate::fs::proc::mount_id(stat.st_dev as usize) {
+                out.mask |= Self::MNT_ID;
+                out.mnt_id = id;
+            }
+        }
+        out
     }
 }
 

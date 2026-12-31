@@ -100,13 +100,17 @@ impl Partial {
 
 // Bound the cache of empty slabs and standalone blocks. Under memory
 // pressure reclaim() can drain these without touching any active slab.
-const DEPTH: usize = 64;
-struct Bin {
+// Closing a file can release thousands of scattered 4 KiB buffers at
+// once. Let the next burst reuse them instead of searching the buddy
+// lists for every page. This retains at most 16 MiB, allocated on demand.
+const PAGE_ORDER: usize = 12;
+const PAGE_DEPTH: usize = 4096;
+struct Bin<const DEPTH: usize = 64> {
     slots: [usize; DEPTH],
     count: usize,
 }
 
-impl Bin {
+impl<const DEPTH: usize> Bin<DEPTH> {
     const fn new() -> Self {
         Self {
             slots: [0; DEPTH],
@@ -127,6 +131,17 @@ impl Bin {
         self.count += 1;
         true
     }
+
+    fn drain(&mut self, order: usize, free: &mut impl FnMut(NonNull<u8>, Layout)) {
+        let size = 1 << order;
+        let layout = Layout::from_size_align(size, size).unwrap();
+        // Return adjacent buddies together. The heap lock is already held,
+        // so the sort must be in place and must not allocate.
+        self.slots[..self.count].sort_unstable();
+        while let Some(ptr) = self.pop() {
+            free(ptr, layout);
+        }
+    }
 }
 
 /// Mask local interrupts before taking either allocator lock so that an
@@ -135,6 +150,7 @@ pub struct IrqSafeAllocator<A> {
     pub(crate) heap: A,
     partial: [Mutex<Partial>; SMALL_ORDER + 1],
     bins: [Mutex<Bin>; MAX_ORDER + 1],
+    pages: Mutex<Bin<PAGE_DEPTH>>,
 }
 
 impl<A> IrqSafeAllocator<A> {
@@ -143,19 +159,16 @@ impl<A> IrqSafeAllocator<A> {
             heap,
             partial: [const { Mutex::new(Partial::new()) }; SMALL_ORDER + 1],
             bins: [const { Mutex::new(Bin::new()) }; MAX_ORDER + 1],
+            pages: Mutex::new(Bin::new()),
         }
     }
 
     /// The rescue path owns the buddy lock. Normal operations always drop
     /// the bin lock first, so draining cannot invert the order.
     pub(crate) fn reclaim(&self, mut free: impl FnMut(NonNull<u8>, Layout)) {
+        self.pages.lock().drain(PAGE_ORDER, &mut free);
         for (order, bin) in self.bins.iter().enumerate() {
-            let size = 1 << order;
-            let layout = Layout::from_size_align(size, size).unwrap();
-            let mut bin = bin.lock();
-            while let Some(ptr) = bin.pop() {
-                free(ptr, layout);
-            }
+            bin.lock().drain(order, &mut free);
         }
     }
 }
@@ -176,14 +189,24 @@ fn class(layout: Layout) -> Option<(usize, Layout)> {
 
 impl<A: GlobalAlloc> IrqSafeAllocator<A> {
     unsafe fn get_block(&self, order: usize, block: Layout) -> *mut u8 {
-        if let Some(ptr) = self.bins[order].lock().pop() {
+        let cached = if order == PAGE_ORDER {
+            self.pages.lock().pop()
+        } else {
+            self.bins[order].lock().pop()
+        };
+        if let Some(ptr) = cached {
             return ptr.as_ptr();
         }
         unsafe { self.heap.alloc(block) }
     }
 
     unsafe fn put_block(&self, ptr: *mut u8, order: usize, block: Layout) {
-        if !self.bins[order].lock().push(ptr) {
+        let cached = if order == PAGE_ORDER {
+            self.pages.lock().push(ptr)
+        } else {
+            self.bins[order].lock().push(ptr)
+        };
+        if !cached {
             unsafe { self.heap.dealloc(ptr, block) }
         }
     }

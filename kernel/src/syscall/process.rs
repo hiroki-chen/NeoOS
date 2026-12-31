@@ -43,7 +43,7 @@ pub async fn sys_vfork(thread: &Thread, ctx: &mut ThreadContext, stack: u64) -> 
         context.set_rsp(stack);
     }
     let child = thread.fork(&context, true)?;
-    let pid = child.id;
+    let pid = child.id();
     let bus = child.parent.lock().event_bus.clone();
     spawn(child)?;
     wait_for_event(bus, Event::PROCESS_EXEC | Event::PROCESS_QUIT).await;
@@ -103,7 +103,7 @@ pub async fn sys_clone(
         0
     };
     let child = thread.clone_thread(child, parent_tid, clear_tid)?;
-    let tid = child.id;
+    let tid = child.id();
     spawn(child)?;
     Ok(tid as usize)
 }
@@ -249,7 +249,7 @@ pub fn sys_set_tid_address(
     thread.inner.lock().clear_child_tid = tidptr;
 
     // musl caches this TID for raise() and pthread_kill().
-    Ok(thread.id as usize)
+    Ok(thread.id() as usize)
 }
 
 /// Tells the kernel that the current process ends.
@@ -264,9 +264,10 @@ pub fn sys_exit(
     let mut proc = thread.parent.lock();
     let last = proc.threads.len() == 1;
     if !last {
-        proc.threads.retain(|&t| t != thread.id);
-        proc.sig_queue.retain(|&(_, dest)| dest != thread.id as i64);
-        THREAD_TABLE.write().remove(&thread.id);
+        proc.threads.retain(|&t| t != thread.id());
+        proc.sig_queue
+            .retain(|&(_, dest)| dest != thread.id() as i64);
+        THREAD_TABLE.write().remove(&thread.id());
     }
 
     drop(proc);
@@ -321,7 +322,7 @@ pub fn sys_gettid(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    Ok(thread.id as _)
+    Ok(thread.id() as _)
 }
 
 pub fn sys_getsid(thread: &Thread, pid: u64) -> KResult<usize> {
@@ -440,7 +441,7 @@ pub fn sys_sched_getaffinity(
     if len < bytes || len % core::mem::size_of::<usize>() != 0 {
         return Err(Errno::EINVAL);
     }
-    if tid != 0 && tid as u64 != thread.id && !THREAD_TABLE.read().contains_key(&(tid as u64)) {
+    if tid != 0 && tid as u64 != thread.id() && !THREAD_TABLE.read().contains_key(&(tid as u64)) {
         return Err(Errno::ESRCH);
     }
     let addr = regs[2];
@@ -515,10 +516,6 @@ pub fn sys_execve(
 
     // Read the file from the disk.
     let mut proc = thread.parent.lock();
-    // Do not replace a shared address space while peers can resume into it.
-    if proc.threads.len() != 1 {
-        return Err(Errno::EBUSY);
-    }
     // musl implements fexecve through procfs. Execute the original open
     // inode even if another file has since replaced it at the same path.
     let exec_fd = pathname
@@ -529,7 +526,7 @@ pub fn sys_execve(
         let FileObject::File(file) = proc.get_fd_ref(fd)? else {
             return Err(Errno::EACCES);
         };
-        (file.inode(), file.path.clone())
+        (file.inode(), String::from(file.path.as_ref()))
     } else {
         proc.resolve_at(crate::fs::AT_FDCWD as _, &pathname, true, &proc.creds)?
     };
@@ -577,7 +574,7 @@ pub fn sys_execve(
         creds.uid.effective = 0;
         envp.clear();
     }
-    let space = thread.exec_space();
+    let space = thread.exec_space(&proc);
     let mut vm = space.lock();
     let name = split_path(&executable)?.1;
     let cmdline = crate::process::Process::arguments(&args);
@@ -612,6 +609,7 @@ pub fn sys_execve(
     }
 
     // Close files.
+    crate::process::posix_timer::cancel_all(&mut proc);
     proc.execed = true;
     proc.cmdline = cmdline;
     proc.name = name.into();
@@ -637,10 +635,13 @@ pub fn sys_execve(
     });
 
     vm.validate();
-    thread.finish_exec(&mut proc, &space);
+    let peers = thread.finish_exec(&mut proc, &space);
     proc.event_bus.lock().set(Event::PROCESS_EXEC);
     drop(vm);
     drop(proc);
+    for peer in peers {
+        peer.cancel_for_exec();
+    }
 
     // Drop the old TLS bases and register contents, including the envp
     // pointer in RDX where the startup ABI expects a finalizer or NULL.

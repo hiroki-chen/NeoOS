@@ -26,7 +26,7 @@ use crate::{
     error::{fserror_to_kerror, Errno, KResult},
     memory::{KernelFrameAllocator, ELF_DEFAULT_ENTRY, USER_STACK_START},
     mm::{
-        callback::{FileArenaCallback, FileMapMode},
+        callback::{Backing, FileArenaCallback, FileMapMode},
         Arena, ArenaFlags, ArenaType, MemoryManager,
     },
     process::{
@@ -235,16 +235,16 @@ impl ElfFile {
                         non_executable: !ph.is_executable(),
                         mmio: 0,
                     },
-                    callback: Box::new(FileArenaCallback {
+                    backing: Backing::File(Box::new(FileArenaCallback {
                         file: self.inode.clone(),
                         mode: FileMapMode::Private,
                         mem_start: start,
                         file_start: ph.p_offset,
                         file_end: ph.p_offset + ph.p_filesz,
                         frame_allocator: KernelFrameAllocator,
-                    }),
+                    })),
                     ty: ArenaType::Elf,
-                    name: name.into(),
+                    name: name.to_string().into(),
                 });
             }
         }

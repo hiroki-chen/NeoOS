@@ -9,7 +9,7 @@
 
 use core::{
     fmt::Debug,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     task::Waker,
     time::Duration,
 };
@@ -43,7 +43,7 @@ use crate::{
     },
     memory::{KernelFrameAllocator, USER_STACK_SIZE, USER_STACK_START},
     mm::{
-        callback::{SystemArenaCallback, UserArenaCallback},
+        callback::{Backing, SystemArenaCallback, UserArenaCallback},
         Arena, ArenaFlags, ArenaType, FutureWithPageTable, MemoryManager,
     },
     process::ld::{ExecArgs, AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID},
@@ -51,7 +51,13 @@ use crate::{
     sync::{mutex::SpinLockNoInterrupt as Mutex, RcuLock},
 };
 
-use super::{event::EventBus, ld::InitInfo, register, scheduler::FIFO_SCHEDULER, Process, Yield};
+use super::{
+    event::EventBus,
+    ld::InitInfo,
+    register,
+    scheduler::{Task, FIFO_SCHEDULER},
+    Process, Yield,
+};
 
 // For testing. pid_t is a *signed* integer. So we do not want to make it overflow to negative.
 const DEBUG_THREAD_ID: u64 = 0xbeef;
@@ -108,8 +114,8 @@ struct VmBinding {
 }
 
 pub struct Thread {
-    /// The thread id.
-    pub id: u64,
+    /// A non-leader that execs takes over the thread group leader's TID.
+    id: AtomicU64,
     /// The parent process.
     pub parent: Arc<Mutex<Process>>,
     /// The inner thread context.
@@ -125,7 +131,6 @@ pub struct Thread {
 /// Allocate distinct IDs even if multiple CPUs fork before either child
 /// reaches the process table. Skip occupied IDs when the counter wraps.
 fn find_available_tid() -> KResult<u64> {
-    use core::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let processes = super::KERNEL_PROCESS_LIST.read();
     let threads = THREAD_TABLE.read();
@@ -160,16 +165,20 @@ pub fn sleep(duration: Duration) {
 }
 
 impl Thread {
+    pub fn id(&self) -> u64 {
+        self.id.load(Ordering::Relaxed)
+    }
+
     pub fn vm(&self) -> AddressSpace {
         // Only pin the binding for the Arc clone, never for the VM lock.
         self.vm.read().space.clone()
     }
 
-    /// Load into a new address space while the parent's image is borrowed.
-    /// A failed exec must leave the old image and the parent wait intact.
-    pub fn exec_space(&self) -> AddressSpace {
+    /// Suspended peers can hold buffers from the old image until their
+    /// syscalls are dropped. A vfork parent still owns its image as well.
+    pub fn exec_space(&self, process: &Process) -> AddressSpace {
         let binding = self.vm.read();
-        if binding.borrowed {
+        if binding.borrowed || process.threads.len() > 1 {
             drop(binding);
             Arc::new(Mutex::new(MemoryManager::new(false)))
         } else {
@@ -177,23 +186,58 @@ impl Thread {
         }
     }
 
-    pub fn finish_exec(&self, process: &mut Process, space: &AddressSpace) {
-        if self.vm.read().borrowed {
+    /// Commit only after all fallible loading has succeeded. Threads sharing
+    /// a VM run on one CPU, so no peer can be in a poll or start a new one
+    /// until the caller yields. Release the locks before dropping their
+    /// futures: e.g. a futex waiter's destructor takes the process lock.
+    pub fn finish_exec(&self, process: &mut Process, space: &AddressSpace) -> Vec<Arc<Thread>> {
+        let mut peers = Vec::new();
+        let tid = self.id();
+        let pid = process.process_id;
+        if process.threads.len() > 1 || tid != pid {
+            let mut table = THREAD_TABLE.write();
+            for id in process.threads.drain(..) {
+                if id != tid {
+                    peers.push(table.remove(&id).expect("registered sibling"));
+                }
+            }
+            if tid != pid {
+                let caller = table.remove(&tid).expect("registered exec caller");
+                self.id.store(pid, Ordering::Relaxed);
+                table.insert(pid, caller);
+            }
+            process.threads.push(pid);
+            // Discard signals for the previous leader before reusing its TID.
+            process.sig_queue.retain_mut(|(_, dest)| {
+                if *dest == tid as i64 {
+                    *dest = pid as i64;
+                    true
+                } else {
+                    *dest == -1
+                }
+            });
+        }
+        if !Arc::ptr_eq(&process.vm, space) {
+            let borrowed = self.vm.read().borrowed;
             process.vm = space.clone();
             self.vm.replace(VmBinding {
                 space: space.clone(),
                 borrowed: false,
             });
-            // This is the only replacement. Release the parent's image even
-            // if another CPU was cloning the old handle during publication.
             // Readers never acquire process or address-space locks while pinned.
             self.vm.synchronize();
-            // Only the detached single-threaded image can change CPUs.
-            // Threads sharing a page table stay on the same queue.
-            if let Some(cpu) = super::scheduler::claim_idle_cpu() {
-                self.cpu.store(cpu, Ordering::Release);
+            if borrowed {
+                if let Some(cpu) = super::scheduler::claim_idle_cpu() {
+                    self.cpu.store(cpu, Ordering::Release);
+                }
             }
         }
+        peers
+    }
+
+    pub(crate) fn cancel_for_exec(&self) {
+        let task = self.inner.lock().task.upgrade().expect("scheduled sibling");
+        task.cancel_local();
     }
 
     /// Prepares the user stack. Returns the stack top.
@@ -224,14 +268,14 @@ impl Thread {
         vm.add(Arena {
             range: USER_STACK_START as u64..mapped_start as u64,
             flags: flags.clone(),
-            callback: Box::new(UserArenaCallback::new(KernelFrameAllocator)),
+            backing: Backing::Anonymous(UserArenaCallback::new(KernelFrameAllocator)),
             ty: ArenaType::Stack,
             name: "[stack]".into(),
         });
         vm.add(Arena {
             range: mapped_start as u64..(USER_STACK_START + USER_STACK_SIZE) as u64,
             flags,
-            callback: Box::new(SystemArenaCallback::new(KernelFrameAllocator)),
+            backing: Backing::System(SystemArenaCallback::new(KernelFrameAllocator)),
             ty: ArenaType::Stack,
             name: "[stack]".into(),
         });
@@ -243,11 +287,11 @@ impl Thread {
 
     /// Activates this thread and registers it to the global thread table `THREAD_TABLE`.
     pub fn register(mut self) -> KResult<Arc<Self>> {
-        let id = match self.id {
+        let id = match self.id() {
             0 => find_available_tid()?,
             id => id,
         };
-        self.id = id;
+        *self.id.get_mut() = id;
         let arced_self = Arc::new(self);
         THREAD_TABLE.write().insert(id, arced_self.clone());
 
@@ -270,7 +314,7 @@ impl Thread {
             crate::syscall::write_user_record(self, addr, id as u32)?;
         }
         let child = Self {
-            id,
+            id: id.into(),
             parent: self.parent.clone(),
             inner: Arc::new(Mutex::new(ThreadInner {
                 sigmask: self.inner.lock().sigmask,
@@ -315,6 +359,7 @@ impl Thread {
             creds: lock.creds.clone(),
             cpu: Default::default(),
             real_timer: None,
+            timers: Default::default(),
             threads: Vec::new(),
             vm: vm.clone(),
             exec_path: lock.exec_path.clone(),
@@ -348,9 +393,10 @@ impl Thread {
             )
         };
         let thread = Thread {
-            id,
+            id: id.into(),
             parent: forked_process,
             inner: Arc::new(Mutex::new(ThreadInner {
+                task: Weak::new(),
                 sigmask,
                 saved_signals,
                 signal_waker: None,
@@ -367,7 +413,13 @@ impl Thread {
                 space: vm,
                 borrowed: borrow,
             }),
-            cpu: Arc::new(AtomicUsize::new(cpu_id())),
+            // Ordinary fork owns a new page table and may run immediately
+            // on another CPU. Keep vfork on the parent CPU until exec.
+            cpu: Arc::new(AtomicUsize::new(if vfork {
+                cpu_id()
+            } else {
+                super::scheduler::claim_idle_cpu().unwrap_or_else(cpu_id)
+            })),
             need_schedule: false,
         }
         .register()
@@ -375,7 +427,7 @@ impl Thread {
 
         thread.parent.lock().threads.push(id);
         lock.children
-            .push((thread.id, Arc::downgrade(&thread.parent)));
+            .push((thread.id(), Arc::downgrade(&thread.parent)));
 
         Ok(thread)
     }
@@ -487,7 +539,7 @@ impl Thread {
         let stdio = init_stdio();
 
         let thread = Thread {
-            id: 0,
+            id: AtomicU64::new(0),
             parent: Arc::new(Mutex::new(Process {
                 process_id: DEBUG_PROC_ID,
                 process_group_id: 0,
@@ -497,6 +549,7 @@ impl Thread {
                 creds: Default::default(),
                 cpu: Default::default(),
                 real_timer: None,
+                timers: Default::default(),
                 threads: Vec::new(),
                 vm: vm.clone(),
                 exec_path: path.into(),
@@ -519,6 +572,7 @@ impl Thread {
                 actions: [SigAction::default(); 0x41],
             })),
             inner: Arc::new(Mutex::new(ThreadInner {
+                task: Weak::new(),
                 sigmask: SigSet::new(),
                 saved_signals: Vec::new(),
                 signal_waker: None,
@@ -542,10 +596,10 @@ impl Thread {
         let thread_ref = thread.register()?;
         {
             let mut process = thread_ref.parent.lock();
-            process.threads.push(thread_ref.id);
-            process.process_group_id = thread_ref.id;
+            process.threads.push(thread_ref.id());
+            process.process_group_id = thread_ref.id();
         }
-        register(&thread_ref.parent, thread_ref.id);
+        register(&thread_ref.parent, thread_ref.id());
 
         Ok(thread_ref)
     }
@@ -553,6 +607,7 @@ impl Thread {
 
 #[derive(Default)]
 pub struct ThreadInner {
+    task: Weak<Task>,
     /// Blocked syscall, if any.
     pub signal_waker: Option<Waker>,
     /// Mask to restore on return from a handler interrupting sigsuspend.
@@ -636,43 +691,20 @@ pub fn current() -> KResult<Arc<Thread>> {
 
 /// A helper function that initializes the default stdio for the thread.
 fn init_stdio() -> BTreeMap<u64, FileObject> {
-    let mut files = BTreeMap::new();
-
-    // IO. stdin, stdout, stderr.
-    files.insert(
-        0,
-        FileObject::File(File::new(
-            TTY.clone(),
-            "/dev/tty",
-            false,
-            FileOpenOption::READ,
-            FileType::CONVENTIONAL,
-        )),
-    );
-
-    files.insert(
-        1,
-        FileObject::File(File::new(
-            TTY.clone(),
-            "/dev/tty",
-            false,
-            FileOpenOption::WRITE,
-            FileType::CONVENTIONAL,
-        )),
-    );
-
-    files.insert(
-        2,
-        FileObject::File(File::new(
-            TTY.clone(),
-            "/dev/tty",
-            false,
-            FileOpenOption::WRITE,
-            FileType::CONVENTIONAL,
-        )),
-    );
-
-    files
+    // A terminal is bidirectional. Session managers pass fd 0 to the
+    // server and use that same open description for screen updates.
+    (0..3)
+        .map(|fd| {
+            let console = File::new(
+                TTY.clone(),
+                "/dev/console",
+                false,
+                FileOpenOption::READ | FileOpenOption::WRITE,
+                FileType::CONVENTIONAL,
+            );
+            (fd, FileObject::File(console))
+        })
+        .collect()
 }
 
 /// This function spawns a new kernel thread from the given [`Thread`] object.
@@ -722,7 +754,7 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
             if should_yield || thread.cpu.load(Ordering::Acquire) != running_cpu {
                 should_yield = false;
                 // Suspend execution until is ready.
-                ktrace!("spawn(): thread {:#x} yields the CPU.", thread.id);
+                ktrace!("spawn(): thread {:#x} yields the CPU.", thread.id());
                 Yield::default().await;
                 running_cpu = cpu_id();
             }
@@ -730,8 +762,10 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
     };
 
     // Yield <- ThreadFuture <- PageTable <- Scheduler
-    FIFO_SCHEDULER.spawn(
-        FutureWithPageTable::new(Box::pin(thread_future), thread_clone),
+    // Publish the handle before the first take(), including on a remote CPU.
+    let mut inner = thread_clone.inner.lock();
+    inner.task = FIFO_SCHEDULER.spawn(
+        FutureWithPageTable::new(Box::pin(thread_future), thread_clone.clone()),
         cpu,
         None,
     );
@@ -768,7 +802,7 @@ pub fn init_process(first_proc: &str, args: &str) {
         .parent
         .lock()
         .session
-        .attach(&TTY, thread.id)
+        .attach(&TTY, thread.id())
         .unwrap();
     spawn(thread).unwrap();
 }

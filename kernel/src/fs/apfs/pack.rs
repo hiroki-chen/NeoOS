@@ -8,6 +8,10 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 
+#[path = "incremental.rs"]
+mod incremental;
+pub(super) use incremental::{Kind, Tree, Trees};
+
 type Record<'a> = (&'a [u8], &'a [u8]);
 
 /// The buddy allocator linearly scans its free lists on deallocation.
@@ -46,7 +50,7 @@ impl Records {
         });
     }
 
-    fn slices(&self) -> Vec<Record<'_>> {
+    pub(super) fn slices(&self) -> Vec<Record<'_>> {
         self.entries
             .iter()
             .map(|&(start, mid, end)| (&self.bytes[start..mid], &self.bytes[mid..end]))

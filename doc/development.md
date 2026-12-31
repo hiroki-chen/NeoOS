@@ -174,9 +174,7 @@ ls -l /home/shared/message
 ```
 
 Files created in this directory inherit group `dev`. Use
-`adduser -D -s /bin/bash guest` to create another local account. Run
-account management commands one at a time because advisory record locks
-are not implemented.
+`adduser -D -s /bin/bash guest` to create another local account.
 
 To upgrade an existing disk, run `cargo krun --release --reuse-disk`.
 On first boot, init upgrades the original account templates and prepares
@@ -233,8 +231,10 @@ until the child exits or executes a new image. A single-threaded caller
 lends its address space to the child until then. Keep code between
 `vfork` and `execve` or `_exit` minimal, as writes affect the parent.
 Multithreaded callers and ordinary `fork` use a private copy.
-After a successful exec the scheduler can place the independent child
-on an idle CPU. Threads sharing an address space stay on the same CPU.
+The scheduler looks for an idle CPU at ordinary `fork` and when a
+`vfork` child replaces the borrowed address space at exec. It rotates
+the starting CPU between claims. Threads sharing an address space stay
+on the same CPU.
 
 ### Install on an existing disk
 
@@ -280,6 +280,133 @@ keeping the system compiler installed, run
 export PATH="$HOME/gcc-bootstrap/gcc95/bin:$PATH"
 gcc -dumpfullversion
 g++ -dumpfullversion
+```
+
+### Build GCC 9.5.0 with POSIX threads in one pass inside NeoOS
+
+Keep the sources in `~/gcc-bootstrap/obj-gcc95/gcc-9.5.0` and the libraries
+in `~/gcc-bootstrap/deps`. The script looks for GCC and G++ 9.5.0 under
+`~/gcc-bootstrap/gcc95`, `/usr/local/gcc95` and `/usr/local`, in that order.
+It asks G++ for the musl sysroot. For a custom installation, set
+`GCC95_PREFIX` to the absolute path containing `bin/` in the remote command.
+From the host, send the script to the guest. All compilation, installation
+and testing run inside NeoOS.
+
+```sh
+ssh -p 2222 neo@127.0.0.1 'GCC_BUILD=posix JOBS=16 bash -s' < tools/build-gcc95-lto.sh
+```
+
+This mode uses the existing compiler to build GCC, G++ and their runtime
+libraries at `-O2` with `--enable-threads=posix`. It skips LTO and the
+three-stage bootstrap comparison. It checks the installed paths and runs
+tests for pthreads, four C++ threads, a mutex and thread-local storage.
+Repeat the command after an interruption to reuse the build directory.
+Follow progress from another guest shell with
+
+```sh
+tail -f ~/gcc-bootstrap/obj-gcc95-posix/build/build.log
+```
+
+After the tests pass, activate the new toolchain in the guest shell.
+The original compiler stays in its current location.
+
+```sh
+export PATH="$HOME/gcc-bootstrap/gcc95-posix/bin:$PATH"
+hash -r
+g++ -v 2>&1 | grep 'Thread model'
+```
+
+### Build a dynamically linked GCC 9.5.0 for /usr/local/gcc95
+
+Use the same GCC source tree and arithmetic libraries as the POSIX build.
+If the guest has only the installed compiler and libraries, restore the
+sources and dependency links as `neo` in a fresh build directory.
+
+```bash
+(
+  set -eu
+  umask 022
+  mkdir -p ~/gcc-bootstrap
+  cd ~/gcc-bootstrap
+  mkdir obj-gcc95 deps
+  mkdir deps/include deps/lib
+  for name in gmp mpfr mpc; do
+    ln -s "/usr/local/include/$name.h" deps/include/
+    ln -s "/usr/local/lib/lib$name.a" deps/lib/
+  done
+  archive=gcc-9.5.0.tar.xz
+  curl -qfLSs --retry 3 --proto '=https' -o "$archive" \
+    "https://gcc.gnu.org/pub/gcc/releases/gcc-9.5.0/$archive"
+  echo "27769f64ef1d4cd5e2be8682c0c93f9887983e6cfd1a927ce5a0a2915a95cf8f  $archive" | sha256sum -c -
+  cd obj-gcc95
+  /busybox tar -xJf "../$archive" --exclude gcc-9.5.0/gcc/testsuite --exclude gcc-9.5.0/libgo
+  /busybox tar -xJf "../$archive" gcc-9.5.0/gcc/testsuite/selftests
+  touch source-ready
+)
+```
+
+Run the build from the host. The guest builds both compilers once at
+`-O2` with POSIX threads, LTO support, and shared and static libraries.
+It uses the guest's musl loader for `libc.so`. For PIE, provide `Scrt1.o`
+in the seed sysroot, `/usr/lib`, or `MUSL_CRT_DIR` (default
+`~/musl/obj/crt`). The build only overrides the seed's forced `-static`
+flag for its own compiler invocations.
+
+```sh
+ssh -p 2222 neo@127.0.0.1 'GCC_BUILD=dynamic GCC95_PREFIX=/usr/local/gcc95 JOBS=16 bash -s' < tools/build-gcc95-lto.sh
+```
+
+The build and install logs are in `~/gcc-bootstrap/obj-gcc95-dynamic/build`.
+The staged prefix is `~/gcc-bootstrap/obj-gcc95-dynamic/stage/usr/local/gcc95`.
+Repeat the build command to resume. Wait for all smoke tests before switching.
+
+For an existing `/usr/local/gcc95` owned by `neo`, with the system compiler
+links already pointing into it, stop other builds and run the following
+command on the host. The installer checks that `/etc/ld-musl-x86_64.path`
+includes `/usr/local/gcc95/lib64` and `/usr/local/gcc95/lib`. It saves the
+previous subdirectories, switches the compiler, and tests the system paths
+without `LD_LIBRARY_PATH`. It restores the old installation if a test fails.
+The switch spans multiple renames. Keep the guest running until it finishes.
+
+```sh
+ssh -p 2222 neo@127.0.0.1 'bash -s' < tools/install-gcc95-dynamic.sh
+```
+
+After installation, plain `gcc` and `g++` link dynamically. Use `-static`
+to request a static executable. Inspect dependencies with `readelf -d`.
+For a non-PIE executable, invoking musl manually with `--list` can fail
+because the standalone loader and executable both use address `0x400000`.
+To see resolved C++ library paths, use a PIE binary.
+
+```sh
+g++ -O2 -std=c++17 -pthread -fPIE -pie main.cc -o main
+/lib/ld-musl-x86_64.so.1 --list ./main
+```
+
+### Use an existing GCC 9.5.0 POSIX build
+
+If the host already has the NeoOS archive under `build/gcc95-lto`, you can
+skip the rebuild below. From the repository root, verify the local artifact
+and unpack the entire toolchain alongside the first build. The `mkdir` guard
+prevents overwriting an existing installation.
+
+```sh
+(
+  cd build/gcc95-lto &&
+  sha256sum -c SHA256SUMS &&
+  ssh -p 2222 neo@127.0.0.1 'cd ~/gcc-bootstrap && mkdir gcc95-lto && /busybox tar -xzf -' < gcc-9.5.0-lto-neoos.tar.gz
+)
+```
+
+If `~/gcc-bootstrap/gcc95-lto` already contains the toolchain, start here
+in the guest. Keep the compiler, C++ headers, runtime libraries and sysroot
+together. LTO is optional for applications.
+
+```sh
+export PATH="$HOME/gcc-bootstrap/gcc95-lto/bin:$PATH"
+hash -r
+g++ -v 2>&1 | grep 'Thread model'
+g++ -std=c++17 -O2 -pthread main.cc -o main
 ```
 
 ### Rebuild GCC 9.5.0 with LTO and POSIX threads
@@ -332,6 +459,27 @@ threads while receiving a pack. NeoOS implements the shared-process
 `clone` flags used by musl, per-thread TLS, and process-local `FUTEX_WAIT`
 and `FUTEX_WAKE`. An `execve` with live sibling threads returns `EBUSY`.
 
+## File metadata and advisory locks
+
+`statx` reports basic fields in the Linux 256-byte layout. Both `stat` and
+`statx` count storage in 512-byte units. Request `STATX_BTIME` for the APFS
+creation time and `STATX_MNT_ID` for the mount ID in `/proc/self/mountinfo`.
+Check the returned mask before using either field. With `AT_EMPTY_PATH`,
+an empty or null pathname selects the open descriptor, including after unlink.
+
+`flock` supports shared and exclusive locks on regular files and directories.
+Independent opens contend. Descriptors shared through `dup` or `fork` hold
+one lock until explicit unlock or the last close. `LOCK_NB` returns
+`EWOULDBLOCK` on contention.
+
+`fcntl` provides independent POSIX byte-range locks on regular files.
+`F_GETLK` reports a conflicting lock or `F_UNLCK`. `F_SETLK` returns
+`EAGAIN` on conflict and `F_SETLKW` waits. These locks belong to the
+process. Closing any descriptor for that inode releases the process's
+ranges. A child starts without its parent's record locks. Acquire locks
+in a consistent order across processes because `F_SETLKW` currently
+does not detect deadlocks.
+
 ## Process time
 
 `wait4`, `getrusage`, `times` and the CPU clocks use the calibrated x86
@@ -343,6 +491,39 @@ counters other than CPU time are returned as zero.
 `alarm`, `getitimer` and `setitimer` share one `ITIMER_REAL` timer per process.
 The scheduler delivers `SIGALRM` on expiry and coalesces missed periods.
 The virtual and profiling interval timers are unsupported.
+
+## Virtual memory areas
+
+NeoOS indexes non-overlapping, page-aligned mappings by start address.
+Locating a boundary takes O(log n). Each insertion checks at most its two
+neighbors for merging. Changing permissions or unmapping a range visits
+the affected mappings and their boundaries. Updating resident pages can
+still require work proportional to the number of pages.
+
+`madvise(MADV_DONTNEED)` discards private anonymous pages while preserving
+the mapping and its permissions. Subsequent faults return zeroes. Private
+file pages reload from the file. Shared anonymous data and dirty shared
+file pages survive the call. NeoOS reclaims `MADV_FREE` pages immediately.
+
+Run the index tests on the host using the repository's nightly toolchain.
+
+```sh
+rustc --edition=2021 --test tools/vma.rs -o /tmp/neoos-vma-test
+/tmp/neoos-vma-test
+```
+
+In a writable guest directory, check mapping boundaries and file offsets
+with the sample binaries. For the timed run, install `stress-ng` in the
+guest and use a release kernel.
+
+```sh
+vma_test && shared_mmap_test && madvise_test && msync_test
+stress-ng --mmap 4 --mmap-bytes 1G -t 15s --metrics-brief
+```
+
+Check the completed operation count and elapsed time as well as the exit
+status. A worker can time out before finishing its first iteration and
+still report success.
 
 ## Mapped file writeback
 
@@ -509,7 +690,11 @@ gdb target/x86_64-unknown-none/debug/kernel -ex 'target remote :1234'
 
 Use `free -h` to inspect memory managed by the physical frame allocator.
 The total excludes firmware and boot reservations. `MemAvailable` counts
-immediately free frames. Swap and reclaimable cache are currently zero.
+immediately free frames. Swap and reclaimable cache are reported as zero.
+The kernel heap can retain up to 4,096 freed 4 KiB blocks (16 MiB) for
+reuse across file closes and other allocations. If the heap cannot grow,
+it returns cached blocks to its buddy allocator. These blocks remain
+part of the heap and do not count as free physical frames.
 
 Use `df -h /` for the root volume and `df -a` to include virtual filesystems.
 APFS reports space available to file data after reserving the checkpoint
@@ -519,15 +704,37 @@ new superblock is durable.
 Metadata sizes reflect the latest checkpoint. APFS has no fixed inode table,
 so `df -i` estimates remaining inodes at one per available block.
 
+APFS counts data blocks at mount and updates the total when a linked
+file grows, shrinks or loses its last name. Hard links share one charge.
+An open file without a name can still pin blocks until the final close.
+`statfs` checks these outstanding handles without walking all the other
+files and extents. To check that lookup cost stays low on a populated
+volume, run both workloads from a writable directory.
+
+```sh
+stress-ng --dentry 1 --dentry-ops 500 --temp-path . -t 10s --metrics-brief
+stress-ng --dentry 4 --dentry-ops 2000 --temp-path . -t 15s --metrics-brief
+```
+
+Check that the operation totals match and compare the `real time` column.
+The completion message can round a subsecond run down to zero.
+
 On writable APFS images with a redo log, `df -h` also shows `apfs-journal`.
 Use `df -h /sys/neoos/apfs-journal` to inspect just the log. This read-only
 mount reports space in the separate 1 GiB reservation outside the container.
 The two 512-byte commit headers are excluded, leaving 1,048,575 KiB for
-records. Used space includes record headers, sector padding and reservations
-for buffered writes. It measures space the next append cannot reuse.
+records. Used space includes record headers, sector padding, reservations
+for buffered writes and writes retained across a checkpoint. Each dirty page
+reserves room for its own padded record. Adjacent writes can share a single
+record at writeback, freeing the excess reservation. The driver
+appends to the larger contiguous range on either side of retained records.
+Consequently, available space can be smaller than total free space.
+If that range fills, `df` can show 100% even with hundreds of MiB free
+on the other side. A rename needs a log record too and can return
+`ENOSPC` in this state. Check `df -h /` separately for file data space.
 
 File `fsync` makes the log durable. A successful native checkpoint recycles
-its records. Try `sync; df -h` to see the result before the next shell prompt.
+only the records included in its snapshot. Try `sync; df -h` to see the result.
 If the checkpoint is deferred, records remain in use. A log that requires
 recovery reports zero available space until remount.
 
@@ -566,14 +773,26 @@ the current `NEOLOG01` label and older `NEOTAR01` images with a ustar
 archive followed by exactly 1 GiB of space. Plain volumes without a
 reservation keep changes in memory and report unsupported sync after edits.
 
-NeoOS groups file and metadata changes into redo log batches. Once a
-padded batch reaches 1 MiB the driver writes the whole batch, including
-the triggering record, and waits for its data transfers to complete.
-It can then release those snapshots. The current mount reads the staged
-bytes from disk. Recovery ignores them until publication. Multiple batches
-can share one commit header and two flushes. A file sync can yield once
-to other runnable tasks before taking the publication lock. The scheduler
-attempts writeback every 250 ms and retries when the filesystem is busy.
+Buffered file data uses a per-volume cache of up to 8 MiB of dirty 4 KiB
+pages. All links and open handles of a file see the same pages. Writes
+reserve journal space but defer assignment of log offsets until writeback.
+Repeated edits of a page share one dirty span. Truncation releases discarded
+pages. Removing the last link cancels outstanding page reservations. Open
+handles can still read and write the unlinked file in memory. A temporary
+file removed before writeback leaves only its metadata in the journal.
+
+When the cache fills, the writer stages enough pages for another write.
+Writeback combines adjacent spans into records up to 1 MiB. The driver
+stages padded log batches at 1 MiB and waits for DMA before releasing their
+memory. A single commit header and two flushes can cover multiple batches.
+A file sync checks the journal under a shared lock. If the last publication
+completed and there are no pending records or dirty page reservations, the
+call returns immediately. Otherwise it can yield once to other runnable
+tasks before taking the publication lock. This also applies to a descriptor
+whose last link was removed. A pending unlink or writes to other files
+still require a commit. The scheduler attempts writeback every 250 ms and
+retries when the filesystem is busy. Native APFS block allocation waits
+until checkpoint construction.
 A crash can lose uncommitted changes even for closed files and batches
 whose transfers completed.
 Use `fsync`, `fdatasync`, `O_SYNC` or `O_DSYNC` for immediate durability.
@@ -596,6 +815,21 @@ recursive deletion times, start each run from the same disposable disk
 image and time both `rm -rf` and the following `sync`. A checkpoint during
 a long deletion can leave less work for `sync`.
 
+To check contention between four processes, run the following in a
+writable directory on the APFS volume.
+
+```sh
+stress-ng --hdd 4 --hdd-bytes 16M --hdd-write-size 4K \
+  --hdd-opts fsync,wr-rnd --temp-path . -t 10s --metrics-brief
+```
+
+[stress-ng 0.19.03](https://github.com/ColinIanKing/stress-ng/blob/V0.19.03/stress-hdd.c#L815-L862)
+unlinks each temporary file before the random writes. NeoOS keeps those
+writes in memory until the last close. Compare the total completion time
+and the real-time bogo ops/s column with a run using `--hdd-opts wr-rnd`.
+To measure durable write IOPS, keep the files linked and count completed
+write and sync pairs separately.
+
 The APFS block driver caches up to 16 MiB of disk reads in 4 KiB pages
 with up to 64 KiB of read-ahead. At boot, the AHCI driver reserves one
 contiguous DMA buffer of up to 1 MiB and falls back to smaller sizes
@@ -614,10 +848,10 @@ Contiguous checkpoint reads and writes use up to the DMA transfer limit.
 Journal and checkpoint writes invalidate overlapping read cache pages.
 The cache holds no dirty data.
 
-Each buffered write takes a kernel snapshot before acquiring the file and
-journal locks. It computes the CRC of full sectors as it copies each page.
-Only the header, short tail and CRC combination need the assigned log
-position. Pending reads use that snapshot. During staging the driver
+Each buffered write copies user bytes before taking file and journal locks.
+At writeback the driver computes the CRC of the coalesced payload. Only
+the header, short tail and CRC combination need the assigned log position.
+Reads see outstanding pages and pending records. During staging the driver
 copies the header, payload and zero padding directly into successive AHCI
 transfers. The on-disk IEEE CRC-32 still covers all three parts except the
 checksum field. On x86-64 the driver uses PCLMULQDQ after per-CPU SSE
@@ -646,22 +880,42 @@ unrelated I/O on the same device. A batch can contain multiple files.
 Measure wall time separately with diagnostics disabled.
 
 On journaled APFS files, `O_DIRECT` reads bypass this cache and still see
-pending writes. Direct writes commit up to 4 MiB per call with a single
-publication of the journal header. The driver stages data in kernel
+pending writes. Direct writes order earlier dirty data before up to 4 MiB
+of direct data per call with a single publication of the journal header. The driver stages data in kernel
 memory so unaligned input works and file-backed buffers can fault safely.
 These transfers still use the journal and DMA buffer. Unlinked files and
 plain volumes use the existing volatile write path.
 
 On the default Linux image, a filesystem-wide `sync` or clean shutdown
 also commits a native APFS checkpoint when there are pending changes.
-File and directory sync calls only need the journal. At 75% log usage
-the next mutation attempts a checkpoint automatically. NeoOS keeps clean
-extents in place and allocates contiguous runs for modified blocks from
-the shared data area. Blocks in the published checkpoint remain pinned
-even after a truncate or unlink. The kernel stages new data and rebuilt
-trees, flushes them, publishes the container superblock in the checkpoint
-ring and flushes it before recycling the journal. The next checkpoint can
-reuse retired blocks. The layout follows the
+File and directory sync calls only need the journal. A mutation or periodic
+writeback can queue a background checkpoint when any of these limits is
+reached. The timer uses the monotonic clock and measures filesystem writes.
+
+- The journal backlog reaches 128 MiB.
+- The oldest change reaches five seconds, even under continuous writes.
+- One second has passed since the last write and changes are pending.
+
+At 50% of usable journal capacity, new checkpoint tasks take the next
+available turn on their target CPU. At 85% or with less than 8 MiB free,
+a writer can wait for reclamation. The calculation includes reservations
+and retained records. The worker retries a busy checkpoint after four
+writeback intervals. Explicit filesystem sync waits for an active
+checkpoint and covers changes made since it started.
+
+The writer freezes mutations to capture a consistent snapshot and journal
+cursor. It releases the lock while building trees, staging dirty data and
+flushing those blocks. New operations can continue appending to the log.
+Clean extents stay in place. Blocks in the published checkpoint remain
+pinned even after a truncate or unlink.
+
+During publication the writer freezes mutations again. If new records
+arrived, it flushes them and prepares a second journal header referencing
+just those records and the next transaction ID. The driver publishes and
+flushes the container superblock before recycling the earlier records.
+After an interruption, the old superblock selects the full log and the
+new one selects the retained records. The next checkpoint can reuse
+retired blocks. The layout follows the
 [Apple File System Reference](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf).
 On restart, NeoOS loads the latest valid checkpoint and replays only
 records for that transaction. Native APFS tools see the last checkpoint.
@@ -673,37 +927,79 @@ Targets can contain up to 3803 bytes plus the on-disk terminator.
 
 The native writer supports compatible Linux `mkapfs` single-volume
 containers from 400 MiB through 20 GiB, starting from an empty volume or a
-previous NeoOS checkpoint. It validates the checkpoint rings and all direct
-chunk-info blocks before writing. Small checkpoints alternate between two
-reserved metadata regions of 7,015 blocks each. Larger checkpoints place
-all metadata trees together in a contiguous free run in the data pool.
-The previous trees stay allocated until publication succeeds. If the trees
-shrink enough to fit a reserved region, the next checkpoint returns the
-old run to the data pool.
+previous NeoOS checkpoint. The first checkpoint after mount validates
+the rings, direct chunk-info blocks and allocation bitmaps against the
+published catalog. Small checkpoints share two reserved
+metadata regions of 7,015 blocks each. Larger checkpoints use the data
+pool. Only five header and snapshot blocks must be contiguous. Individual
+tree nodes can use separate free blocks.
+
+The first checkpoint after mount captures the full catalog. For small
+changes, the writer uses a reverse directory index to capture just the
+dirty inodes and all their names while mutations are frozen. The index
+stores one extra copy of each persistent name in memory. It also tracks
+child counts, excluding the synthetic `.` and `..` entries.
+
+After releasing the lock, the writer merges changes with records borrowed
+from the last published catalog and extent reference trees. It still scans
+those records and copies the logical extent map. All three trees, including
+the volume object map, reuse unchanged nodes where possible. Large changes
+can require a full catalog pass. Migration between storage regions and
+compaction of sparse trees can rewrite all nodes. Check `trees` and
+`suffix` in the commit log for node reuse and retained bytes.
+
+The space manager caches the validated free runs for each 128 MiB chunk.
+Small changes update only the bitmaps affected by the changed physical
+ranges. A different extent boundary by itself does not change allocation.
+Unchanged bitmaps and chunk-info blocks keep their addresses and transaction
+IDs. Each changed block uses a slot outside the published generation. The
+new in-memory index takes effect only after durable publication. A remount
+reconstructs it from disk.
 
 With metadata in the reserved regions, a 400 MiB container has about
 318 MiB for file data and a 20 GiB container has about 19.92 GiB.
 The boot archive and 1 GiB journal occupy additional disk space. Increasing
 the QCOW2 size alone moves the expected log location and leaves the
-container unchanged. Sparse files count at full size. If no contiguous
-run fits the new trees, or the layout is unsupported, changes remain in
-the redo log. Check the log space separately from the root volume.
+container unchanged. Sparse files count at full size. If the changed blocks
+and metadata cannot fit alongside the live checkpoint, or the layout is
+unsupported, changes remain in the redo log. Check the log space separately
+from the root volume.
 
 When mounting a volume, the driver checks each hashed directory key against
 its on-disk length, UTF-8 name, terminator and the volume's case mode.
-Native checkpoints use the case-insensitive `mkapfs` profile. If two names
-in one directory coincide after normalization and full case folding, or a
-name contains a character unavailable in Unicode 9.0, sync retains the
-changes in the redo log. Renaming the affected entries and syncing again
-allows publication. The [table generator](../tools/apfs/generate_unicode.py)
+NeoOS lookups distinguish case. The writer supports both the default
+case-insensitive `mkapfs` profile and the case-sensitive `mkapfs -s` profile.
+If case folding would merge two names in a directory, the next checkpoint
+switches the whole volume to case-sensitive mode. It recomputes all
+directory hashes and publishes the sorted catalog and volume flags together.
+This change persists even after one of the names is removed. Older kernels
+that only write the default profile cannot checkpoint the converted volume.
+
+For example, some Rust documentation archives contain both
+`fn.Q6_P_equals_P.html` and `fn.Q6_p_equals_p.html`. If an older kernel
+logged `APFS checkpoint deferred (EOPNOTSUPP)` while extracting the archive,
+shut down cleanly, back up the disk and boot the updated kernel with
+`--reuse-disk`. Run `sync` and check `df -h /sys/neoos/apfs-journal`.
+Recovery can publish the existing log even when its append range is full.
+Repeat any extraction that stopped early.
+
+Both profiles still normalize names to NFD. Canonically equivalent names
+in one directory or characters unavailable in Unicode 9.0 still defer
+publication. The [table generator](../tools/apfs/generate_unicode.py)
 documents how to reproduce the checked-in Unicode data.
 
-An unlinked file held open defers reclamation until a subsequent sync after
-close. A full log returns `ENOSPC`. Check `kernel.log` for replay, commit
-and deferral messages. Back up the stopped VM's QCOW2 disk before upgrading.
+When the last name of an open file disappears, its descriptors keep
+access to the data. The allocator skips its native blocks. Before reusing
+the log, the writer packs any still-needed bytes from retiring records into
+temporary blocks in the data pool. The open handles reserve these blocks
+only on the current mount. Closing the final handle releases them, and
+recovery has no orphan to clean up. A shortage of temporary space can
+still delay a checkpoint. A full log returns `ENOSPC`. Check `kernel.log`
+for replay, commit and deferral messages. Back up the stopped VM's QCOW2 disk before upgrading.
 The kernel accepts earlier journal records and converts legacy two-bank
-volumes on the next successful native commit. Older kernels cannot write
-checkpoints in the new layout. Avoid downgrading an upgraded disk.
+volumes on the next successful native commit. Older kernels cannot replay
+split journals or write checkpoints in the new layout. Avoid downgrading
+an upgraded disk.
 
 Try `echo saved > /note` and `sync` in the guest, then use `poweroff` and repeat
 the same `cargo krun` command. Run `cat /note` to verify the saved data.

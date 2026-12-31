@@ -1,6 +1,6 @@
 //! Memory and paging related syscall interfaces.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use rcore_fs::vfs::MMapArea;
 
 use crate::{
@@ -8,7 +8,10 @@ use crate::{
     error::{Errno, KResult},
     fs::file::FileObject,
     memory::{brk_hook, is_page_aligned, mmap_hook, page_frame_number, KernelFrameAllocator},
-    mm::{callback::UserArenaCallback, Arena, ArenaFlags, ArenaType},
+    mm::{
+        callback::{Backing, UserArenaCallback},
+        Arena, ArenaFlags, ArenaType,
+    },
     process::thread::{Thread, ThreadContext},
     sys::{Prot, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_TYPE},
 };
@@ -86,7 +89,7 @@ pub fn sys_mmap(
         thread.vm().lock().add(Arena {
             range,
             flags: prot.into(),
-            callback: Box::new(callback),
+            backing: Backing::Anonymous(callback),
             ty: ArenaType::Heap,
             name: name.into(),
         });
@@ -221,13 +224,20 @@ pub fn sys_brk(
     }
 }
 
-/// The madvise() system call is used to give advice or directions to the kernel about the address range beginning at
-/// address addr and with size length bytes In most cases, the goal of such advice is to improve system or application
-/// performance.
-pub fn sys_madvice(
-    thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<usize> {
+pub fn sys_madvise(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    let [start, len, advice, ..] = args;
+    if !is_page_aligned(start) {
+        return Err(Errno::EINVAL);
+    }
+    let len = len
+        .checked_next_multiple_of(PAGE_SIZE as u64)
+        .ok_or(Errno::EINVAL)?;
+    if len != 0 && !crate::memory::check_within_user(start, len as usize) {
+        return Err(Errno::ENOMEM);
+    }
+    thread
+        .vm()
+        .lock()
+        .advise(start..start + len, advice as i32)?;
     Ok(0)
 }

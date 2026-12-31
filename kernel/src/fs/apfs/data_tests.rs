@@ -27,6 +27,26 @@ fn file() -> FileData {
 }
 
 #[test]
+fn only_the_named_live_fork_charges_space() {
+    let usage = Arc::new(LinkedBlocks::default());
+    let mut f = file();
+    usage.replace(0, f.native_blocks());
+    f.attach(usage.clone(), f.native_blocks());
+    f.freeze().resize(0);
+    assert_eq!(usage.total(), 3);
+    assert_eq!(f.write_at(8 * BLOCK_SIZE, &[], disk), Ok(0));
+    assert_eq!(usage.total(), 3);
+    f.resize(0);
+    assert_eq!(usage.total(), 0);
+    f.map_range(2 * BLOCK_SIZE, 0, 1).unwrap();
+    assert_eq!(usage.total(), 3);
+    f.unlink();
+    f.write_at(5 * BLOCK_SIZE, b"x", disk).unwrap();
+    f.resize(0);
+    assert_eq!(usage.total(), 0);
+}
+
+#[test]
 fn fragmented_unaligned_and_eof() {
     let f = file();
     let mut buf = [0xaa; 9];
