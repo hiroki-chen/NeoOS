@@ -248,6 +248,27 @@ general idle search rotates its starting CPU between claims. When all
 CPUs are busy, new threads join the caller's queue. Use `getcpu` to see
 the current CPU. NeoOS reports a single NUMA node.
 
+Each CPU keeps a FIFO of ready tasks and a separate slab of sleeping tasks.
+The first wake moves a sleeper to the tail of its FIFO. A wake during a
+poll instead records a notification. If the poll returns pending, the
+scheduler queues the task on its final CPU, including after a vfork child
+changes CPU during exec. Completion discards outstanding notifications.
+
+Remote submissions share one wakeup IPI until the next dequeue. A remote
+wake can preempt user code even if the target already has local work.
+After draining work from a remote wake, a secondary CPU can poll for a
+reply for up to 1024 spin iterations before halting if another task is
+runnable. This trades some CPU time for fewer interrupts and halt exits
+during pipe and futex handoffs.
+The CPU checks the queue under its lock before and after polling. A sender
+that sees the polling flag can end the wait without sending an IPI.
+
+Run the scheduler regression tests on the host with
+`cargo test --manifest-path tools/net/Cargo.toml --test net scheduler`.
+These tests simulate CPU IDs and count wakeup requests. Use the
+[disposable KVM guest](#test-a-self-hosted-kernel-from-neoos) to measure
+handoff latency with real guest interrupts.
+
 ### Install on an existing disk
 
 For a running [Dropbear guest](#ssh-with-dropbear) with `scp` installed and

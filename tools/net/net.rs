@@ -27,21 +27,14 @@ mod sync {
     pub use crate::mutex;
     pub use crate::rcu::RcuLock;
 }
-mod process;
-#[path = "../../kernel/src/process/scheduler.rs"]
-pub mod scheduler;
-mod thread {
-    #[derive(Clone, Copy)]
-    pub enum ThreadState {
-        RUNNING,
-        WAITING,
-        SLEEPING,
-    }
-}
 #[path = "../../kernel/src/net/mod.rs"]
 mod net;
+mod process;
 #[path = "../../kernel/src/drivers/isomorphic_drivers/provider.rs"]
 pub mod provider;
+#[path = "../../kernel/src/process/scheduler.rs"]
+pub mod scheduler;
+mod scheduler_tests;
 #[path = "../../kernel/src/drivers/isomorphic_drivers/net/ethernet/structs.rs"]
 pub mod structs;
 mod e1000 {
@@ -196,7 +189,14 @@ mod arch {
         }
         pub fn wait() {}
         pub mod ipi {
-            pub fn wake_cpu(_: usize) {}
+            thread_local! {
+                pub static KICKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            }
+            pub fn wake_cpu(target: usize) {
+                if target != super::super::cpu::cpu_id() {
+                    KICKS.set(KICKS.get() + 1);
+                }
+            }
             pub enum IpiType {
                 Sched,
             }

@@ -56,6 +56,7 @@ serde = { version = "1.0.155", optional = true, default-features = false, featur
   "alloc",
   "derive",
 ] }
+slab = { version = "0.4.12", default-features = false }
 smoltcp = { version = "0.9.1", default-features = false, features = [
   "proto-ipv4",
   "alloc",
