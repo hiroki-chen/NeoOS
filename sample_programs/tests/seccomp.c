@@ -88,6 +88,20 @@ int main(int argc, char **argv) {
     child = fork();
     CHECK(child >= 0);
     if (!child) {
+        struct insn deny_ids[] = {
+            {0x20, 0, 0, 0},
+            {0x15, 3, 0, SYS_getppid},
+            {0x15, 2, 0, SYS_getpgrp},
+            {0x15, 1, 0, SYS_getpgid},
+            {0x15, 0, 1, SYS_getsid},
+            {0x06, 0, 0, ERROR(EPERM)},
+            {0x06, 0, 0, ALLOW},
+        };
+        CHECK(!install(deny_ids, sizeof deny_ids / sizeof *deny_ids));
+        DENIED(syscall(SYS_getppid), EPERM);
+        DENIED(syscall(SYS_getpgrp), EPERM);
+        DENIED(syscall(SYS_getpgid, 0L), EPERM);
+        DENIED(syscall(SYS_getsid, 0L), EPERM);
         struct insn die[] = {{0x06, 0, 0, KILL_PROCESS}};
         CHECK(!install(die, 1));
         syscall(SYS_getppid);

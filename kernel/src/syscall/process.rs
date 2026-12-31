@@ -173,13 +173,17 @@ fn futex_op(op: u32, bits: u32) -> KResult<(u32, u32)> {
 pub(crate) struct FastSyscalls<'a> {
     epoch: u64,
     pid: u64,
+    ppid: u64,
+    pgid: u64,
+    sid: u64,
     word: Option<&'a core::sync::atomic::AtomicU32>,
     clock: Option<Ptr<crate::sys::Timespec>>,
 }
 
 impl<'a> FastSyscalls<'a> {
-    /// Take the signal snapshot under the process lock already held at
-    /// user entry. All later calls in this run need only an epoch check.
+    /// Take the snapshot under the process lock already held at user
+    /// entry. Adoption, setpgid and setsid invalidate it under that same
+    /// lock. Isolated PID namespaces still need the normal ID translation.
     pub(crate) fn new(process: &crate::process::Process) -> Self {
         Self {
             epoch: process.execution.syscall_epoch(),
@@ -191,6 +195,9 @@ impl<'a> FastSyscalls<'a> {
             } else {
                 process.process_id
             },
+            ppid: process.parent.0,
+            pgid: process.process_group_id,
+            sid: process.session.id,
             ..Self::default()
         }
     }
@@ -213,6 +220,10 @@ impl<'a> FastSyscalls<'a> {
         match ctx.get_syscall_number() {
             super::SYS_GETPID => Some(self.pid),
             super::SYS_GETTID => Some(thread.id()),
+            super::SYS_GETPPID => Some(self.ppid),
+            super::SYS_GETPGRP => Some(self.pgid),
+            super::SYS_GETPGID if addr == 0 => Some(self.pgid),
+            super::SYS_GETSID if addr == 0 => Some(self.sid),
             // The three high-resolution monotonic clocks share one source.
             super::SYS_CLOCK_GETTIME if matches!(addr, 1 | 4 | 7) => {
                 // The output might alias a previously validated futex.
@@ -649,6 +660,7 @@ pub fn sys_setsid(thread: &Thread) -> KResult<usize> {
     process.process_group_id = pid;
     process.session = crate::fs::devfs::tty::Session::new(pid);
     process.detached = false;
+    process.execution.invalidate_syscalls();
     Ok(thread.pid_ns.local(pid) as usize)
 }
 
@@ -717,6 +729,8 @@ pub fn sys_setpgid(
         return Err(Errno::EPERM);
     }
     proc.process_group_id = group;
+    // The caller can change a child's group while the child runs.
+    proc.execution.invalidate_syscalls();
 
     Ok(0)
 }

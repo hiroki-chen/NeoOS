@@ -5,6 +5,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
+turn_stats = []
 default = ["multiprocessor", "sfs", "apfs_write", "mount_apfs", "raw_socket"]
 # TODO: separate as a single library.
 apfs = ["dep:crc", "dep:serde", "dep:unicode-normalization"]

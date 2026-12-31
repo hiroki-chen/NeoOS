@@ -34,6 +34,7 @@ const C_PROGRAMS: &[(&str, &str)] = &[
     ("tests/exec.c", "exec_test"),
     ("tests/exec_threads.c", "exec_threads_test"),
     ("tests/pdeathsig.c", "pdeathsig_test"),
+    ("tests/fast_ids.c", "fast_ids_test"),
     ("tests/rlimit.c", "rlimit_test"),
     ("tests/msync.c", "msync_test"),
     ("tests/madvise.c", "madvise_test"),
@@ -119,6 +120,9 @@ impl Options {
             features.extend(["multiprocessor", "sfs", "mount_sfs", "raw_socket"]);
         } else if env::var("NEOOS_APFS_IO_STATS").as_deref() == Ok("1") {
             features.push("apfs_io_stats");
+        }
+        if env::var("NEOOS_TURN_STATS").as_deref() == Ok("1") {
+            features.push("turn_stats");
         }
         if !MAC {
             if !self.tcg {

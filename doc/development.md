@@ -636,15 +636,42 @@ of their kernel work with a per-process ticket lock. A thread releases
 the lock when it enters user mode or suspends a system call. A blocked
 thread holds no ticket.
 
-`getpid`, `gettid`, high-resolution monotonic clock reads, futex wakes
-and untimed futex waits that find a changed word can complete while
-the CPU remains active. This includes `FUTEX_WAKE_BITSET` and
+`getpid`, `gettid`, `getppid`, `getpgrp`, `getpgid(0)`, `getsid(0)`,
+high-resolution monotonic clock reads, futex wakes and untimed futex waits
+that find a changed word can complete without reacquiring the ticket.
+This includes `FUTEX_WAKE_BITSET` and
 `FUTEX_WAIT_BITSET` with a nonzero mask. Clock output must fit in one
 resident, writable user page. Timed waits, waits that need to sleep
-and pending signals use the regular syscall path. A thread snapshots
-the process signal counter under the process lock before entering user mode.
-Queuing a signal or stopping the process advances the counter, forcing
-the next syscall through normal dispatch.
+and pending signals use the regular syscall path. The fast paths are also
+disabled for filtered threads and isolated PID namespaces.
+
+At user entry the thread snapshots the process IDs and a generation
+counter under the process lock. Signal delivery, stops, adoption and
+changes to the process group or session advance the affected process's
+counter. The next syscall observes the change and uses normal dispatch.
+Queries with an explicit nonzero target PID always perform a lookup.
+
+To measure ticket contention, run the same probe on a diagnostic build
+and on a normal release build with the same CPU count.
+
+```sh
+gcc -O2 -static -pthread sample_programs/tests/syscall_scaling.c -o /tmp/syscall_scaling
+NEOOS_TURN_STATS=1 python3 tools/ktest.py run --program /tmp/syscall_scaling
+python3 tools/ktest.py run --program /tmp/syscall_scaling
+```
+
+The probe reports Seccomp mode, then raw syscall throughput over a shared
+500 ms window in batches of 128. P and T denote processes and threads.
+The last column samples each worker's CPU at the end of the run.
+With `NEOOS_TURN_STATS=1`, `/proc/self/status` also reports the process-wide
+number of completed turns (`KernelTurns`), how often the ticket was
+initially unavailable (`KernelTurnsContended`), and cumulative time spent
+acquiring and holding the ticket (`KernelTurnWaitNs`, `KernelTurnHeldNs`).
+The probe reads these counters once per process at each end of the run.
+It divides the time deltas by completed turns for the two means.
+These approximate counts include the 40 ms warmup, interrupts and the
+status reads themselves. Timing adds overhead, so use the normal build
+for throughput comparisons. It leaves the counter columns empty.
 
 For an untimed `FUTEX_WAIT`, a thread can recheck the resident word
 for up to 12 pause instructions and then try a short handoff on SMP.

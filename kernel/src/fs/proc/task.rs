@@ -371,6 +371,11 @@ fn status(
         "Seccomp:\t{}\nSeccomp_filters:\t{filters}",
         if filters == 0 { 0 } else { 2 }
     );
+    #[cfg(feature = "turn_stats")]
+    {
+        let (count, contended, wait_ns, held_ns) = p.execution.turn_stats();
+        let _ = writeln!(out, "KernelTurns:\t{count}\nKernelTurnsContended:\t{contended}\nKernelTurnWaitNs:\t{wait_ns}\nKernelTurnHeldNs:\t{held_ns}");
+    }
     let cpus = CPU_NUM.get().copied().unwrap_or(1);
     out.push_str("Cpus_allowed:\t");
     for i in (0..cpus.div_ceil(32)).rev() {

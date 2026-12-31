@@ -122,6 +122,10 @@ fork, exec and credential changes. It checks the sender PID when the
 creating thread exits both with and without surviving threads. It also checks
 orphan adoption by a child subreaper.
 
+Run `/bin/fast_ids_test` to check parent, process group and session ID
+queries during adoption, repeated changes to a child's group and creation
+of a new session. The child observes changes without blocking between calls.
+
 Run `/bin/dynamic_test` on a fresh image to check dynamic linking. The PIE
 loads `/lib/libneoos_test.so` at startup, checks its constructor and TLS,
 and opens Alpine's zlib with `dlopen`. It tries invalid interpreters under

@@ -566,6 +566,8 @@ fn adopt_children(process: &Arc<Mutex<Process>>) {
                     && !reaper.exited())
             {
                 child.parent = (reaper.process_id, Arc::downgrade(&target));
+                // Adoption can race a getppid loop even without a death signal.
+                child.execution.invalidate_syscalls();
                 child.parent_tid = reaper.threads.first().copied().unwrap_or(reaper.process_id);
                 reaper.children.push((id, weak));
                 break;

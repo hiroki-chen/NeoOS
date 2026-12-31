@@ -15,6 +15,19 @@ use x86_64::instructions::tlb::flush_all;
 #[derive(Default)]
 struct Serving(AtomicUsize);
 
+/// Updated by the ticket holder only. Keep diagnostic traffic off both
+/// ticket cache lines and out of production builds.
+#[cfg(feature = "turn_stats")]
+#[repr(align(64))]
+#[derive(Default)]
+struct TurnStats {
+    acquired: AtomicU64,
+    waited: AtomicU64,
+    held: AtomicU64,
+    count: AtomicU64,
+    contended: AtomicU64,
+}
+
 #[derive(Default)]
 pub(crate) struct Execution {
     next: AtomicUsize,
@@ -23,11 +36,13 @@ pub(crate) struct Execution {
     generation: AtomicU64,
     syscall_epoch: AtomicU64,
     pub(crate) futexes: crate::sync::futex::Futexes,
+    #[cfg(feature = "turn_stats")]
+    stats: TurnStats,
 }
 
 impl Execution {
-    // The process lock serializes signal and stop notifications with
-    // taking the snapshot on user entry. Futex queues synchronize separately.
+    // The process lock serializes signals, stop notifications and changes
+    // to the parent, process group or session with the user-entry snapshot.
     pub(crate) fn invalidate_syscalls(&self) {
         self.syscall_epoch.fetch_add(1, Ordering::Release);
     }
@@ -45,18 +60,55 @@ impl Execution {
     // FIFO ordering prevents a CPU doing repeated syscalls from starving
     // a sibling returning from a trap. The scheduler polls with IRQs off.
     fn enter(&self) {
+        #[cfg(feature = "turn_stats")]
+        let before = crate::arch::cpu::tsc();
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "turn_stats")]
+        let contended = self.serving.0.load(Ordering::Acquire) != ticket;
         while self.serving.0.load(Ordering::Acquire) != ticket {
             core::hint::spin_loop();
+        }
+        #[cfg(feature = "turn_stats")]
+        {
+            let now = crate::arch::cpu::tsc();
+            self.stats
+                .waited
+                .fetch_add(now.wrapping_sub(before), Ordering::Relaxed);
+            if contended {
+                self.stats.contended.fetch_add(1, Ordering::Relaxed);
+            }
+            self.stats.acquired.store(now, Ordering::Relaxed);
         }
     }
 
     fn leave(&self) {
+        #[cfg(feature = "turn_stats")]
+        {
+            let elapsed =
+                crate::arch::cpu::tsc().wrapping_sub(self.stats.acquired.load(Ordering::Relaxed));
+            self.stats.held.fetch_add(elapsed, Ordering::Relaxed);
+            self.stats.count.fetch_add(1, Ordering::Relaxed);
+        }
         // Only the current ticket holder advances the counter.
         let current = self.serving.0.load(Ordering::Relaxed);
         self.serving
             .0
             .store(current.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Approximate concurrent snapshot. Totals include every acquisition,
+    /// including those after leaving userspace, but exclude time outside.
+    #[cfg(feature = "turn_stats")]
+    pub(crate) fn turn_stats(&self) -> (u64, u64, u128, u128) {
+        let ns = |cycles: &AtomicU64| {
+            crate::arch::cpu::tsc_duration(cycles.load(Ordering::Relaxed)).as_nanos()
+        };
+        (
+            self.stats.count.load(Ordering::Relaxed),
+            self.stats.contended.load(Ordering::Relaxed),
+            ns(&self.stats.waited),
+            ns(&self.stats.held),
+        )
     }
 
     pub(crate) fn poll<R>(&self, f: impl FnOnce() -> R) -> R {
