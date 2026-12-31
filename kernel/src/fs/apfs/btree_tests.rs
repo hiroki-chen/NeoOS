@@ -67,7 +67,7 @@ fn variable_keys_keep_directory_and_multiple_extents() {
     dir[16] = DrecFlags::DT_REG.bits() as u8;
     add(0, &key, &dir);
     let key = ((APFS_TYPE_INODE as u64) << OBJ_TYPE_SHIFT | 3).to_le_bytes();
-    let mut inode = vec![0; size_of::<JInodeVal>() - DEFAULT_XF_LEN];
+    let mut inode = vec![0; size_of::<JInodePrefix>()];
     inode[8] = 6; // private_id differs from the inode number.
     inode.extend([1, 0, 40, 0, INO_EXT_TYPE_DSTREAM, 0, 40, 0]);
     inode.extend(((BLOCK_SIZE + 3) as u64).to_le_bytes());

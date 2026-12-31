@@ -588,6 +588,14 @@ only updates the in-memory access time if it predates the modification
 time or is at least 24 hours old.
 Explicit timestamp changes such as those made by tar enter the journal.
 
+APFS keeps the fixed inode and directory record headers in memory and
+allocates only the extended field bytes present on disk. This keeps inode
+allocations within the kernel's small-object allocator during bulk removal.
+Opening a directory snapshots just the names and inode numbers. To compare
+recursive deletion times, start each run from the same disposable disk
+image and time both `rm -rf` and the following `sync`. A checkpoint during
+a long deletion can leave less work for `sync`.
+
 The APFS block driver caches up to 16 MiB of disk reads in 4 KiB pages
 with up to 64 KiB of read-ahead. At boot, the AHCI driver reserves one
 contiguous DMA buffer of up to 1 MiB and falls back to smaller sizes

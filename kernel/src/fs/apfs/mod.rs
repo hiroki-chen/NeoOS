@@ -40,8 +40,7 @@ use self::meta::{
     get_timespec, get_timestamp, ApfsSuperblock, BTreeNodeFlags, BTreeNodePhysical,
     CheckpointMapPhysical, DrecFlags, FsMap, JDrecHashedKey, JDrecVal, JFileExtentKey, JInodeKey,
     JInodeVal, JKey, NxSuperBlock, ObjectMap, ObjectMapKey, ObjectMapPhysical, ObjectPhysical,
-    ObjectTypes, Oid, Omap, APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, OBJ_TYPE_SHIFT,
-    ROOT_DIR_RECORD_ID,
+    ObjectTypes, Oid, Omap, APFS_TYPE_FILE_EXTENT, OBJ_TYPE_SHIFT, ROOT_DIR_RECORD_ID,
 };
 
 mod checkpoint;
@@ -557,6 +556,21 @@ impl AppleFileSystem {
 }
 
 impl FsMap {
+    /// Names are validated on insertion. Include synthetic dot entries
+    /// in the same order as persistent directory entries.
+    fn in_directory(&self, parent: u64) -> impl Iterator<Item = (usize, &str)> {
+        self.dir_record_map
+            .range(JDrecHashedKey::new(parent, "")..)
+            .take_while(move |(key, _)| key.hdr.get_oid() == parent)
+            .map(|(key, value)| {
+                let name = CStr::from_bytes_until_nul(&key.name)
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                (value.file_id as usize, name)
+            })
+    }
+
     /// A directory handle can outlive rmdir or a rename that replaced it.
     /// Validate it under the same map lock as the namespace mutation.
     fn require_linked(&self, id: u64) -> rcore_fs::vfs::Result<()> {
@@ -818,47 +832,6 @@ impl AppleFileSystemInode {
         }))
     }
 
-    fn get_all(&self) -> KResult<Vec<(JDrecHashedKey, JDrecVal)>> {
-        if self.kind != DrecFlags::DT_DIR {
-            kerror!("trying to read entry from a non-directory file");
-            return Err(Errno::EISDIR);
-        }
-
-        // Get the file id which points to all the directory records keys.
-        // This is done by constructing a range of `JDrecHashedKey`s.
-        let file_id = self.id;
-        let obj_id_and_type = ((APFS_TYPE_DIR_REC as u64) << OBJ_TYPE_SHIFT) | file_id;
-
-        let all_keys_begin = JDrecHashedKey {
-            hdr: JKey { obj_id_and_type },
-            // Can be ignored because we invoke `*_until_nul`.
-            name_len_and_hash: 0,
-            name: [0u8; 255],
-        };
-
-        let all_keys_end = JDrecHashedKey {
-            hdr: JKey { obj_id_and_type },
-            // Can be ignored because we invoke `*_until_nul`.
-            name_len_and_hash: 0,
-            name: {
-                let mut buf = [u8::MAX; 255];
-                *buf.last_mut().unwrap() = 0;
-                buf
-            },
-        };
-
-        let res = self
-            .volumn
-            .fs_map
-            .read()
-            .dir_record_map
-            .range(all_keys_begin..all_keys_end)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect::<Vec<_>>();
-
-        Ok(res)
-    }
-
     fn read_device(&self, offset: usize, buf: &mut [u8]) -> Result<(), DataError> {
         self.read_source(offset, buf, false)
     }
@@ -1112,36 +1085,27 @@ impl INode for AppleFileSystemInode {
     }
 
     fn get_entry(&self, id: usize) -> rcore_fs::vfs::Result<String> {
-        let values = self.get_all().map_err(|_| FsError::NotDir)?;
-        let name = values
-            .into_iter()
-            .find(|(k, v)| v.file_id == id as u64)
-            .ok_or(FsError::InvalidParam)?
-            .0
-            .name;
-
-        let name = CStr::from_bytes_until_nul(&name)
-            .unwrap_or_default()
-            .to_str()
-            .unwrap_or_default()
-            .to_string();
-
-        Ok(name)
+        if self.kind != DrecFlags::DT_DIR {
+            return Err(FsError::NotDir);
+        }
+        let map = self.volumn.fs_map.read();
+        let mut entries = map.in_directory(self.id);
+        entries
+            .find(|(ino, _)| *ino == id)
+            .map(|(_, name)| name.to_string())
+            .ok_or(FsError::InvalidParam)
     }
 
     fn list(&self) -> rcore_fs::vfs::Result<Vec<(usize, String)>> {
-        Ok(self
-            .get_all()
-            .map_err(|_| FsError::NotDir)?
-            .iter()
-            .map(|(k, v)| {
-                let name = CStr::from_bytes_until_nul(&k.name)
-                    .unwrap_or_default()
-                    .to_str()
-                    .unwrap_or_default()
-                    .to_string();
-                (v.file_id as usize, name)
-            })
+        if self.kind != DrecFlags::DT_DIR {
+            return Err(FsError::NotDir);
+        }
+        let map = self.volumn.fs_map.read();
+        // Keep the open-time snapshot compact. Do not clone the packed
+        // keys or extended fields just to enumerate a directory.
+        Ok(map
+            .in_directory(self.id)
+            .map(|(id, name)| (id, name.to_string()))
             .collect())
     }
 

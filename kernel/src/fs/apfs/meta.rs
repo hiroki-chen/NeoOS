@@ -3,6 +3,7 @@
 use core::{any::Any, cmp::Ordering, ffi::CStr, fmt::Debug, panic};
 
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
     string::{String, ToString},
     sync::Arc,
@@ -121,33 +122,73 @@ pub const S_IFSOCK: u16 = 0o140000;
 pub const S_IFWHT: u16 = 0o160000;
 
 // Xfields constants.
-pub const DEFAULT_XF_LEN: usize = 1024;
+const MAX_XF_LEN: usize = 1024;
 pub const INO_EXT_TYPE_NAME: u8 = 4;
 pub const INO_EXT_TYPE_DSTREAM: u8 = 8;
 
 pub const CASTAGNOLI: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
 
-pub trait XFieldsInterepretable: Clone + Debug {
-    /// Gets the raw byte array of the xfields.
-    fn get_xfields(&self) -> &[u8];
+/// Only the prefix is a packed disk structure. Keeping a 1 KiB scratch
+/// array in each live inode forced every unlink to free a 2 KiB buddy
+/// block. Most directory records have no extended fields at all.
+#[derive(Clone, Debug)]
+pub struct XfieldRecord<T> {
+    prefix: T,
+    xfields: Box<[u8]>,
+}
 
-    /// Interpret the xfields.
-    fn interpret_xfields(&self, ty: u8) -> KResult<Vec<Vec<u8>>> {
-        let bytes = self.get_xfields();
+impl<T> core::ops::Deref for XfieldRecord<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.prefix
+    }
+}
+
+impl<T> core::ops::DerefMut for XfieldRecord<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.prefix
+    }
+}
+
+impl<T> XfieldRecord<T> {
+    /// As for record(), T must be an integer-only disk prefix.
+    unsafe fn from_record(bytes: &[u8]) -> KResult<Self> {
+        let (prefix, tail) = bytes
+            .split_at_checked(size_of::<T>())
+            .ok_or(Errno::EINVAL)?;
+        if tail.len() > MAX_XF_LEN {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Self {
+            prefix: record(prefix)?,
+            xfields: tail.into(),
+        })
+    }
+
+    /// Borrow the first matching field but check the bounds of every
+    /// header and payload against the actual record length.
+    fn xfield(&self, ty: u8) -> KResult<&[u8]> {
+        let bytes = &self.xfields;
+        if bytes.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        if bytes.len() < DWORD_LEN {
+            return Err(Errno::EINVAL);
+        }
         let count = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
         let mut offset = DWORD_LEN + count * DWORD_LEN;
         let headers = bytes.get(DWORD_LEN..offset).ok_or(Errno::EINVAL)?;
-        let mut xfields = Vec::new();
+        let mut found = None;
         for header in headers.chunks_exact(DWORD_LEN) {
             let size = u16::from_le_bytes([header[2], header[3]]) as usize;
             let data = bytes.get(offset..offset + size).ok_or(Errno::EINVAL)?;
-            if header[0] == ty {
-                xfields.push(data.to_vec());
+            if header[0] == ty && found.is_none() {
+                found = Some(data);
             }
             offset += (size + QWORD_LEN - 1) & !(QWORD_LEN - 1);
         }
 
-        Ok(xfields)
+        found.ok_or(Errno::ENOENT)
     }
 }
 
@@ -802,24 +843,26 @@ impl core::fmt::Debug for JDrecHashedKey {
     }
 }
 
-/// The value half of a directory entry record.
+pub type JDrecVal = XfieldRecord<JDrecPrefix>;
+
+/// The fixed part of j_drec_val_t.
 #[derive(Debug, Clone)]
 #[repr(C, packed)]
-pub struct JDrecVal {
+pub struct JDrecPrefix {
     pub file_id: u64,
     pub date_added: u64,
     pub flags: u16,
-    /// Directory entries (j_drec_val_t) and inodes (j_inode_val_t) use this data type to store their extended fields.
-    pub xfields: [u8; DEFAULT_XF_LEN],
 }
 
 impl JDrecVal {
     pub fn new(id: u64, date_added: u64, flags: u16) -> Self {
         Self {
-            file_id: id,
-            date_added,
-            flags,
-            xfields: [0u8; DEFAULT_XF_LEN],
+            prefix: JDrecPrefix {
+                file_id: id,
+                date_added,
+                flags,
+            },
+            xfields: Box::default(),
         }
     }
 }
@@ -945,14 +988,11 @@ impl PartialOrd for JDrecHashedKey {
 
 impl Ord for JDrecHashedKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        match self.hdr.cmp(&other.hdr) {
-            Ordering::Equal => {
-                let self_name = CStr::from_bytes_until_nul(&self.name).unwrap_or_default();
-                let other_name = CStr::from_bytes_until_nul(&other.name).unwrap_or_default();
-                self_name.cmp(other_name)
-            }
-            res => res,
-        }
+        // Both new() and from_record() zero-fill the unused tail. A byte
+        // comparison preserves name order without two scans for the NUL.
+        self.hdr
+            .cmp(&other.hdr)
+            .then_with(|| self.name.cmp(&other.name))
     }
 }
 
@@ -1124,8 +1164,8 @@ impl BTreeKey for u64 {
 }
 
 impl BTreeValue for ObjectMapValue {}
-impl BTreeValue for JInodeVal {}
-impl BTreeValue for JDrecVal {}
+impl BTreeValue for JInodePrefix {}
+impl BTreeValue for JDrecPrefix {}
 impl BTreeValue for JPhysExtVal {}
 impl BTreeValue for JFileExtentVal {}
 impl BTreeValue for JDirStatVal {}
@@ -1147,10 +1187,12 @@ pub struct Xfields {
     pub x_size: u16,
 }
 
-/// The value half of an inode record.
+pub type JInodeVal = XfieldRecord<JInodePrefix>;
+
+/// The fixed part of j_inode_val_t.
 #[derive(Debug, Clone)]
 #[repr(C, packed)]
-pub struct JInodeVal {
+pub struct JInodePrefix {
     pub parent_id: u64,
     pub private_id: u64,
     pub create_time: u64,
@@ -1169,10 +1211,6 @@ pub struct JInodeVal {
     _pad1: u16,
     // Perhaps we won't use it at all because we do not want to do compression for the time being.
     pub uncompressed_size: u64,
-    /// Directory entries (j_drec_val_t) and inodes (j_inode_val_t) use this data type to store their extended
-    /// fields. Because a dynamic slice cannot be clone-d, we fix a maximum length of the xfields to overcome
-    /// this limit. For the time being, we only need to access the j_dstream_t type.
-    pub xfields: [u8; DEFAULT_XF_LEN],
 }
 
 impl JInodeVal {
@@ -1186,44 +1224,31 @@ impl JInodeVal {
         mode: u16,
     ) -> Self {
         Self {
-            parent_id,
-            private_id,
-            mod_time: time,
-            change_time: time,
-            access_time: time,
-            create_time: time,
-            nchildren_or_link: 0,
-            internal_flags: 0,
-            default_protection_class: 0,
-            write_generation_counter: 0,
-            bsd_flags: 0,
-            owner,
-            group,
-            mode,
-            _pad1: 0,
-            uncompressed_size: 0,
-            xfields: [0u8; DEFAULT_XF_LEN],
+            prefix: JInodePrefix {
+                parent_id,
+                private_id,
+                mod_time: time,
+                change_time: time,
+                access_time: time,
+                create_time: time,
+                nchildren_or_link: 0,
+                internal_flags: 0,
+                default_protection_class: 0,
+                write_generation_counter: 0,
+                bsd_flags: 0,
+                owner,
+                group,
+                mode,
+                _pad1: 0,
+                uncompressed_size: 0,
+            },
+            xfields: Box::default(),
         }
     }
-}
 
-impl XFieldsInterepretable for JInodeVal {
-    fn get_xfields(&self) -> &[u8] {
-        &self.xfields
-    }
-}
-
-impl XFieldsInterepretable for JDrecVal {
-    fn get_xfields(&self) -> &[u8] {
-        &self.xfields
-    }
-}
-
-impl JInodeVal {
     /// Read the data stream metadata containing the logical file length.
     pub fn get_dstream(&self) -> KResult<JDstream> {
-        let fields = self.interpret_xfields(INO_EXT_TYPE_DSTREAM)?;
-        let data = fields.first().ok_or(Errno::ENOENT)?;
+        let data = self.xfield(INO_EXT_TYPE_DSTREAM)?;
         if data.len() < core::mem::size_of::<JDstream>() {
             return Err(Errno::EINVAL);
         }
@@ -1234,10 +1259,7 @@ impl JInodeVal {
 
     /// Get the name of the inode from the xfields.
     pub fn get_name(&self) -> KResult<String> {
-        let name = self
-            .interpret_xfields(INO_EXT_TYPE_NAME)
-            .unwrap_or_default();
-        let name = name.first().ok_or(Errno::ENOENT)?;
+        let name = self.xfield(INO_EXT_TYPE_NAME)?;
 
         Ok(core::ffi::CStr::from_bytes_until_nul(name)
             .unwrap_or_default()
@@ -1537,16 +1559,12 @@ pub struct SpacemanPhysical {
     pub sm_datazone: SpacemanAllocationZoneInfoPhys,
 }
 
-/// Copy the fixed prefix and the available bytes of a variable length record.
-/// The caller must only use integer records with all bit patterns valid.
-unsafe fn record<T>(bytes: &[u8], variable_tail: usize) -> KResult<T> {
-    let size = core::mem::size_of::<T>();
-    if bytes.len() < size - variable_tail || bytes.len() > size {
+/// The caller must only use fixed-size integer records with all bit patterns valid.
+unsafe fn record<T>(bytes: &[u8]) -> KResult<T> {
+    if bytes.len() != size_of::<T>() {
         return Err(Errno::EINVAL);
     }
-    let mut result = core::mem::MaybeUninit::<T>::zeroed();
-    core::ptr::copy_nonoverlapping(bytes.as_ptr(), result.as_mut_ptr().cast(), bytes.len());
-    Ok(result.assume_init())
+    Ok(bytes.as_ptr().cast::<T>().read_unaligned())
 }
 
 impl BTreeNodePhysical {
@@ -1629,8 +1647,8 @@ impl BTreeNodePhysical {
 
         let mut omap = ObjectMap::new();
         self.level_traverse(device, None, |key, val| unsafe {
-            let key_obj = record::<ObjectMapKey>(key, 0)?;
-            let val_obj = record::<ObjectMapValue>(val, 0)?;
+            let key_obj = record::<ObjectMapKey>(key)?;
+            let val_obj = record::<ObjectMapValue>(val)?;
             omap.insert(key_obj, val_obj);
             Ok(())
         })?;
@@ -1662,9 +1680,9 @@ impl BTreeNodePhysical {
         for bytes in table.chunks_exact(entry_size).take(count) {
             let entry = unsafe {
                 if fixed {
-                    TocEntry::Off(record(bytes, 0)?)
+                    TocEntry::Off(record(bytes)?)
                 } else {
-                    TocEntry::Loc(record(bytes, 0)?)
+                    TocEntry::Loc(record(bytes)?)
                 }
             };
             toc.push(entry);
@@ -1729,7 +1747,7 @@ impl BTreeNodePhysical {
             let (prefix, tail) = key
                 .split_at_checked(core::mem::size_of::<JKey>())
                 .ok_or(Errno::EINVAL)?;
-            let header = record::<JKey>(prefix, 0)?;
+            let header = record::<JKey>(prefix)?;
             match header.get_type() {
                 APFS_TYPE_XATTR
                     if key.get(10..) == Some(SYMLINK_XATTR)
@@ -1757,24 +1775,22 @@ impl BTreeNodePhysical {
                 }
                 APFS_TYPE_DIR_REC => {
                     let key = JDrecHashedKey::from_record(header, tail, volume)?;
-                    let value = record::<JDrecVal>(val, DEFAULT_XF_LEN)?;
+                    let value = JDrecVal::from_record(val)?;
                     fs_map.dir_record_map.insert(key, value);
                 }
                 APFS_TYPE_INODE => {
-                    let key = record::<JInodeKey>(key, 0)?;
-                    let value = record::<JInodeVal>(val, DEFAULT_XF_LEN)?;
+                    let key = record::<JInodeKey>(key)?;
+                    let value = JInodeVal::from_record(val)?;
                     fs_map.inode_map.insert(key, Arc::new(RwLock::new(value)));
                 }
                 APFS_TYPE_EXTENT => {
-                    fs_map.phys_ext_map.insert(record(key, 0)?, record(val, 0)?);
+                    fs_map.phys_ext_map.insert(record(key)?, record(val)?);
                 }
                 APFS_TYPE_FILE_EXTENT => {
-                    fs_map
-                        .file_extent_map
-                        .insert(record(key, 0)?, record(val, 0)?);
+                    fs_map.file_extent_map.insert(record(key)?, record(val)?);
                 }
                 APFS_TYPE_DIR_STATS => {
-                    fs_map.dir_stat_map.insert(record(key, 0)?, record(val, 0)?);
+                    fs_map.dir_stat_map.insert(record(key)?, record(val)?);
                 }
                 APFS_TYPE_DSTREAM_ID | APFS_TYPE_SIBLING_LINK | APFS_TYPE_SIBLING_MAP => (),
                 _ => fs_map.unsupported_records = true,
@@ -1952,4 +1968,43 @@ pub fn get_timestamp(time: Timespec) -> rcore_fs::vfs::Result<u64> {
     i64::try_from(nanos)
         .map(|n| n as u64)
         .map_err(|_| rcore_fs::vfs::FsError::InvalidParam)
+}
+
+#[cfg(test)]
+mod xfield_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_values_keep_only_the_record_tail() {
+        assert_eq!(size_of::<JInodePrefix>(), 92);
+        assert_eq!(size_of::<JDrecPrefix>(), 18);
+        // Keep the hot records small even when MAX_XF_LEN grows.
+        assert!(size_of::<JInodeVal>() <= 128);
+        assert!(size_of::<JDrecVal>() <= 40);
+        let empty = unsafe { JInodeVal::from_record(&[0; 92]) }.unwrap();
+        assert!(empty.xfields.is_empty());
+        assert!(matches!(empty.get_dstream(), Err(Errno::ENOENT)));
+        assert!(unsafe { JDrecVal::from_record(&[0; 17]) }.is_err());
+        assert!(unsafe { JDrecVal::from_record(&[0; 18 + MAX_XF_LEN + 1]) }.is_err());
+    }
+
+    #[test]
+    fn xfields_respect_alignment_and_do_not_zero_pad_a_truncated_stream() {
+        let mut bytes = alloc::vec![0; 92];
+        bytes.extend([2, 0, 48, 0]);
+        bytes.extend([INO_EXT_TYPE_NAME, 0, 2, 0]);
+        bytes.extend([INO_EXT_TYPE_DSTREAM, 0, 40, 0]);
+        bytes.extend(*b"f\0\0\0\0\0\0\0");
+        bytes.extend(1234u64.to_le_bytes());
+        bytes.extend([0; 32]);
+        let inode = unsafe { JInodeVal::from_record(&bytes) }.unwrap();
+        assert_eq!(inode.get_name().unwrap(), "f");
+        let size = inode.get_dstream().unwrap().size;
+        assert_eq!(size, 1234);
+
+        bytes.pop();
+        let truncated = unsafe { JInodeVal::from_record(&bytes) }.unwrap();
+        assert!(matches!(truncated.get_dstream(), Err(Errno::EINVAL)));
+        assert!(matches!(truncated.get_name(), Err(Errno::EINVAL)));
+    }
 }

@@ -429,6 +429,55 @@ fn oversized_catalog_replays_after_interrupted_publication_and_releases_space() 
 
 #[test]
 #[ignore = "requires a fresh 128 or 400 MiB Linux mkapfs image named untitled"]
+fn bulk_unlink_from_directory_snapshot_survives_replay_and_checkpoint() {
+    let disk = Disk::new();
+    let root = disk.mount(true).root_inode();
+    let dir = root.create("batch", FileType::Dir, 0o755).unwrap();
+    let other = root.create("other", FileType::Dir, 0o755).unwrap();
+    // Make directory order differ from inode order.
+    for i in 0..512 {
+        let name = format!("file{:03}", (i * 37) % 512);
+        let file = dir.create(&name, FileType::File, 0o644).unwrap();
+        file.write_at(0, name.as_bytes()).unwrap();
+    }
+    other.link("keep", &dir.find("file123").unwrap()).unwrap();
+    root.fs().sync().unwrap();
+
+    let root = disk.mount(true).root_inode();
+    let dir = root.find("batch").unwrap();
+    let entries = dir.list().unwrap();
+    assert_eq!(entries.len(), 514);
+    assert_eq!(entries[0].1, ".");
+    assert_eq!(entries[1].1, "..");
+    for (i, (ino, name)) in entries.into_iter().skip(2).enumerate() {
+        assert_eq!(name, format!("file{i:03}"));
+        if i == 123 {
+            assert_eq!(dir.get_entry(ino).unwrap(), name);
+            assert_eq!(
+                ino,
+                root.lookup("other/keep").unwrap().metadata().unwrap().inode
+            );
+        }
+        dir.unlink(&name).unwrap();
+    }
+    assert_eq!(dir.list().unwrap().len(), 2);
+    root.unlink("batch").unwrap();
+    root.sync_all().unwrap();
+
+    for replay in [true, false] {
+        let root = disk.mount(replay).root_inode();
+        assert!(matches!(root.find("batch"), Err(FsError::EntryNotFound)));
+        let keep = root.lookup("other/keep").unwrap();
+        assert_eq!(contents(&keep), b"file123");
+        assert_eq!(keep.metadata().unwrap().nlinks, 1);
+        if replay {
+            root.fs().sync().unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a fresh 128 or 400 MiB Linux mkapfs image named untitled"]
 fn repeated_lookup_observes_directory_moves_and_name_reuse() {
     let disk = Disk::new();
     let root = disk.mount(true).root_inode();
