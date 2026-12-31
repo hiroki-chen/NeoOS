@@ -94,9 +94,10 @@ static void run(void) {
     CHECK(!pthread_create(&worker, NULL, reader, NULL));
     while (!reader_tid) usleep(1000);
     // A late loader error must leave the peer and CLOEXEC descriptors intact.
-    char path[] = "/tmp/bad-elf-XXXXXX";
+    char path[] = "bad-elf-XXXXXX";
     int fd = mkstemp(path);
-    CHECK(fd >= 0 && write(fd, "\177ELF", 4) == 4 && !fchmod(fd, 0755) && !close(fd));
+    CHECK(fd >= 0);
+    CHECK(write(fd, "\177ELF", 4) == 4 && !fchmod(fd, 0755) && !close(fd));
     CHECK(execl(path, path, (char *)NULL) == -1 && errno == ENOEXEC);
     CHECK(!unlink(path) && write(pipefd[1], "x", 1) == 1 && !pthread_join(worker, NULL));
     reader_tid = 0;
