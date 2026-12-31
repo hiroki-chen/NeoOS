@@ -8,12 +8,13 @@
 //! * Notify a processor of work that cannot be done on all processors due to, e.g.,
 //! * asymmetric access to I/O channels[1] special features on some processors
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use num_enum::TryFromPrimitive;
 
 use crate::arch::{
     acpi::AP_STARTUP,
     apic::{ApicType, LOCAL_APIC},
-    cpu::{cpu_id, CPUS},
+    cpu::cpu_id,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, TryFromPrimitive)]
@@ -23,7 +24,7 @@ pub enum IpiType {
     TlbFlush = 0x40,
     /// Indicates that the target CPU(s) should be woken up.
     WakeUp = 0x41,
-    /// The SCHED IPI used to notify the target core that it needs to migrate its runqueue.
+    /// The bootstrap CPU's periodic user time-slice interrupt.
     Sched = 0x42,
     /// Other Ipi types. This carries a callback for the target CPU to be exeucted.
     Others = 0x43,
@@ -76,15 +77,17 @@ pub fn send_startup_ipi(dst: u64) {
     lapic.set_icr(icr);
 }
 
-/// The timer broadcasts a wakeup without a callback or completion counter.
-/// Keep this path independent of the kernel heap.
-pub fn wake_other_cpus() {
-    let this_cpu = cpu_id();
+/// Deliver the timer only to active APs. The APIC map is fixed by the
+/// time all APs have booted. No work queues or allocations in this path.
+pub fn preempt_cpus(active: &[AtomicU64]) {
     let lock = LOCAL_APIC.read();
-    let lapic = lock.get(&this_cpu).unwrap();
-    for cpu in CPUS.iter().filter_map(|slot| slot.get()) {
-        if cpu.cpu_id != this_cpu {
-            lapic.send_ipi(cpu.cpu_id as _, IpiType::WakeUp as _);
+    let lapic = lock.get(&cpu_id()).unwrap();
+    for (index, word) in active.iter().enumerate() {
+        let mut mask = word.load(Ordering::Relaxed);
+        while mask != 0 {
+            let cpu = 64 * index + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            lapic.send_ipi(cpu as u8, IpiType::Sched as u8);
         }
     }
 }

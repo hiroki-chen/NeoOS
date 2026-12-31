@@ -28,8 +28,9 @@ class KernelTest(unittest.TestCase):
             ktest.receive(io.BytesIO(ktest.MAGIC + struct.pack(">I", 5) + b"x"), ktest.REQUEST)
 
     def test_disposable_image(self):
-        def inspect(directory, marker, timeout):
+        def inspect(directory, marker, timeout, cpus):
             self.assertEqual(timeout, 42)
+            self.assertEqual(cpus, 64)
             dest = directory / "esp/efi/boot"
             self.assertEqual((dest / "kernel.img").read_bytes(), b"\x7fELFkernel")
             self.assertEqual(
@@ -52,7 +53,7 @@ class KernelTest(unittest.TestCase):
         config = b'first_proc = "/init"\nargs = ""\n'
         parts = [b"MZ", b"\x7fELFkernel", config, b"\x7fELFbox", b"/probe", b"probe"]
         with patch.object(ktest.subprocess, "run"), patch.object(ktest, "qemu", inspect):
-            directory = ktest.boot(parts, 42)
+            directory = ktest.boot(parts, 42, cpus=64)
             self.assertFalse(directory.exists())
             with self.assertRaises(ValueError):
                 ktest.boot(parts[:2] + [config + config] + parts[3:], 42)

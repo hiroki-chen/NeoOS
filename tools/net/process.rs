@@ -4,6 +4,7 @@ pub mod capabilities {
     pub const NET_ADMIN: u64 = 1 << 12;
 }
 pub mod thread {
+    pub fn pipe_wait() {}
     use crate::{error::KResult, net::NetNamespace};
     use spin::Mutex;
     pub struct Ids {

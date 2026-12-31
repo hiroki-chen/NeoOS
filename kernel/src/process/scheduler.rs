@@ -1,8 +1,4 @@
-//! A scheduler is a part of the operating system kernel that manages the allocation of CPU time to various processes and
-//! threads. The scheduler ensures that each process and thread receives a fair share of the CPU time, and also determines
-//! the order in which processes and threads are executed.
-//!
-//! For our simple kernel, we choose to design the most popular scheduling algorithm (Round-Robin) and Priority-based one.
+//! Per-CPU execution queues with round-robin user time slices and a FIFO fallback.
 
 use core::{
     future::Future,
@@ -24,12 +20,10 @@ use woke::{waker_ref, Woke};
 use crate::{
     arch::{
         cpu::{cpu_id, BSP_ID, CPU_NUM, MAX_CPU_NUM},
-        interrupt::ipi::wake_cpu,
+        interrupt::ipi::{preempt_cpus, wake_cpu},
     },
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
-
-type RRTask = (Task, TaskInfo);
 
 // Running and ready tasks both count. State transitions are serialized by
 // the task's lock so repeated wakes only contribute once.
@@ -88,11 +82,11 @@ pub fn runnable() -> u64 {
 
 lazy_static! {
     static ref WAITERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
-    pub static ref FIFO_SCHEDULER: Scheduler = Scheduler::new(Box::new(Fifo::new()));
-
-    // TODO: Choose time quantum?
-    pub static ref RR_SCHEDULER: Scheduler = Scheduler::new(Box::new(RoundRobin::new(100)));
-
+    pub static ref SCHEDULER: Scheduler = if cfg!(feature = "fifo_scheduler") {
+        Scheduler::new(Box::new(Fifo::new()))
+    } else {
+        Scheduler::new(Box::new(RoundRobin::new(1)))
+    };
 }
 
 /// Wake outside the interrupt handler, after devices have been serviced.
@@ -137,13 +131,30 @@ pub struct Task {
 // an exec can change its target CPU before returning Pending.
 enum TaskState {
     Queued,
-    Running,
+    Running(u64),
+    PipeRead,
     Notified,
-    Sleeping { queue: Weak<RunQueue>, slot: usize },
+    Sleeping {
+        queue: Weak<RunQueue>,
+        slot: usize,
+        peers: Option<Weak<[Arc<RunQueue>]>>,
+    },
     Complete,
 }
 
 impl Task {
+    /// Only a short poll ending in a blocking pipe read may follow a
+    /// handoff. Leave compute-heavy stages on their own CPUs.
+    pub(super) fn pipe_wait(&self) {
+        let mut state = self.state.lock();
+        if let TaskState::Running(start) = *state {
+            let elapsed = crate::arch::cpu::tsc().wrapping_sub(start);
+            if crate::arch::cpu::tsc_duration(elapsed).as_micros() < 40 {
+                *state = TaskState::PipeRead;
+            }
+        }
+    }
+
     /// The thread is retired and cannot resume in userspace. The future
     /// lock joins a poll still finishing on a remote CPU. Release it
     /// before dropping pending syscalls, which may take process locks.
@@ -156,21 +167,23 @@ impl Task {
     fn set_waiting(&self) {
         let mut state = self.state.lock();
         match &*state {
-            TaskState::Sleeping { queue, slot } => {
+            TaskState::Sleeping { queue, slot, peers } => {
                 let Some(queue) = queue.upgrade() else { return };
                 let slot = *slot;
+                // A claim can clear IDLE before a CPU actually wakes. Treat
+                // that as a reason to keep the existing placement.
+                let peers = peers
+                    .as_ref()
+                    .filter(|_| IDLE[queue.cpu].load(Ordering::Acquire))
+                    .and_then(Weak::upgrade);
                 // Claim the slot exactly once. The queue retains the strong
                 // reference even when no event source kept a Waker.
                 *state = TaskState::Queued;
                 RUNNABLE.fetch_add(1, Ordering::Relaxed);
                 drop(state);
-                queue.publish(|q, remote| {
-                    let task = q.sleepers.remove(slot);
-                    q.ready.push_back(task);
-                    q.expect_handoff |= remote;
-                });
+                queue.wake(slot, peers.as_deref());
             }
-            TaskState::Running => *state = TaskState::Notified,
+            TaskState::Running(_) | TaskState::PipeRead => *state = TaskState::Notified,
             TaskState::Notified | TaskState::Queued | TaskState::Complete => {}
         }
     }
@@ -206,6 +219,12 @@ impl TaskInfo {
 
 /// The scheduling algorithm trait.
 pub trait SchedAlgorithm: Send + Sync {
+    /// Round-robin slice in bootstrap CPU timer ticks, or legacy FIFO timing.
+    fn quantum(&self) -> Option<usize> {
+        None
+    }
+    /// Called by an outgoing user thread before it yields its time slice.
+    fn balance(&self, _target: &AtomicUsize) {}
     /// Given a task list, decide which one should be executed; is there is no task, the scheduler needs to idle.
     fn schedule(&self) -> Option<Arc<Task>>;
     /// Pops out the first runnable process.
@@ -222,13 +241,12 @@ pub trait SchedAlgorithm: Send + Sync {
     fn init(&self);
 }
 
-/// The round robin scheduling algorithm, a widely used algorithm in traditional OS. This algorithm is a real-time
-/// algorithm as it responds to an event within a specific time limit.
+/// Rotation uses the same enqueue, sleep and wake transitions as FIFO.
+/// A time-slice interrupt also rotates a user task that never blocks.
 pub struct RoundRobin {
-    /// The task list.
-    task_list: Mutex<VecDeque<Arc<RRTask>>>,
-    ready_queue: Mutex<VecDeque<Arc<RRTask>>>,
-    time_quantum: u64,
+    fifo: Fifo,
+    time_quantum: usize,
+    next_cpu: AtomicUsize,
 }
 
 // A remote enqueue can race with a local dequeue. Keep adjacent CPUs'
@@ -245,14 +263,69 @@ struct QueueState {
     ready: VecDeque<Arc<Task>>,
     sleepers: slab::Slab<Arc<Task>>,
     kick_pending: bool,
-    expect_handoff: bool,
+    last_sender: Option<usize>,
+    poll_budget: usize,
 }
 
+const REPLY_SPINS: usize = 1024;
+// A halted vCPU can take several ordinary polling windows to resume.
+// Allow a single longer window only after forwarding a short pipe wake
+// to a halted CPU with no polling peer to take it.
+const COLD_REPLY_SPINS: usize = 6 * REPLY_SPINS;
+
 impl RunQueue {
-    fn publish(&self, enqueue: impl FnOnce(&mut QueueState, bool)) {
-        let remote = self.cpu != cpu_id();
+    /// In a serial chain A -> B -> C, A may already be waiting for a
+    /// reply when B wakes C. Prefer that polling CPU over waking a halted
+    /// CPU. Never wait for a second queue lock while holding the first.
+    fn wake(&self, slot: usize, peers: Option<&[Arc<RunQueue>]>) {
+        let sender = cpu_id();
+        let candidate = peers.and_then(|queues| {
+            let mut src = queues.get(sender)?.inner.try_lock()?;
+            let cpu = src.last_sender?;
+            if sender == self.cpu || cpu == sender || !src.ready.is_empty() {
+                return None;
+            }
+            let previous = queues.get(cpu)?;
+            if cpu != self.cpu && previous.polling.load(Ordering::Relaxed) {
+                Some(previous)
+            } else {
+                src.poll_budget = COLD_REPLY_SPINS;
+                None
+            }
+        });
+        if let Some(peer) = candidate {
+            // The Sleeping -> Queued transition gives us sole ownership
+            // of this slot. A timeout in between must fall back to home.
+            let task = self.inner.lock().sleepers.remove(slot);
+            if let Some(mut dest) = peer.inner.try_lock() {
+                if peer.polling.load(Ordering::Relaxed) && dest.ready.is_empty() {
+                    task.cpu.store(peer.cpu, Ordering::Release);
+                    dest.ready.push_back(task);
+                    dest.last_sender = Some(sender);
+                    dest.poll_budget = REPLY_SPINS;
+                    peer.polling.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+            self.publish(sender, true, |q| q.ready.push_back(task));
+        } else {
+            self.publish(sender, true, |q| {
+                let task = q.sleepers.remove(slot);
+                q.ready.push_back(task);
+            });
+        }
+    }
+
+    fn publish(&self, sender: usize, wake: bool, enqueue: impl FnOnce(&mut QueueState)) {
+        let remote = self.cpu != sender;
         let mut q = self.inner.lock();
-        enqueue(&mut q, remote);
+        enqueue(&mut q);
+        q.last_sender = (wake && remote && q.ready.len() == 1).then_some(sender);
+        // Preserve a remote wake's polling opportunity across local
+        // handoffs, even though those invalidate the placement hint.
+        if wake && remote {
+            q.poll_budget = REPLY_SPINS;
+        }
         // A busy CPU may need preemption even with a local backlog.
         // Coalesce only until its next dequeue, under the same lock as
         // the final empty check before STI + HLT. IDLE is a placement
@@ -273,14 +346,17 @@ impl RunQueue {
         // A peer just woke a sleeper here. Give a short pipe/futex reply
         // one chance to arrive before halting an AP. Do not spin on timer
         // wakeups or delay the boot CPU's device service.
-        if q.ready.is_empty()
-            && core::mem::take(&mut q.expect_handoff)
-            && self.cpu != BSP_ID.get().copied().unwrap_or(0) as usize
-            && runnable() != 0
+        let budget = if q.ready.is_empty() {
+            q.last_sender = None;
+            core::mem::take(&mut q.poll_budget)
+        } else {
+            0
+        };
+        if budget != 0 && self.cpu != BSP_ID.get().copied().unwrap_or(0) as usize && runnable() != 0
         {
             self.polling.store(true, Ordering::Relaxed);
             drop(q);
-            for _ in 0..1024 {
+            for _ in 0..budget {
                 if !self.polling.load(Ordering::Relaxed) {
                     break;
                 }
@@ -299,7 +375,7 @@ impl RunQueue {
 /// The CPU set is fixed before the first task is spawned. Publish the
 /// index once so scheduling never modifies a shared reader counter.
 pub struct Fifo {
-    queues: Once<Box<[Arc<RunQueue>]>>,
+    queues: Once<Arc<[Arc<RunQueue>]>>,
 }
 
 impl Fifo {
@@ -318,7 +394,7 @@ impl SchedAlgorithm for Fifo {
     fn add_task(&self, task: Arc<Task>, task_info: Option<TaskInfo>) {
         let cpu = task.cpu.load(Ordering::Acquire);
         let queue = self.queue(cpu).expect("invalid target CPU");
-        queue.publish(|q, _| {
+        queue.publish(cpu_id(), false, |q| {
             if task_info.is_some_and(|info| info.urgent) {
                 q.ready.push_front(task);
             } else {
@@ -334,7 +410,10 @@ impl SchedAlgorithm for Fifo {
             drop(state);
             self.add_task(task, None);
         } else {
-            debug_assert!(matches!(*state, TaskState::Running));
+            debug_assert!(matches!(
+                *state,
+                TaskState::Running(_) | TaskState::PipeRead
+            ));
             let cpu = task.cpu.load(Ordering::Acquire);
             let queue = self.queue(cpu).expect("invalid target CPU");
             // Lock order is task then queue. Dequeue must drop the queue
@@ -343,6 +422,8 @@ impl SchedAlgorithm for Fifo {
             *state = TaskState::Sleeping {
                 queue: Arc::downgrade(queue),
                 slot,
+                peers: matches!(*state, TaskState::PipeRead)
+                    .then(|| Arc::downgrade(self.queues.get().unwrap())),
             };
             RUNNABLE.fetch_sub(1, Ordering::Relaxed);
         }
@@ -381,20 +462,45 @@ impl SchedAlgorithm for Fifo {
 }
 
 impl SchedAlgorithm for RoundRobin {
+    fn quantum(&self) -> Option<usize> {
+        Some(self.time_quantum)
+    }
+
+    fn balance(&self, target: &AtomicUsize) {
+        let here = cpu_id();
+        // Keep explicit CPU changes (e.g. exec). Only move the outgoing
+        // thread if another local task is already ready to take its place.
+        if target.load(Ordering::Acquire) != here || self.fifo.is_empty() {
+            return;
+        }
+        let count = self.fifo.queues.get().unwrap().len();
+        let probes = count.min(4);
+        let start = self.next_cpu.fetch_add(probes, Ordering::Relaxed);
+        for offset in 0..probes {
+            let cpu = start.wrapping_add(offset) % count;
+            if cpu != here && try_claim(cpu) {
+                // The task is still exclusively owned by its poller. Only
+                // pending() can publish it after restoring the previous CR3.
+                target.store(cpu, Ordering::Release);
+                break;
+            }
+        }
+    }
+
     fn pending(&self, task: Arc<Task>) {
-        unimplemented!()
+        self.fifo.pending(task);
     }
 
     fn schedule(&self) -> Option<Arc<Task>> {
-        unimplemented!()
+        self.fifo.schedule()
     }
 
     fn add_task(&self, task: Arc<Task>, task_info: Option<TaskInfo>) {
-        unimplemented!()
+        self.fifo.add_task(task, task_info);
     }
 
     fn first_ready(&self) -> Option<(Arc<Task>, Option<TaskInfo>)> {
-        unimplemented!()
+        self.fifo.first_ready()
     }
 
     fn ty(&self) -> ScheduleType {
@@ -402,36 +508,38 @@ impl SchedAlgorithm for RoundRobin {
     }
 
     fn is_empty(&self) -> bool {
-        unimplemented!()
+        self.fifo.is_empty()
     }
 
     fn init(&self) {
-        unimplemented!()
+        self.fifo.init();
     }
 }
 
 impl RoundRobin {
-    pub const fn new(time_quantum: u64) -> Self {
+    pub const fn new(time_quantum: usize) -> Self {
+        assert!(time_quantum > 0);
         Self {
-            task_list: Mutex::new(VecDeque::new()),
-            ready_queue: Mutex::new(VecDeque::new()),
+            fifo: Fifo::new(),
             time_quantum,
+            next_cpu: AtomicUsize::new(0),
         }
     }
 }
 
-/// The kernel scheduler. It uses a set of policies and rules to determine how to allocate CPU time. For example, the CFS
-/// scheduler uses a concept called "fairness" to determine which process or thread should receive CPU time next. The CFS
-/// scheduler also maintains a red-black tree of all runnable processes, which allows it to quickly find the process that
-/// has been waiting the longest.
+/// Each secondary CPU owns its bit. A placement claim can consume IDLE
+/// without the CPU leaving HLT, so the timer needs a separate active set.
 pub struct Scheduler {
-    /// The scheduling algorithm trait object.
     algorithm: Box<dyn SchedAlgorithm>,
+    active: [AtomicU64; MAX_CPU_NUM.div_ceil(64)],
 }
 
 impl Scheduler {
     pub const fn new(algorithm: Box<dyn SchedAlgorithm>) -> Self {
-        Self { algorithm }
+        Self {
+            algorithm,
+            active: [const { AtomicU64::new(0) }; MAX_CPU_NUM.div_ceil(64)],
+        }
     }
 
     pub fn spawn<F>(
@@ -463,17 +571,27 @@ impl Scheduler {
         self.algorithm.add_task(task, task_info);
     }
 
+    /// Secondary CPUs register before the first user poll and after HLT.
+    pub fn online(&self, cpu: usize) {
+        self.active[cpu / 64].fetch_or(1 << (cpu % 64), Ordering::Relaxed);
+    }
+
     /// Called with local interrupts disabled. A remote enqueue either
     /// precedes this final queue check or leaves an IPI pending for STI+HLT.
     pub fn idle(&self, primary: bool) {
-        let idle = &IDLE[cpu_id()];
+        let cpu = cpu_id();
+        let idle = &IDLE[cpu];
         if !primary {
+            self.active[cpu / 64].fetch_and(!(1 << (cpu % 64)), Ordering::Relaxed);
             idle.store(true, Ordering::Release);
         }
         if self.algorithm.is_empty() {
             crate::arch::interrupt::wait();
         }
         idle.store(false, Ordering::Release);
+        if !primary {
+            self.online(cpu);
+        }
     }
 
     /// Poll one ready task. Only an empty local run queue permits HLT.
@@ -482,7 +600,7 @@ impl Scheduler {
         let Some((task, _)) = self.algorithm.first_ready() else {
             return false;
         };
-        *task.state.lock() = TaskState::Running;
+        *task.state.lock() = TaskState::Running(crate::arch::cpu::tsc());
         let result = {
             let waker = waker_ref(&task);
             let mut ctx = Context::from_waker(&waker);
@@ -501,8 +619,77 @@ impl Scheduler {
         self.algorithm.init();
     }
 
-    /// This function gets called by the timer code, with HZ frequency. We call it with interrupts disabled.
-    pub fn schedule_tick(&self) {
-        // TODO.
+    pub(super) fn balance(&self, target: &AtomicUsize) {
+        self.algorithm.balance(target);
+    }
+
+    /// Only the boot CPU supplies timer ticks. Rotate busy APs even when
+    /// running a single user thread, so pending signals can be delivered.
+    /// The IRQ path neither takes run-queue locks nor migrates tasks.
+    pub fn schedule_tick(&self, ticks: usize) -> bool {
+        let quantum = self.algorithm.quantum();
+        // FIFO keeps the original three-tick AP interval and each BSP tick.
+        let expired = ticks.is_multiple_of(quantum.unwrap_or(3));
+        if expired {
+            preempt_cpus(&self.active);
+        }
+        expired || quantum.is_none()
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_empty_still_polling_sender_accepts_the_reader() {
+        // Simulate the three queues independently of the test runner's
+        // global CPU count. CPU 0 is currently passing the token.
+        let sender = cpu_id();
+        let prior = sender + 1;
+        let home = sender + 2;
+        let queues: Vec<_> = (0..=home)
+            .map(|cpu| {
+                Arc::new(RunQueue {
+                    cpu,
+                    polling: AtomicBool::new(false),
+                    inner: Mutex::new(QueueState::default()),
+                })
+            })
+            .collect();
+        let task = || {
+            Arc::new(Task {
+                cpu: Arc::new(AtomicUsize::new(home)),
+                state: Mutex::new(TaskState::Queued),
+                future: Mutex::new(Box::pin(core::future::ready(()))),
+            })
+        };
+
+        for (polling, busy, expected) in [
+            (true, false, prior),
+            (false, false, home),
+            (true, true, home),
+        ] {
+            queues[sender].inner.lock().last_sender = Some(prior);
+            queues[prior].polling.store(polling, Ordering::Relaxed);
+            if busy {
+                queues[prior].inner.lock().ready.push_back(task());
+            }
+            let reader = task();
+            let slot = queues[home].inner.lock().sleepers.insert(reader.clone());
+            queues[home].wake(slot, Some(&queues));
+            assert_eq!(reader.cpu.load(Ordering::Acquire), expected);
+            assert!(queues[home].inner.lock().sleepers.is_empty());
+            assert!(Arc::ptr_eq(&queues[expected].pop().unwrap(), &reader));
+            if busy {
+                assert!(!Arc::ptr_eq(&queues[prior].pop().unwrap(), &reader));
+            }
+            assert!(queues
+                .iter()
+                .all(|queue| queue.inner.lock().ready.is_empty()));
+            if expected == prior {
+                assert!(!queues[prior].polling.load(Ordering::Relaxed));
+            }
+        }
     }
 }

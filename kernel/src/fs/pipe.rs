@@ -303,6 +303,10 @@ impl PipeEnd {
                         state.next_id
                     });
                     state.waiters(writer).insert(id, cx.waker().clone());
+                    if !writer && state.readers.others.is_empty() {
+                        drop(state);
+                        crate::process::thread::pipe_wait();
+                    }
                     Poll::Pending
                 }
                 Ok(n) if n > 0 => {

@@ -248,8 +248,22 @@ general idle search rotates its starting CPU between claims. When all
 CPUs are busy, new threads join the caller's queue. Use `getcpu` to see
 the current CPU. NeoOS reports a single NUMA node.
 
+The default round-robin scheduler rotates user threads on a 10 ms
+timer tick. The boot CPU sends a slice interrupt to active secondary
+CPUs, including those with just one running thread so that signals can be
+delivered. An idle secondary CPU leaves this set until it resumes. At a
+slice boundary, a thread with a ready local peer can claim an idle CPU
+from a rotating window of up to four candidates. Publication waits for
+the old poll to finish and restore the previous address space. Explicit
+CPU changes and borrowed vfork address spaces bypass that balancing step.
+Kernel futures still yield cooperatively.
+
+Build with `NEOOS_FIFO_SCHEDULER=1 cargo kbuild --release` to select the
+FIFO fallback. It retains the original one-tick boot CPU and three-tick
+secondary CPU intervals, without migration at slice boundaries.
+
 Each CPU keeps a FIFO of ready tasks and a separate slab of sleeping tasks.
-The first wake moves a sleeper to the tail of its FIFO. A wake during a
+The first wake moves a sleeper to the tail of a ready queue. A wake during a
 poll instead records a notification. If the poll returns pending, the
 scheduler queues the task on its final CPU, including after a vfork child
 changes CPU during exec. Completion discards outstanding notifications.
@@ -257,17 +271,44 @@ changes CPU during exec. Completion discards outstanding notifications.
 Remote submissions share one wakeup IPI until the next dequeue. A remote
 wake can preempt user code even if the target already has local work.
 After draining work from a remote wake, a secondary CPU can poll for a
-reply for up to 1024 spin iterations before halting if another task is
-runnable. This trades some CPU time for fewer interrupts and halt exits
-during pipe and futex handoffs.
+reply before halting if another task is runnable. It normally polls for
+up to 1024 spin iterations. Forwarding a short pipe wake to a halted CPU
+when no previous sender is polling allows one window of up to 6144
+iterations. This trades some CPU time for fewer interrupts and halt exits.
 The CPU checks the queue under its lock before and after polling. A sender
 that sees the polling flag can end the wait without sending an IPI.
 
+Both schedulers can reuse a polling CPU during a series of pipe transfers.
+If A wakes B and B wakes a reader C on a halted CPU, C can run on A's
+CPU while it waits for a reply. This applies only to a reader that blocked
+within 40 microseconds of entering its poll, with no other readers waiting
+at registration and no borrowed address space. The scheduler rechecks that
+the destination is empty and polling under its queue lock. On contention
+or timeout it queues the reader on the original CPU.
+
 Run the scheduler regression tests on the host with
-`cargo test --manifest-path tools/net/Cargo.toml --test net scheduler`.
+`cargo test --manifest-path tools/net/Cargo.toml --test net`.
 These tests simulate CPU IDs and count wakeup requests. Use the
 [disposable KVM guest](#test-a-self-hosted-kernel-from-neoos) to measure
 handoff latency with real guest interrupts.
+
+To exercise preemption in that guest, compile the following probe. It
+requires more CPU-bound workers than logical CPUs to make progress
+through eight rounds without voluntarily yielding.
+
+```sh
+gcc -O2 -static -pthread sample_programs/tests/fairness.c -o /tmp/fairness
+python3 tools/ktest.py run --program /tmp/fairness
+```
+
+To compare pipe handoff latency, run the following probe on each kernel
+with the same vCPU count. It prints each worker's initial and final CPU
+and the median and 95th percentile of round-trip time divided by ring size.
+
+```sh
+gcc -O2 -static sample_programs/tests/pipe_handoff.c -o /tmp/pipe_handoff
+python3 tools/ktest.py run --no-build --program /tmp/pipe_handoff
+```
 
 ### Install on an existing disk
 
@@ -546,7 +587,10 @@ python3 tools/ktest.py run --no-build --program test/events --script test/check.
 
 The worker uses one SSH connection and a user-private Unix socket in the
 guest. It creates a temporary EFI directory and a fresh APFS disk for
-each run. The test VM has four vCPUs, 3 GiB of RAM, no network and no
+each run. The test VM defaults to four vCPUs. Set `--cpus N` on the host's
+`serve` command to select 1 to 64 vCPUs. After rebooting the development
+guest, restart `serve` to reconnect its SSH relay.
+The test VM has 3 GiB of RAM, no network and no
 access to the development disk. Inside this VM a small PID 1 shell
 runs the test as root with `/busybox sh -eu`. Use `/busybox APPLET` for
 external commands. This tests the bootloader, kernel and test program.

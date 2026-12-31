@@ -103,9 +103,9 @@ pub async fn trap_dispatcher_user(
         }
         ipi => {
             if (IpiType::TlbFlush as u8..=IpiType::Others as u8).contains(&(ipi as u8)) {
-                // APs receive periodic wakeups from the boot CPU instead
-                // of a local scheduler tick. Give queued peers a turn.
-                *should_yield |= ipi == IpiType::WakeUp as _;
+                // Both remote submissions and the BSP's slice interrupt
+                // give local peers a turn. TLB flushes do not.
+                *should_yield |= ipi == IpiType::WakeUp as _ || ipi == IpiType::Sched as _;
                 handle_ipi(ipi as _)
             } else {
                 panic!("__trap_dispatcher(): unrecognized type {:#x?}!", ipi)
@@ -145,12 +145,11 @@ fn handle_irq(trapno: u8, user: bool, should_yield: Option<&mut bool>) -> bool {
 
     let irq = trapno - IRQ_MIN as u8;
     if irq == TIMER_INTERRUPT as u8 {
-        if user {
-            *should_yield.unwrap() = true;
-        }
         // Prevent logging when timer interrupt occurs because the previous contexts may hold
         // the lock so that the whole program hangs due to deadlock.
-        handle_timer();
+        if handle_timer() && user {
+            *should_yield.unwrap() = true;
+        }
         true
     } else {
         // Dispatch.

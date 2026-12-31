@@ -32,6 +32,7 @@ mod net;
 mod process;
 #[path = "../../kernel/src/drivers/isomorphic_drivers/provider.rs"]
 pub mod provider;
+mod rr_tests;
 #[path = "../../kernel/src/process/scheduler.rs"]
 pub mod scheduler;
 mod scheduler_tests;
@@ -171,6 +172,12 @@ mod arch {
         pub fn cpu_id() -> usize {
             CPU.get()
         }
+        pub fn tsc() -> u64 {
+            0
+        }
+        pub fn tsc_duration(cycles: u64) -> std::time::Duration {
+            std::time::Duration::from_nanos(cycles)
+        }
         pub static BSP_ID: spin::Once<u32> = spin::Once::new();
         pub static CPU_NUM: spin::Once<usize> = spin::Once::new();
     }
@@ -187,10 +194,21 @@ mod arch {
         pub unsafe fn restore(flags: usize) {
             IRQ.with(|i| i.set(flags))
         }
-        pub fn wait() {}
+        thread_local! {
+            pub static ON_WAIT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        }
+        pub fn wait() {
+            if let Some(run) = ON_WAIT.take() {
+                run();
+            }
+        }
         pub mod ipi {
             thread_local! {
                 pub static KICKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+                pub static SLICES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            }
+            pub fn preempt_cpus(active: &[std::sync::atomic::AtomicU64]) {
+                SLICES.set(active[0].load(std::sync::atomic::Ordering::Relaxed));
             }
             pub fn wake_cpu(target: usize) {
                 if target != super::super::cpu::cpu_id() {

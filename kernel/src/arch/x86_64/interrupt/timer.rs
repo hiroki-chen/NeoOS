@@ -12,17 +12,13 @@ use crate::{
         cpu::{cpu_id, AP_UP_NUM, BSP_ID, CPU_NUM},
         timer::rdtsc_timer,
     },
-    process::scheduler::FIFO_SCHEDULER,
+    process::scheduler::SCHEDULER,
     sync::mutex::SpinLockNoInterrupt as Mutex,
     trigger::Trigger,
 };
 
-use super::ipi::wake_other_cpus;
-
 /// This tick will continuously increment.
 pub static MONOTONIC_TICK: AtomicUsize = AtomicUsize::new(0usize);
-/// This tick is used to trigger some event.
-pub static TICK: AtomicUsize = AtomicUsize::new(0usize);
 pub static TICK_WALL: AtomicUsize = AtomicUsize::new(0usize);
 pub static APIC_UP: AtomicBool = AtomicBool::new(false);
 
@@ -52,29 +48,25 @@ pub fn monotonic() -> Duration {
     base + Duration::from_nanos(elapsed.max(prev))
 }
 
-pub fn handle_timer() {
+/// Return whether the interrupted user thread has exhausted its slice.
+pub fn handle_timer() -> bool {
+    let mut expired = false;
     if cpu_id() == *BSP_ID.get().unwrap_or(&0) as usize {
         TICK_WALL.fetch_add(1, Ordering::Relaxed);
         let ticks = MONOTONIC_TICK.fetch_add(1, Ordering::Relaxed) + 1;
         if ticks.is_multiple_of(500) {
             crate::process::usage::sample_load();
         }
-        // Only the primary core can do tick.
-        let prev = TICK.fetch_add(0x1, Ordering::Release);
-        let ap_num = AP_UP_NUM.load(Ordering::Relaxed);
+        let ap_num = AP_UP_NUM.load(Ordering::Acquire);
         let cpu_num = CPU_NUM.get().copied().unwrap_or(1);
 
-        if ap_num == cpu_num - 1 && prev >= 0x2 {
-            // Clear the tick.
-            TICK.store(0x0, Ordering::SeqCst);
-            // Try to do some balance on each core.
-            FIFO_SCHEDULER.schedule_tick();
-            // Wake up other cores via IPI.
-            wake_other_cpus();
+        if ap_num == cpu_num - 1 {
+            expired = SCHEDULER.schedule_tick(ticks);
         }
     }
 
     if APIC_UP.load(Ordering::Relaxed) {
         TRIGGER.lock().expire(rdtsc_timer());
     }
+    expired
 }

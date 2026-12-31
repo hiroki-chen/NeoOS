@@ -54,7 +54,7 @@ use alloc::string::String;
 use buddy_system_allocator::LockedHeapWithRescue;
 use core::panic::PanicInfo;
 use lazy_static::lazy_static;
-use process::scheduler::FIFO_SCHEDULER;
+use process::scheduler::SCHEDULER;
 
 use crate::{
     arch::cpu::{cpu_id, BSP_ID},
@@ -93,7 +93,11 @@ pub fn cpu_idle() -> ! {
     use arch::interrupt::timer::MONOTONIC_TICK;
     use core::sync::atomic::Ordering;
 
-    let primary = cpu_id() == BSP_ID.get().copied().unwrap_or(0) as usize;
+    let cpu = cpu_id();
+    let primary = cpu == BSP_ID.get().copied().unwrap_or(0) as usize;
+    if !primary {
+        SCHEDULER.online(cpu);
+    }
     let mut service = true;
     #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
     let mut last_writeback = 0;
@@ -114,7 +118,7 @@ pub fn cpu_idle() -> ! {
         {
             last_writeback = tick;
         }
-        if FIFO_SCHEDULER.start_schedule() {
+        if SCHEDULER.start_schedule() {
             // A pipe or futex can immediately hand off to a peer. Waking
             // every interrupt waiter on each handoff would cause a busy loop.
             service = MONOTONIC_TICK.load(Ordering::Relaxed) != tick;
@@ -126,7 +130,7 @@ pub fn cpu_idle() -> ! {
                 x86_64::instructions::interrupts::enable();
                 continue;
             }
-            FIFO_SCHEDULER.idle(primary);
+            SCHEDULER.idle(primary);
             x86_64::instructions::interrupts::enable();
             service = true;
         }

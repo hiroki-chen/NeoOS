@@ -57,7 +57,7 @@ use super::{
     execution::Execution,
     ld::InitInfo,
     register,
-    scheduler::{Task, FIFO_SCHEDULER},
+    scheduler::{Task, SCHEDULER},
     Process, Yield,
 };
 
@@ -837,6 +837,17 @@ pub fn current() -> KResult<Arc<Thread>> {
     }
 }
 
+/// A vfork child must stay with its suspended parent until it changes VM.
+pub(crate) fn pipe_wait() {
+    let Ok(thread) = current() else { return };
+    if !thread.vm.read().borrowed {
+        let task = thread.inner.lock().task.upgrade();
+        if let Some(task) = task {
+            task.pipe_wait();
+        }
+    }
+}
+
 /// A helper function that initializes the default stdio for the thread.
 fn init_stdio() -> BTreeMap<u64, FileObject> {
     // A terminal is bidirectional. Session managers pass fd 0 to the
@@ -866,7 +877,6 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
     let mut should_yield = false;
 
     let thread_future = async move {
-        let mut running_cpu = cpu_id();
         loop {
             let fast = {
                 let process = thread.parent.lock();
@@ -913,19 +923,29 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
                 }
             }
 
+            // Only balance at a time slice boundary. A remote wakeup can
+            // also request a yield, but should keep IPC peers in place.
+            let trap = ctx.get_trapno();
             thread.restore(ctx);
             if exited {
                 break;
             }
-            if should_yield || thread.cpu.load(Ordering::Acquire) != running_cpu {
+            // A blocking syscall may already have resumed on its new CPU.
+            // Only an outstanding placement change (e.g. exec) needs a yield.
+            if should_yield || thread.cpu.load(Ordering::Acquire) != cpu_id() {
                 if should_yield {
                     thread.parent.lock().cpu.preempt();
+                    use crate::arch::interrupt::{ipi::IpiType, IRQ_MIN, TIMER_INTERRUPT};
+                    if (trap == IRQ_MIN + TIMER_INTERRUPT || trap == IpiType::Sched as usize)
+                        && !thread.vm.read().borrowed
+                    {
+                        SCHEDULER.balance(&thread.cpu);
+                    }
                 }
                 should_yield = false;
                 // Suspend execution until is ready.
                 ktrace!("spawn(): thread {:#x} yields the CPU.", thread.id());
                 Yield::default().await;
-                running_cpu = cpu_id();
             }
         }
     };
@@ -933,7 +953,7 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
     // Yield <- ThreadFuture <- PageTable <- Scheduler
     // Publish the handle before the first take(), including on a remote CPU.
     let mut inner = thread_clone.inner.lock();
-    inner.task = FIFO_SCHEDULER.spawn(
+    inner.task = SCHEDULER.spawn(
         FutureWithPageTable::new(Box::pin(thread_future), thread_clone.clone()),
         cpu,
         None,

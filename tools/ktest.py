@@ -123,7 +123,13 @@ def run(args):
     ]
     print(f"Testing kernel {hashlib.sha256(kernel).hexdigest()}", flush=True)
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.connect(SOCK)
+        try:
+            conn.connect(SOCK)
+        except ConnectionRefusedError as exc:
+            raise ValueError(
+                f"no relay listening at {SOCK}. After a guest reboot, "
+                "restart tools/ktest.py serve on the host to reconnect SSH"
+            ) from exc
         with conn.makefile("rwb") as stream:
             send(stream, request, REQUEST)
             code, console, kernel_log = receive(stream, REPLY)
@@ -191,7 +197,7 @@ exec /busybox sleep 300
         out.truncate(out.tell() + 1024 * MIB)
 
 
-def qemu(directory, marker, timeout):
+def qemu(directory, marker, timeout, cpus):
     firmware = Path(os.environ.get("UEFI", "/usr/share/OVMF/OVMF_CODE_4M.fd")).resolve()
     variables = firmware.with_name(firmware.name.replace("OVMF_CODE", "OVMF_VARS"))
     command = [
@@ -200,7 +206,7 @@ def qemu(directory, marker, timeout):
         "-cpu",
         "host",
         "-smp",
-        "4",
+        str(cpus),
         "-m",
         "3G",
         "-display",
@@ -278,7 +284,7 @@ def qemu(directory, marker, timeout):
                     vm.kill()
 
 
-def boot(parts, timeout):
+def boot(parts, timeout, cpus=4):
     efi, kernel, config, busybox, script, program = parts
     if not (
         efi.startswith(b"MZ")
@@ -302,7 +308,7 @@ def boot(parts, timeout):
         (dest / "kernel.img").write_bytes(kernel)
         (dest / "boot.cfg").write_bytes(config)
         make_disk(directory / "scratch.raw", busybox, script, program, marker)
-        return qemu(directory, marker, timeout)
+        return qemu(directory, marker, timeout, cpus)
 
 
 def serve(args):
@@ -341,7 +347,7 @@ def serve(args):
                 request = receive(ssh.stdout, REQUEST)
                 print("Booting", hashlib.sha256(request[1]).hexdigest(), flush=True)
                 try:
-                    status, console, kernel = boot(request, args.timeout)
+                    status, console, kernel = boot(request, args.timeout, args.cpus)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     status, console, kernel = 125, str(exc).encode()[:4096], b""
                 send(ssh.stdin, [bytes([status]), console, kernel], REPLY)
@@ -371,6 +377,10 @@ def main():
         "--guest-tool", default="NeoOS/tools/ktest.py", help="script path relative to guest home"
     )
     worker.add_argument("--timeout", type=int, default=90, help="QEMU timeout in seconds")
+    worker.add_argument(
+        "--cpus", type=int, default=4, choices=range(1, 65), metavar="N",
+        help="test VM vCPUs (1 to 64, default 4)",
+    )
     worker.add_argument("--once", action="store_true")
     commands.add_parser("relay", help="internal SSH transport")
     args = parser.parse_args()

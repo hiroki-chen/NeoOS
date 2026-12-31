@@ -6,6 +6,7 @@ edition = "2021"
 
 [features]
 turn_stats = []
+fifo_scheduler = []
 default = ["multiprocessor", "sfs", "apfs_write", "mount_apfs", "raw_socket"]
 # TODO: separate as a single library.
 apfs = ["dep:crc", "dep:serde", "dep:unicode-normalization"]

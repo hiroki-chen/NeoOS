@@ -20,7 +20,7 @@ use crate::{
     kmain,
     logging::init_env_logger,
     memory::{init_heap, phys_to_virt},
-    process::scheduler::FIFO_SCHEDULER,
+    process::scheduler::SCHEDULER,
     LOG_LEVEL,
 };
 
@@ -126,7 +126,7 @@ pub unsafe extern "C" fn _start(header: *const Header) -> ! {
     };
     let first_proc = core::str::from_utf8(first_proc).unwrap_or_default();
     let args = core::str::from_utf8(args).unwrap_or_default();
-    FIFO_SCHEDULER.init();
+    SCHEDULER.init();
     crate::process::thread::init_process(first_proc, args);
 
     // Step into the kernel main function.

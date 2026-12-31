@@ -121,6 +121,9 @@ impl Options {
         } else if env::var("NEOOS_APFS_IO_STATS").as_deref() == Ok("1") {
             features.push("apfs_io_stats");
         }
+        if env::var("NEOOS_FIFO_SCHEDULER").as_deref() == Ok("1") {
+            features.push("fifo_scheduler");
+        }
         if env::var("NEOOS_TURN_STATS").as_deref() == Ok("1") {
             features.push("turn_stats");
         }

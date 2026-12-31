@@ -1464,7 +1464,7 @@ impl AppleFileSystem {
         {
             use crate::{
                 arch::cpu::{cpu_id, CPU_NUM},
-                process::scheduler::{claim_idle_cpu, TaskInfo, FIFO_SCHEDULER},
+                process::scheduler::{claim_idle_cpu, TaskInfo, SCHEDULER},
             };
             let cpu = claim_idle_cpu().unwrap_or_else(|| {
                 let count = CPU_NUM.get().copied().unwrap_or(1);
@@ -1474,7 +1474,7 @@ impl AppleFileSystem {
                     0
                 }
             });
-            FIFO_SCHEDULER.spawn(
+            SCHEDULER.spawn(
                 async move {
                     fs.background_checkpoint();
                 },
