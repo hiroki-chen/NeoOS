@@ -59,6 +59,7 @@ impl Options {
                 Ok(())
             }
             "build" | "check" | "clippy" => self.arm_build(task),
+            "m1n1" if apple => self.m1n1_image(),
             _ if apple => Err("Apple is build-only. See doc/apple.md for booting it.".into()),
             "image" => {
                 self.arm_init("build")?;

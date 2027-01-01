@@ -27,12 +27,32 @@ cargo kbuild --platform apple --release
 The command line in the device tree selects the self-test. Edit it there to
 run something else first.
 
-With a second Mac, use `initrd`. To start without one, append the files to
-m1n1 as its payload. Newer firmware was reported to refuse boot objects above
-5046272 bytes (0x4D0000), including m1n1 itself. In a release build, the kernel
-takes about 590 KB with `gzip -9` or 440 KB with
-`xz -9e --check=crc32`, `initrd` another 670 or 540 KB, and `initrd-min` 7 or
-4 KB. Next to an m1n1 of 4 MiB or more, only `initrd-min` fits.
+## Build together with m1n1
+
+Our [m1n1 fork](https://github.com/hiroki-chen/m1n1/tree/local-console-j716s)
+shows a prompt for the built-in keyboard, so no second Mac is needed. This
+command builds it next to the files above and joins both:
+
+```sh
+cargo m1n1
+```
+
+It clones the branch `local-console-j716s` into `test/apple/m1n1` and updates
+the clone on each run. To build another copy of the fork as it is, add
+`--m1n1 PATH` or set `M1N1_DIR`. On a Mac this needs `brew install llvm lld`,
+on Linux `gcc-aarch64-linux-gnu`. The results are:
+
+- `m1n1-neoos.bin`, the boot object to [install](#install-m1n1) in place of
+  `m1n1.bin`. The fork limits it to 5046272 bytes (0x4D0000), because newer
+  firmware was reported to refuse more. That only leaves room for the kernel
+  and `initrd-min`.
+- `Image`, `neoos.dtb` and `initrd`, to copy to a FAT32 volume with the name
+  `NEOBOOT` on the built-in SSD. Only these change with NeoOS, and the boot
+  object stays installed.
+
+At the prompt, `neoos` starts the files of that volume, `neoos check` only reads
+them, and `neoos builtin` starts the system in the boot object, which runs the
+architecture checks and has no shell.
 
 ## Install m1n1
 
@@ -95,9 +115,10 @@ only one core, which is all the kernel uses.
 
 ## Boot
 
-Connect the target to the second Mac with a USB-C data cable. The m5pro-linux
-project uses the target's port next to MagSafe. Power the target on with the
-power button held and pick the second system. m1n1 shows its log and waits.
+With our fork, type `neoos` at its prompt. Without it, connect the target to
+the second Mac with a USB-C data cable. The m5pro-linux project uses the
+target's port next to MagSafe. Power the target on with the power button held
+and pick the second system. m1n1 shows its log and waits.
 On the second Mac, use the same m1n1 tree:
 
 ```sh

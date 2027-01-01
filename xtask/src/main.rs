@@ -5,6 +5,7 @@ mod arm;
 mod build;
 mod dtb;
 mod image;
+mod m1n1;
 mod qemu;
 mod setup;
 
@@ -34,6 +35,7 @@ Usage: cargo xtask <task> [options]  (from the repository root)
 ARM platforms:
   --platform aarch64   QEMU virt, one core, read-only SFS in WORK_DIR/aarch64
   --platform apple     Build the files that m1n1 boots in WORK_DIR/apple
+  m1n1                 Also build our m1n1 fork and attach NeoOS, always optimized
   test-run --platform aarch64   Boot /init, test the console and power off
   image --platform aarch64      Create a new disk without replacing existing files
 
@@ -42,6 +44,7 @@ Options:
   --work-dir PATH   Output directory (WORK_DIR, default ./test)
   --fs apfs|sfs     Kernel root filesystem and image format (FILE_SYSTEM)
   --disk NAME       Disk name (x86 QCOW2 disk.img, AArch64 SFS disk.raw)
+  --m1n1 PATH       Use this m1n1 source tree instead of our fork (M1N1_DIR)
   --release         Build optimized binaries
   --log-level LVL   Kernel log level (OS_LOG_LEVEL, default info)
   --reuse-disk      Require an existing disk, fail if missing
@@ -56,7 +59,8 @@ Options:
   --debug           Pause for GDB (DEBUG=1)
   --dry-run         Show commands without executing them or writing output
 
-Aliases: cargo x, cargo kbuild, cargo kcheck, cargo krun, cargo kdebug";
+Aliases: cargo x, cargo kbuild, cargo kcheck, cargo krun, cargo kdebug,
+  cargo m1n1";
 
 #[derive(Clone, Copy, PartialEq)]
 enum FileSystem {
@@ -75,6 +79,7 @@ struct Options {
     platform: Platform,
     work: PathBuf,
     target: PathBuf,
+    m1n1: Option<PathBuf>,
     disk: String,
     fs: FileSystem,
     log: String,
@@ -113,13 +118,18 @@ impl Options {
         let mut filesystem = None;
         let mut disk = None;
         let mut opts = Self {
-            platform: Platform::X86,
+            platform: if task == "m1n1" {
+                Platform::Apple
+            } else {
+                Platform::X86
+            },
             work: absolute(setting("WORK_DIR", "test")),
             target: absolute(setting("CARGO_TARGET_DIR", "target")),
+            m1n1: env::var_os("M1N1_DIR").map(absolute),
             disk: String::new(),
             fs: FileSystem::Apfs,
             log: setting("OS_LOG_LEVEL", "info"),
-            release: false,
+            release: task == "m1n1",
             reuse: false,
             tcg: false,
             hvf: false,
@@ -146,6 +156,7 @@ impl Options {
                         name => return Err(format!("unknown platform {name}").into()),
                     }
                 }
+                "--m1n1" if task == "m1n1" => opts.m1n1 = Some(absolute(value()?)),
                 "--fs" => filesystem = Some(value()?),
                 "--disk" => disk = Some(value()?),
                 "--log-level" => opts.log = value()?,

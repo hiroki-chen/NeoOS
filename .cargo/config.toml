@@ -6,6 +6,7 @@ kbuild = "xtask build"
 kcheck = "xtask check"
 krun = "xtask run"
 kdebug = "xtask debug"
+m1n1 = "xtask m1n1"
 
 # Embed the user executables as build artifacts for the freestanding target.
 [unstable]
