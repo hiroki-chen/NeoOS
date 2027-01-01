@@ -806,6 +806,11 @@ impl AppleFileSystemInode {
         true
     }
 
+    /// Whether a read at this time has to update the access time.
+    pub fn access_due(&self, now: core::time::Duration) -> bool {
+        needs_atime(&self.inode_inner.read(), now)
+    }
+
     /// Implicit read timestamps are advisory. Never allocate a journal
     /// record, initiate a checkpoint or dirty a clean volume for a read.
     pub fn access_at(&self, now: core::time::Duration) {

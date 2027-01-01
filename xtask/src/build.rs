@@ -20,6 +20,7 @@ const C_PROGRAMS: &[(&str, &str)] = &[
     ("tests/write_hint.c", "write_hint_test"),
     ("tests/flock.c", "flock_test"),
     ("tests/statx.c", "statx_test"),
+    ("tests/atime.c", "atime_test"),
     ("tests/security.c", "security_test"),
     ("tests/credentials.c", "credentials_test"),
     ("tests/capabilities.c", "capabilities_test"),

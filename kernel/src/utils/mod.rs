@@ -39,6 +39,14 @@ pub fn update_inode_time(inode: &Arc<dyn INode>, ty: InodeOpType) {
     let apfs = inode
         .as_any_ref()
         .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>();
+    // Most reads leave the access time alone. Find out under this inode's
+    // own lock, and decide again below if it has to change.
+    #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
+    if ty == InodeOpType::ACCESS
+        && apfs.is_some_and(|node| !realtime().is_ok_and(|now| node.access_due(now)))
+    {
+        return;
+    }
     #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
     if matches!(ty, InodeOpType::ACCESS | InodeOpType::MODIFY)
         && apfs
