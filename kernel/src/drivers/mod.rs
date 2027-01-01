@@ -2,6 +2,7 @@ pub mod block;
 pub mod intel_e1000;
 pub mod keyboard;
 pub(crate) mod loopback;
+pub(crate) mod next;
 pub mod pci_bus;
 pub mod rtc;
 pub mod serial;

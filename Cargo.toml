@@ -2,7 +2,7 @@
 resolver = "2"
 members = ["boot", "boot_header", "kernel", "userspace", "userspace/arm-init"]
 
-exclude = ["test", "tools", "sample_programs", "xtask"]
+exclude = ["next", "test", "tools", "sample_programs", "xtask"]
 
 # Password verification must stay interactive even with a debug kernel.
 [profile.dev.package.neoos-userspace]

@@ -12,6 +12,7 @@
 //! 5-level page tables to extend virtual addresses from 48-bit to 57-bit, but
 //! we do not use 5-level page table.
 
+pub(crate) mod extension;
 pub mod paging;
 
 use log::debug;

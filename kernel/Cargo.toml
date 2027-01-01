@@ -49,6 +49,7 @@ fdt = "0.1.5"
 virtio-drivers = { optional = true, version = "0.11", default-features = false, features = ["alloc"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+neoos-next = { path = "../next" }
 neoos-userspace = { path = "../userspace", artifact = "bin", target = "x86_64-unknown-none" }
 acpi = "4.1.1"
 atomic_enum = "0.2.0"
