@@ -3,7 +3,9 @@
 //! the kernel turn. In both cases a destructive VMA change must wait.
 use super::{
     callback::{Backing, FileArenaCallback, SharedAnon},
-    check_permission, AccessType, ArenaFlags, PageTableBehaviors,
+    check_permission,
+    shared::Pinned,
+    AccessType, ArenaFlags, PageTableBehaviors,
 };
 use crate::{
     arch::PAGE_SIZE,
@@ -18,7 +20,7 @@ use x86_64::{PhysAddr, VirtAddr};
 pub(super) struct Frame(pub(super) PhysAddr);
 
 impl Frame {
-    fn zeroed() -> Option<Self> {
+    pub(super) fn zeroed() -> Option<Self> {
         let frame = Self(allocate_frame().ok()?);
         // No PTE refers to this frame until ownership is transferred.
         unsafe { (phys_to_virt(frame.0.as_u64()) as *mut u8).write_bytes(0, PAGE_SIZE) };
@@ -44,15 +46,16 @@ enum Source {
     File(FileArenaCallback),
 }
 
-enum Prepared {
+enum Prepared<'a> {
     Private(Frame),
+    Pinned(Pinned<'a>),
     Shared(PhysAddr),
     #[cfg(feature = "apfs")]
     Cached(Arc<crate::drivers::block::CachedPage>),
 }
 
 impl Source {
-    fn prepare(&self, page: VirtAddr, flags: &ArenaFlags) -> Option<Prepared> {
+    fn prepare(&self, page: VirtAddr, flags: &ArenaFlags) -> Option<Prepared<'_>> {
         match self {
             Self::Inherited(src) => {
                 let dst = Frame(allocate_frame().ok()?);
@@ -78,6 +81,10 @@ impl Source {
                 Some(Prepared::Shared(shared.install(addr, || frame.publish())))
             }
             Self::File(file) => {
+                if let Some(shared) = &file.shared {
+                    let index = file.offset(page.as_u64()) as usize / PAGE_SIZE;
+                    return shared.page(index).map(Prepared::Pinned);
+                }
                 #[cfg(feature = "apfs")]
                 if !flags.writable {
                     if let Some(bytes) = file.cached_page(page) {
@@ -188,6 +195,7 @@ impl<'a> FaultRun<'a> {
             }
             Prepared::Private(frame) => table.map_anon(page, frame.publish(), &flags),
             Prepared::Shared(frame) => table.map_anon(page, frame, &flags),
+            Prepared::Pinned(pin) => table.map_file(page, pin.publish(), &flags),
             #[cfg(feature = "apfs")]
             Prepared::Cached(bytes) => table.map_cached(page, bytes, &flags),
         }

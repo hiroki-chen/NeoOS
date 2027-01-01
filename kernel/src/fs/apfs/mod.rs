@@ -903,6 +903,11 @@ impl AppleFileSystemInode {
         }))
     }
 
+    /// All handles of a file share its data fork.
+    pub(crate) fn identity(&self) -> Option<usize> {
+        Some(Arc::as_ptr(self.data.as_ref()?) as *const () as usize)
+    }
+
     /// Pin both the filesystem generation and the file contents until
     /// the cache returns an immutable snapshot of the physical block.
     #[cfg(target_os = "none")]

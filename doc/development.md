@@ -993,14 +993,30 @@ stay private.
 
 `MS_SYNC` waits for the file's data sync. `MS_ASYNC` and zero flags submit
 the changes to the filesystem without requesting a storage barrier. The
-filesystem may still block while accepting writes. `MS_INVALIDATE` drops
-clean shared pages at overlapping offsets in the caller's address space
-so the next access reads the file again. Invalidation is local to the caller.
+filesystem may still block while accepting writes. `MS_INVALIDATE` has
+nothing left to do, since mappings cannot hold stale data.
 `munmap` and replacement by `MAP_FIXED` write back dirty shared pages
 in the affected range before removing the mappings. They skip holes
 and leave the mapping in place if writeback fails. This lets linkers
-publish memory-mapped output. Use `MS_SYNC` for durability. Exit and
-exec still require explicit writeback before discarding an image.
+publish memory-mapped output. Exit and exec write back the pages that the
+process has modified, but cannot report a failure. Use `MS_SYNC` for
+durability.
+
+All `MAP_SHARED` mappings of a file use the same frames, in any process
+and through any open or hard link. A completed `write` or `ftruncate`
+updates those frames, and `read` returns stores made through a mapping
+before they are written back. Databases such as bbolt depend on this. They
+append with `pwrite` and read the result through an existing mapping.
+Access beyond the end of the file reads zeros instead of raising `SIGBUS`.
+
+`mm/shared.rs` implements this on top of the inode operations. Call its
+`read`, `write` and `resize` for file contents instead of the methods of
+the inode. A page is resident while some page table maps it. A fault reads
+the inode without a lock and starts over if the file has changed by the
+time it publishes the page. Each write and each writeback of a mapped page
+holds a lock chosen by the file. Without it, writeback could replace newer
+data with an older copy of the page. Private mappings still map clean
+blocks straight from the block cache. Shared ones copy them.
 
 File mappings allocate page-table entries on first access. Read-only mappings
 can share complete, aligned, unmodified APFS base blocks across processes.

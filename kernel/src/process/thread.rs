@@ -189,6 +189,10 @@ impl Thread {
         self.vm.read().space.clone()
     }
 
+    pub(crate) fn borrows_vm(&self) -> bool {
+        self.vm.read().borrowed
+    }
+
     /// Suspended peers can hold buffers from the old image until their
     /// syscalls are dropped. A vfork parent still owns its image as well.
     pub fn exec_space(&self, process: &Process) -> AddressSpace {

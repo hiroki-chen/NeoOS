@@ -194,12 +194,9 @@ pub fn sys_msync(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usiz
         return Err(Errno::ENOMEM);
     }
     thread.execution.quiesce();
-    crate::mm::writeback::sync(
-        &thread.vm(),
-        start..start + len,
-        wait,
-        flags & MS_INVALIDATE != 0,
-    )?;
+    // File I/O and other mappings already see the same pages, so there are
+    // no stale copies for MS_INVALIDATE to drop.
+    crate::mm::writeback::sync(&thread.vm(), start..start + len, wait)?;
     Ok(0)
 }
 

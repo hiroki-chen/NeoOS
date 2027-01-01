@@ -591,6 +591,7 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
             .collect()
     };
     thread.cancel_peers(peers);
+    crate::mm::writeback::before_exit(thread);
     let pid = process.lock().process_id;
     thread.pid_ns.shutdown(pid);
     adopt_children(process);

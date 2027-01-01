@@ -8,6 +8,7 @@
 mod areas;
 pub mod callback;
 pub(crate) mod fault;
+pub(crate) mod shared;
 pub mod space;
 pub(crate) mod writeback;
 

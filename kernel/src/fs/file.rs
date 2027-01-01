@@ -19,6 +19,7 @@ use crate::{
     memory::KernelFrameAllocator,
     mm::{
         callback::{Backing, FileArenaCallback, FileMapMode},
+        shared::{self, SharedFile},
         Arena, ArenaType,
     },
     net::Socket,
@@ -245,6 +246,10 @@ impl File {
         };
         let name = self.path.to_string().into();
         let mut backing = Box::new(FileArenaCallback {
+            shared: match mode {
+                FileMapMode::Private => None,
+                _ => SharedFile::open(&self.inode, mode == FileMapMode::SharedWritable),
+            },
             file: self.inode.clone(),
             mode,
             mem_start: 0,
@@ -376,19 +381,23 @@ impl File {
     }
 
     fn read_inode(&self, flags: FileOpenOption, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        #[cfg(feature = "apfs")]
-        if let Some(inode) = self.direct_inode(flags) {
-            return inode.read_direct_at(offset, buf);
-        }
-        self.inode.read_at(offset, buf)
+        shared::read(&*self.inode, offset, buf, |buf| {
+            #[cfg(feature = "apfs")]
+            if let Some(inode) = self.direct_inode(flags) {
+                return inode.read_direct_at(offset, buf);
+            }
+            self.inode.read_at(offset, buf)
+        })
     }
 
     fn write_inode(&self, flags: FileOpenOption, offset: usize, buf: &[u8]) -> Result<usize> {
-        #[cfg(feature = "apfs")]
-        if let Some(inode) = self.direct_inode(flags) {
-            return inode.write_direct_at(offset, buf);
-        }
-        self.inode.write_at(offset, buf)
+        shared::write(&*self.inode, offset, || {
+            #[cfg(feature = "apfs")]
+            if let Some(inode) = self.direct_inode(flags) {
+                return inode.write_direct_at(offset, buf);
+            }
+            self.inode.write_at(offset, buf)
+        })
     }
 
     fn write_inner(&self, position: Option<usize>, buf: &[u8]) -> KResult<usize> {
@@ -480,7 +489,7 @@ impl File {
         {
             return Err(Errno::EBADF);
         }
-        self.inode.resize(size).map_err(fserror_to_kerror)?;
+        shared::resize(&*self.inode, size).map_err(fserror_to_kerror)?;
         update_inode_time(&self.inode, InodeOpType::MODIFY);
         Ok(())
     }

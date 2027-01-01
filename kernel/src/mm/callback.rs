@@ -13,7 +13,7 @@ use crate::{
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
-use super::ArenaFlags;
+use super::{shared::SharedFile, ArenaFlags};
 
 /// Store anonymous metadata inline so splits need no callback allocation.
 /// Keep the larger file metadata out of the VMA tree nodes.
@@ -125,6 +125,9 @@ pub enum FileMapMode {
 pub struct FileArenaCallback {
     pub file: Arc<dyn INode>,
     pub mode: FileMapMode,
+    /// The frames of a shared mapping. Without it each page table owns its
+    /// frames, as in a private mapping.
+    pub shared: Option<Arc<SharedFile>>,
     pub mem_start: u64,
     pub file_start: u64,
     pub file_end: u64,
@@ -300,6 +303,10 @@ impl FileArenaCallback {
         if self.file_end.saturating_sub(offset) < PAGE_SIZE as u64 {
             return None;
         }
+        // The cache holds blocks of the disk and not of the file.
+        if super::shared::modified(&*self.file) {
+            return None;
+        }
         self.file
             .as_any_ref()
             .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>()?
@@ -318,9 +325,10 @@ impl FileArenaCallback {
             .file_end
             .saturating_sub(file_offset)
             .min(PAGE_SIZE as u64) as usize;
-        self.file
-            .read_at(file_offset as usize, &mut dst[..len])
-            .map_err(fserror_to_kerror)
+        super::shared::read(&*self.file, file_offset as usize, &mut dst[..len], |dst| {
+            self.file.read_at(file_offset as usize, dst)
+        })
+        .map_err(fserror_to_kerror)
     }
 }
 
@@ -349,7 +357,8 @@ impl ArenaCallback for FileArenaCallback {
         addr: VirtAddr,
         flags: &ArenaFlags,
     ) {
-        if !src.get_entry(addr).is_ok_and(|e| e.present()) {
+        // The child finds the same frame on its first access.
+        if self.shared.is_some() || !src.get_entry(addr).is_ok_and(|e| e.present()) {
             return;
         }
         #[cfg(feature = "apfs")]
@@ -380,8 +389,12 @@ impl ArenaCallback for FileArenaCallback {
         if !entry.present() {
             return;
         }
-        if let Some(frame) = table.unmap_file(addr) {
-            self.frame_allocator.dealloc(frame.as_u64()).unwrap();
+        let Some(frame) = table.unmap_file(addr) else {
+            return;
+        };
+        match &self.shared {
+            Some(file) => file.release(self.offset(addr.as_u64()) as usize / PAGE_SIZE),
+            None => self.frame_allocator.dealloc(frame.as_u64()).unwrap(),
         }
     }
 }

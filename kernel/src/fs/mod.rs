@@ -56,6 +56,21 @@ compile_error!("You cannot mount both filesystems!");
 
 pub const MAXIMUM_FOLLOW: usize = 0x4;
 
+/// Identify a regular file while any of its inode handles is alive. All
+/// opens, hard links and read-only mounts of a file have the same identity.
+pub(crate) fn identity(inode: &dyn INode) -> Option<usize> {
+    let object = mount::underlying(inode).as_any_ref();
+    #[cfg(feature = "apfs")]
+    if let Some(inode) = object.downcast_ref::<apfs::AppleFileSystemInode>() {
+        return inode.identity();
+    }
+    #[cfg(feature = "sfs")]
+    if object.is::<sfs::INodeImpl>() {
+        return Some(object as *const _ as *const () as usize);
+    }
+    tmpfs::is_node(object).then(|| object as *const _ as *const () as usize)
+}
+
 #[cfg(feature = "apfs")]
 // A debugging implementation.
 impl apfs::Device for alloc::vec::Vec<u8> {

@@ -962,6 +962,7 @@ pub fn sys_execve(
 
     // Stop users before acquiring locks needed by a concurrent fault.
     thread.execution.quiesce();
+    crate::mm::writeback::before_exit(thread);
     let mut proc = thread.parent.lock();
     // musl implements fexecve through procfs. Execute the original open
     // inode even if another file has since replaced it at the same path.

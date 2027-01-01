@@ -1,26 +1,21 @@
 //! Writeback of file-backed MAP_SHARED pages.
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use core::ops::Range;
 use x86_64::VirtAddr;
 
 use super::{
     callback::{FileArenaCallback, FileMapMode},
-    ArenaType, PageTableBehaviors,
+    shared, ArenaType, PageTableBehaviors,
 };
 use crate::{
-    arch::PAGE_SIZE,
+    arch::{PAGE_SIZE, USER_MEM_TOP},
     error::{fserror_to_kerror, Errno, KResult},
     fs::InodeOpType,
-    process::thread::AddressSpace,
+    process::thread::{AddressSpace, Thread},
     utils::update_inode_time,
 };
 
-pub(crate) fn sync(
-    space: &AddressSpace,
-    range: Range<u64>,
-    wait: bool,
-    invalidate: bool,
-) -> KResult<()> {
+pub(crate) fn sync(space: &AddressSpace, range: Range<u64>, wait: bool) -> KResult<()> {
     // Check every page before writing anything. Private and anonymous areas
     // count towards coverage but have no file to update.
     let mut spans = Vec::new();
@@ -45,7 +40,7 @@ pub(crate) fn sync(
         }
     }
 
-    write_pages(space, spans, wait, invalidate)
+    write_pages(space, spans, wait)
 }
 
 /// Unmapping is allowed to cross holes. Write dirty shared pages back to
@@ -66,119 +61,90 @@ pub(crate) fn before_unmap(space: &AddressSpace, range: Range<u64>) -> KResult<(
             })
             .collect()
     };
-    write_pages(space, spans, false, false)
+    write_pages(space, spans, false)
+}
+
+/// Keep the stores of a process that exits or replaces its image. The
+/// caller has quiesced or canceled the other threads.
+pub(crate) fn before_exit(thread: &Thread) {
+    // A vfork child leaves the image to its parent.
+    if !thread.borrows_vm() {
+        if let Err(err) = before_unmap(&thread.vm(), 0..USER_MEM_TOP) {
+            kwarn!("mapped file writeback failed on exit: {err:?}");
+        }
+    }
 }
 
 fn write_pages(
     space: &AddressSpace,
     spans: Vec<(Range<u64>, FileArenaCallback)>,
     wait: bool,
-    invalidate: bool,
 ) -> KResult<()> {
-    // The caller has quiesced peers sharing the page table. This syscall never
-    // yields. Only hold the VM lock to inspect a PTE or copy a resident page,
-    // never across inode operations, which can block or trigger a checkpoint.
-    let mut buffer = Vec::new();
-    for (span, file) in spans {
+    for (mut span, file) in spans {
+        if file.mode != FileMapMode::SharedWritable {
+            continue;
+        }
         let mut modified = false;
-        if file.mode == FileMapMode::SharedWritable {
-            for addr in span.clone().step_by(PAGE_SIZE) {
+        loop {
+            // Databases map much more address space than they use.
+            let leaf = space.lock().page_table().next_leaf_span(span.clone());
+            let Some(leaf) = leaf else {
+                break;
+            };
+            span.start = leaf.end;
+            for addr in leaf.step_by(PAGE_SIZE) {
                 let page = VirtAddr::new(addr);
-                let frame = {
-                    let mut vm = space.lock();
-                    let table = vm.page_table();
-                    let Ok(entry) = table.get_entry(page) else {
-                        // No PTE has been allocated for this part of the file.
-                        continue;
-                    };
-                    if !entry.present() || !entry.dirty() {
-                        continue;
-                    }
-                    let frame = entry.target();
-                    if buffer.is_empty() {
-                        buffer = vec![0; PAGE_SIZE];
-                    }
-                    buffer.copy_from_slice(table.get_page_slice_mut(page)?);
-                    frame
-                };
-                // Only the portion below EOF belongs to the file. The tail
-                // of a partial last page may have been modified in memory.
-                let offset = file.offset(addr) as usize;
-                let size = file.file.metadata().map_err(fserror_to_kerror)?.size;
-                let len = size.saturating_sub(offset).min(PAGE_SIZE);
-                let mut written = 0;
-                while written < len {
-                    let n = file
-                        .file
-                        .write_at(offset + written, &buffer[written..len])
-                        .map_err(fserror_to_kerror)?;
-                    if n == 0 {
-                        return Err(Errno::EIO);
-                    }
-                    written += n;
+                if is_dirty(space, page) {
+                    modified |= shared::writeback(&*file.file, || write_page(space, &file, page))?;
                 }
-                modified |= len != 0;
-                // On a failed write the page stays dirty for a retry. Flush
-                // the translation so a later store sets DIRTY again.
-                let mut vm = space.lock();
-                let entry = vm.page_table().get_entry(page)?;
-                if entry.present() && entry.target() == frame {
-                    entry.clear_dirty();
-                    entry.update();
-                }
-            }
-            if modified {
-                update_inode_time(&file.file, InodeOpType::MODIFY);
-            }
-            // A preceding asynchronous call may have cleaned the PTEs
-            // while the journal still has unpublished data.
-            if wait {
-                file.file.sync_data().map_err(fserror_to_kerror)?;
             }
         }
-        if invalidate {
-            invalidate_aliases(space, &file, span)?;
+        if modified {
+            update_inode_time(&file.file, InodeOpType::MODIFY);
+        }
+        // A preceding asynchronous call may have cleaned the PTEs
+        // while the journal still has unpublished data.
+        if wait {
+            file.file.sync_data().map_err(fserror_to_kerror)?;
         }
     }
     Ok(())
 }
 
-/// Separate opens can refer to the same inode. Match the filesystem and
-/// inode number, then intersect file offsets, not virtual addresses.
-fn invalidate_aliases(
-    space: &AddressSpace,
-    source: &FileArenaCallback,
-    span: Range<u64>,
-) -> KResult<()> {
-    let offsets = source.offset(span.start)..source.offset(span.end);
-    let candidates = {
-        let vm = space.lock();
-        vm.iter()
-            .filter_map(|a| {
-                let file = a.backing.callback().shared_file()?;
-                let base = file.offset(a.range.start);
-                let start = offsets.start.max(base);
-                let end = offsets.end.min(file.offset(a.range.end));
-                if start >= end {
-                    return None;
-                }
-                let addr = a.range.start + (start - base);
-                Some((addr..addr + (end - start), file.file.clone()))
-            })
-            .collect::<Vec<_>>()
-    };
-    let fs = source.file.fs();
-    let id = source.file.metadata().map_err(fserror_to_kerror)?.inode;
-    for (range, inode) in candidates {
-        if !Arc::ptr_eq(&source.file, &inode)
-            && (!Arc::ptr_eq(&fs, &inode.fs()) || inode.metadata().map(|m| m.inode) != Ok(id))
-        {
-            continue;
+fn is_dirty(space: &AddressSpace, page: VirtAddr) -> bool {
+    let mut vm = space.lock();
+    let entry = vm.page_table().get_entry(page);
+    entry.is_ok_and(|entry| entry.present() && entry.dirty())
+}
+
+/// Returns whether any part of the page belongs to the file.
+fn write_page(space: &AddressSpace, file: &FileArenaCallback, page: VirtAddr) -> KResult<bool> {
+    // The caller has quiesced peers sharing the page table. This syscall never
+    // yields. Only hold the VM lock to inspect a PTE or copy a resident page,
+    // never across inode operations, which can block or trigger a checkpoint.
+    let mut buffer = vec![0; PAGE_SIZE];
+    buffer.copy_from_slice(space.lock().page_table().get_page_slice_mut(page)?);
+    // Only the portion below EOF belongs to the file. The tail
+    // of a partial last page may have been modified in memory.
+    let offset = file.offset(page.as_u64()) as usize;
+    let size = file.file.metadata().map_err(fserror_to_kerror)?.size;
+    let len = size.saturating_sub(offset).min(PAGE_SIZE);
+    let mut written = 0;
+    while written < len {
+        let n = file
+            .file
+            .write_at(offset + written, &buffer[written..len])
+            .map_err(fserror_to_kerror)?;
+        if n == 0 {
+            return Err(Errno::EIO);
         }
-        for addr in range.step_by(PAGE_SIZE) {
-            let mut vm = space.lock();
-            source.discard_page(vm.page_table(), VirtAddr::new(addr));
-        }
+        written += n;
     }
-    Ok(())
+    // On a failed write the page stays dirty for a retry. Flush
+    // the translation so a later store sets DIRTY again.
+    let mut vm = space.lock();
+    let entry = vm.page_table().get_entry(page)?;
+    entry.clear_dirty();
+    entry.update();
+    Ok(len != 0)
 }

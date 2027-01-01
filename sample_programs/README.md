@@ -144,7 +144,9 @@ writeback, invalidation through a second mapping, private mappings and
 range validation across protection changes and holes. Dirty shared pages
 are checked after `munmap` and `MAP_FIXED` replacement, including when the
 original descriptor has been closed. It also checks
-`truncate` by path and `syncfs` through a read-only descriptor.
+`truncate` by path and `syncfs` through a read-only descriptor. The first
+part checks that mappings, `pread`, `pwrite` and `ftruncate` agree on the
+contents of a file, including across processes and during page faults.
 
 Run `/bin/direction_flag_test` to copy into untouched anonymous pages with
 the x86 direction flag set. It checks copied data and restoration of the

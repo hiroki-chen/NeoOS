@@ -33,6 +33,10 @@ pub fn root(uid: usize, gid: usize, mode: u16) -> Result<Arc<dyn INode>> {
     Node::new(None, dev, FileType::Dir, mode, uid, gid).map(|n| n as Arc<dyn INode>)
 }
 
+pub fn is_node(object: &dyn Any) -> bool {
+    object.is::<Node>()
+}
+
 struct Node {
     this: Weak<Node>,
     parent: Weak<Node>,

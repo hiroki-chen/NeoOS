@@ -4,8 +4,10 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "msync line %d: %s, errno %d\n", \
@@ -19,7 +21,119 @@ static int byte_at(int fd, off_t off) {
     return pread(fd, &b, 1, off) == 1 ? b : -1;
 }
 
-int main(void) {
+// Databases such as bbolt write with pwrite and read through a mapping.
+static int coherence(const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600), other = open(path, O_RDWR), status;
+    char a[P], b[2 * P], buf[P];
+    memset(a, 'a', P);
+    memset(b, 'b', 2 * P);
+    CHECK(fd >= 0 && other >= 0);
+    for (int i = 0; i < 4; ++i)
+        CHECK(pwrite(fd, a, P, i * P) == P);
+    volatile char *m = mmap(NULL, 64 * P, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(m != MAP_FAILED && m[0] == 'a' && m[P] == 'a' && m[2 * P] == 'a' && !m[8 * P]);
+    CHECK(pwrite(fd, b, P, 0) == P && m[0] == 'b' && m[P - 1] == 'b');
+    CHECK(pwrite(other, b, 3, P + 5) == 3);
+    CHECK(m[P + 4] == 'a' && m[P + 5] == 'b' && m[P + 7] == 'b' && m[P + 8] == 'a');
+    CHECK(pwrite(fd, b, 2 * P, 2 * P - 1) == 2 * P && m[2 * P - 2] == 'a' && m[2 * P - 1] == 'b');
+    CHECK(m[3 * P] == 'b' && m[4 * P - 2] == 'b' && m[4 * P - 1] == 'a');
+    // Grow the file over pages that were mapped beyond its end.
+    CHECK(!ftruncate(fd, 16 * P) && !m[8 * P]);
+    CHECK(pwrite(fd, a, P, 8 * P) == P && m[8 * P] == 'a');
+    // The source of a write can be a page of the same file.
+    volatile char *cold = mmap(NULL, 16 * P, PROT_READ, MAP_SHARED, other, 0);
+    CHECK(cold != MAP_FAILED);
+    CHECK(pwrite(fd, (char *)cold + 8 * P, P, 9 * P) == P && m[9 * P] == 'a' && cold[9 * P] == 'a');
+
+    // Stores are visible to reads, other mappings and other processes.
+    char *w = mmap(NULL, 16 * P, RW, MAP_SHARED, fd, 0);
+    CHECK(w != MAP_FAILED);
+    w[3 * P] = 'w';
+    CHECK(m[3 * P] == 'w' && byte_at(other, 3 * P) == 'w');
+    CHECK(pwrite(other, "q", 1, 3 * P + 1) == 1 && w[3 * P] == 'w' && w[3 * P + 1] == 'q');
+    CHECK(pread(fd, buf, 4, 3 * P - 1) == 4 && !memcmp(buf, "bwqb", 4));
+    char *private = mmap(NULL, 16 * P, PROT_READ, MAP_PRIVATE, other, 0);
+    CHECK(private != MAP_FAILED && private[3 * P] == 'w');
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        // Exit without msync or munmap.
+        w[4 * P] = 'c';
+        _exit(w[3 * P] != 'w' || pwrite(other, "k", 1, 5 * P) != 1);
+    }
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    CHECK(m[4 * P] == 'c' && byte_at(fd, 4 * P) == 'c' && m[5 * P] == 'k');
+
+    // Truncation clears mapped data, including a partial last page.
+    w[16 * P - 1] = 'z';
+    CHECK(!ftruncate(fd, 3 * P + 1) && !ftruncate(other, 16 * P));
+    CHECK(m[3 * P] == 'w' && !m[3 * P + 1] && !m[8 * P] && !w[16 * P - 1]);
+    CHECK(byte_at(fd, 3 * P + 1) == 0 && byte_at(fd, 16 * P - 1) == 0);
+    w[7 * P] = 'e';
+    CHECK(!munmap(w, 16 * P) && !munmap((char *)m, 64 * P) && !munmap((char *)cold, 16 * P));
+    CHECK(!munmap(private, 16 * P) && byte_at(fd, 7 * P) == 'e' && byte_at(fd, 4 * P) == 0);
+
+    // The stores of a process outlive it and all of its mappings.
+    for (int exec = 0; exec < 2; ++exec) {
+        child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            w = mmap(NULL, 16 * P, RW, MAP_SHARED, fd, 0);
+            if (w == MAP_FAILED)
+                _exit(1);
+            w[(10 + exec) * P] = 'x';
+            if (exec) {
+                execl("/proc/self/exe", "msync_test", "exit", NULL);
+                _exit(1);
+            }
+            _exit(0);
+        }
+        CHECK(waitpid(child, &status, 0) == child && !status);
+        CHECK(byte_at(other, (10 + exec) * P) == 'x');
+    }
+    CHECK(!close(fd) && !close(other) && !unlink(path));
+    return 0;
+}
+
+// Once pwrite returns, neither an old nor a new mapping may show older
+// data, even if the first access to the page overlaps with the write.
+static int racing_faults(const char *path) {
+    enum { ROUNDS = 20000, READERS = 3 };
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600), status;
+    volatile int *done = mmap(NULL, P, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int value = 0;
+    CHECK(fd >= 0 && done != MAP_FAILED && !ftruncate(fd, 2 * P));
+    for (int i = 0; i < READERS; ++i) {
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (child)
+            continue;
+        while (*done < ROUNDS) {
+            int before = *done;
+            volatile int *m = mmap(NULL, 2 * P, PROT_READ, MAP_SHARED, fd, 0);
+            if (m == MAP_FAILED || m[P / 4] < before)
+                _exit(1);
+            before = *done;
+            if (m[P / 4] < before || munmap((int *)m, 2 * P))
+                _exit(2);
+        }
+        _exit(0);
+    }
+    for (value = 1; value <= ROUNDS; ++value) {
+        CHECK(pwrite(fd, &value, sizeof(value), P) == sizeof(value));
+        *done = value;
+    }
+    for (int i = 0; i < READERS; ++i)
+        CHECK(wait(&status) > 0 && !status);
+    CHECK(!munmap((int *)done, P) && !close(fd) && !unlink(path));
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1)
+        return 0;
+    if (coherence("msync-coherence") || racing_faults("msync-race"))
+        return 1;
     char path[] = "msync-XXXXXX";
     int fd = mkstemp(path);
     CHECK(fd >= 0 && ftruncate(fd, SIZE) == 0);
@@ -39,7 +153,8 @@ int main(void) {
     p[2 * P + 6] = 'c';
     p[2 * P + 7] = 'd';
     CHECK(msync(p, 1, MS_SYNC) == 0);
-    CHECK(byte_at(fd, P + 2) == 'a' && byte_at(fd, 2 * P) == 0);
+    // Reads see stores that are still waiting for writeback.
+    CHECK(byte_at(fd, P + 2) == 'a' && byte_at(fd, 2 * P) == 'b');
     // A second store must re-dirty the same translation.
     p[2] = 'e';
     CHECK(msync(p, P, MS_ASYNC) == 0 && msync(p, P, MS_SYNC) == 0);

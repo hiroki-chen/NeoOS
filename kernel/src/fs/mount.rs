@@ -357,6 +357,13 @@ pub fn writable(node: &dyn INode) -> KResult<()> {
         Ok(())
     }
 }
+/// The inode below any read-only mounts.
+pub fn underlying(mut node: &dyn INode) -> &dyn INode {
+    while let Some(outer) = node.as_any_ref().downcast_ref::<ReadOnly>() {
+        node = &*outer.0;
+    }
+    node
+}
 impl INode for ReadOnly {
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize> {
         self.0.read_at(off, buf)

@@ -516,7 +516,7 @@ pub fn sys_truncate(thread: &Thread, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<u
         crate::fs::proc::check_access(&*inode, &proc.creds)?;
         inode
     };
-    inode.resize(size).map_err(fserror_to_kerror)?;
+    crate::mm::shared::resize(&*inode, size).map_err(fserror_to_kerror)?;
     update_inode_time(&inode, InodeOpType::MODIFY);
     Ok(0)
 }
