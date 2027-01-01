@@ -8,17 +8,17 @@ BUILD_DRIVER = RUSTFLAGS="$(DRIVER_FLAGS)" cargo build --release --target $(TARG
 # No symbol table is needed for R_X86_64_RELATIVE records.
 PACK := $(RUST_BIN)/rust-objcopy --allow-broken-links -O binary -j .next -j .rela.dyn
 
-.PHONY: all driver check
-all: build/nextctl build/echo.next build/boot_time.next
+.PHONY: all driver check bench
+all: build/nextctl build/echo.next build/boot_time.next build/perf.next build/activity.next
 
 build:
 	mkdir -p $@
 
-build/nextctl: src/nextctl.rs Cargo.toml Makefile | build
+build/nextctl: src/nextctl.rs src/maps.rs src/trace.rs Cargo.toml Makefile | build
 	cargo build --release --features cli --target $(USER_TARGET) --target-dir target --bin nextctl
 	cp target/$(USER_TARGET)/release/nextctl $@
 
-build/%.next: examples/%.rs src/lib.rs src/abi.rs Cargo.toml next.ld Makefile | build
+build/%.next: examples/%.rs src/lib.rs src/abi.rs src/trace.rs Cargo.toml next.ld Makefile | build
 	$(BUILD_DRIVER) --features examples --example $*
 	$(PACK) target/$(TARGET)/release/examples/$* $@
 
@@ -28,7 +28,10 @@ driver: | build
 	$(BUILD_DRIVER) --manifest-path "$(MANIFEST)" --bin "$(BIN)"
 	$(PACK) "target/$(TARGET)/release/$(BIN)" "build/$(BIN).next"
 
-check: all build/reject.next
+build/workload: workload.rs build/nextctl
+	rustc --edition=2021 --target $(USER_TARGET) -O -Cstrip=symbols workload.rs -o $@
+
+check bench: all build/reject.next build/workload
 	cargo test --lib
 	cd .. && cargo kbuild --release --work-dir next/build
-	python3 -B check.py
+	python3 -B check.py $(if $(filter bench,$@),--bench)

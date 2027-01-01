@@ -8,6 +8,7 @@ pub const STATE: usize = 4096;
 pub struct Manifest<'a> {
     pub name: &'a str,
     pub character: bool,
+    pub trace: bool,
     pub entry: usize,
     pub state_size: usize,
     pub image: &'a [u8],
@@ -24,6 +25,7 @@ pub fn prepare(bytes: &mut [u8], base: u64) -> Option<Manifest<'_>> {
     let word = |i| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
     let entry = word(12) as usize;
     let character = word(16) == 1;
+    let trace = word(16) == 2;
     let state_size = word(20) as usize;
     let end_image = word(56) as usize;
     let rela_size = word(60) as usize;
@@ -32,7 +34,8 @@ pub fn prepare(bytes: &mut [u8], base: u64) -> Option<Manifest<'_>> {
         || half(6) != 62 // EM_X86_64
         || word(8) as usize != bytes.len()
         || !(HEADER..end_image).contains(&entry)
-        || word(16) > 1
+        || word(16) > 2
+        || (trace && state_size != 0)
         || state_size > STATE
         || end_image.checked_add(rela_size)? != bytes.len()
     {
@@ -67,6 +70,7 @@ pub fn prepare(bytes: &mut [u8], base: u64) -> Option<Manifest<'_>> {
     Some(Manifest {
         name: core::str::from_utf8(&image[24..24 + end]).ok()?,
         character,
+        trace,
         entry,
         state_size,
         image,
@@ -100,6 +104,13 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    pub const fn trace(name: &str) -> Self {
+        Self {
+            kind: 2,
+            ..Self::new::<()>(name, false)
+        }
+    }
+
     pub const fn new<T>(name: &str, character: bool) -> Self {
         let src = name.as_bytes();
         assert!(!src.is_empty() && src.len() < 32 && src[0].is_ascii_alphanumeric());

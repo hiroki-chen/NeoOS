@@ -143,3 +143,112 @@ fn dispatch_validates_requests_and_return_counts() {
         assert_eq!(export::dispatch::<Counter>(&req, read), -22);
     }
 }
+
+#[test]
+fn trace_manifest_requires_separate_per_cpu_state() {
+    let mut bytes = image();
+    bytes[16] = 2;
+    bytes[20] = 0;
+    let manifest = prepare(&mut bytes, 0).unwrap();
+    assert!(manifest.trace && !manifest.character);
+    bytes[16] = 3;
+    assert!(prepare(&mut bytes, 0).is_none());
+}
+
+#[test]
+fn trace_rows_are_independent_and_saturating() {
+    use trace::*;
+    struct Waits;
+    impl TraceProgram for Waits {
+        const POINTS: u32 = FUTEX_WAIT;
+        const KEYS: &'static [&'static str] = &["count", "ns"];
+        fn observe(e: &Event, map: &mut PerCpuMap) {
+            map.add(0, 1);
+            map.add(1, e.elapsed_ns);
+        }
+    }
+    let config = Config::for_program::<Waits>();
+    assert_eq!(config.points, FUTEX_WAIT);
+    assert_eq!(&config.names[0][..6], b"count\0");
+    let mut rows = [PerCpuMap::default(); 2];
+    let event = Event {
+        pid: 5,
+        cpu: 1,
+        point: FUTEX_WAIT,
+        flags: 0,
+        elapsed_ns: 9,
+        held_ns: 0,
+        result: 0,
+        reserved: 0,
+    };
+    let row = &mut rows[1];
+    row.add(1, u64::MAX - 1);
+    row.add(COUNTERS, 1);
+    extern "C" fn clock() -> u64 {
+        0
+    }
+    let req = Request {
+        abi: ABI,
+        op: TRACE,
+        state_capacity: size_of::<PerCpuMap>() as u32,
+        state: (&raw mut *row).cast(),
+        data: core::ptr::from_ref(&event).cast_mut().cast(),
+        len: size_of::<Event>(),
+        offset: 0,
+        monotonic_ns: clock,
+    };
+    // SAFETY: The event and the exclusively borrowed CPU row are live.
+    assert_eq!(unsafe { trace::dispatch::<Waits>(&req) }, 0);
+    assert_eq!(&rows[1].values()[..2], &[1, u64::MAX]);
+    assert_eq!(rows[0].values(), &[0; COUNTERS]);
+}
+
+#[test]
+fn named_trace_subscriptions_are_ordered_and_validated() {
+    use trace::*;
+    struct Activity;
+    impl TraceProgram for Activity {
+        const EVENTS: &'static [&'static str] = &["sched_yield", "futex_*"];
+        const KEYS: &'static [&'static str] = &["events"];
+        fn observe(_: &Event, _: &mut PerCpuMap) {}
+    }
+    assert!(valid_name("sched:switch", false));
+    assert!(valid_name("*", true));
+    assert!(valid_name("futex_*", true));
+    assert!(!valid_name("futex_*", false));
+    assert!(!valid_name("fut*ex", true));
+    assert!(!valid_name("a**", true));
+    assert!(!valid_name("", true));
+    assert!(!valid_name("bad name", false));
+    assert!(!valid_name(
+        "123456789012345678901234567890123456789012345678",
+        false
+    ));
+
+    let mut config = Config::default();
+    let mut names = Selectors::default();
+    extern "C" fn clock() -> u64 {
+        0
+    }
+    let mut req = Request {
+        abi: ABI,
+        op: START,
+        state_capacity: 0,
+        state: core::ptr::null_mut(),
+        data: (&raw mut config).cast(),
+        len: size_of::<Config>(),
+        offset: 0,
+        monotonic_ns: clock,
+    };
+    // SAFETY: An older loader provides only Config. A named subscriber
+    // must reject that request before touching the absent state buffer.
+    assert_eq!(unsafe { trace::dispatch::<Activity>(&req) }, -95);
+    req.state = (&raw mut names).cast();
+    req.state_capacity = size_of::<Selectors>() as u32;
+    // SAFETY: Config and Selectors are live disjoint writable buffers.
+    assert_eq!(unsafe { trace::dispatch::<Activity>(&req) }, 0);
+    assert_eq!(config.points, 0);
+    assert_eq!(&names.0[0][..12], b"sched_yield\0");
+    assert_eq!(&names.0[1][..8], b"futex_*\0");
+    assert_eq!(names.0[2], [0; 48]);
+}

@@ -28,6 +28,14 @@ required-features = ["examples"]
 name = "reject"
 required-features = ["examples"]
 
+[[example]]
+name = "perf"
+required-features = ["examples"]
+
+[[example]]
+name = "activity"
+required-features = ["examples"]
+
 [profile.release]
 codegen-units = 1
 opt-level = "s"

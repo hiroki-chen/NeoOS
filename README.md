@@ -166,7 +166,8 @@ to [processes](kernel/src/process/), [filesystems](kernel/src/fs/) and
 The [Rust userspace](userspace/) includes PID 1, the shared syscall interface
 and the console login, sudo, su and passwd implementations.
 The [NeXT Rust SDK](next/README.md) supports runtime loading of trusted
-kernel extensions and character devices on x86-64.
+kernel extensions, character drivers and trace programs on x86-64.
+Use `nextctl trace list` to discover the running kernel's tracepoints.
 
 See the [development guide](doc/development.md) for disk formats, networking,
 debugging and tests. The [procfs guide](doc/procfs.md) describes process and

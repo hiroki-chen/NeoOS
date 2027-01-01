@@ -1,5 +1,7 @@
 //! NeXT v1. Modules are trusted native code with full kernel privileges.
 //! Only the initial user namespace's CAP_SYS_MODULE can install an image.
+pub(crate) mod trace;
+
 use neoos_next::abi::{self as format, Entry, Request, MAX_TRANSFER, READ, START, WRITE};
 
 use crate::{
@@ -27,6 +29,7 @@ struct Extension {
     entry: Entry,
     name: String,
     character: bool,
+    probe: Option<Arc<trace::Probe>>,
     size: usize,
     inode: usize,
     minor: usize,
@@ -69,7 +72,7 @@ fn install(bytes: &mut [u8]) -> KResult<usize> {
     if loaded.len() == SLOTS {
         return Err(Errno::ENOSPC);
     }
-    if spec.character && devfs::DEV_FS.has_device(spec.name) {
+    if (spec.character || spec.trace) && devfs::DEV_FS.has_device(spec.name) {
         return Err(Errno::EEXIST);
     }
     loaded.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
@@ -86,14 +89,24 @@ fn install(bytes: &mut [u8]) -> KResult<usize> {
         entry,
         name: spec.name.into(),
         character: spec.character,
+        probe: if spec.trace {
+            Some(trace::Probe::new(entry, loaded.len())?)
+        } else {
+            None
+        },
         size,
         inode: INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize,
         minor: loaded.len(),
         state: Mutex::new(state),
     });
-    module.call(START, 0, &mut []).map_err(fserror_to_kerror)?;
-    if spec.character {
+    if !spec.trace {
+        module.call(START, 0, &mut []).map_err(fserror_to_kerror)?;
+    }
+    if spec.character || spec.trace {
         devfs::DEV_FS.add_extension(module.name.clone(), module.clone())?;
+    }
+    if let Some(probe) = &module.probe {
+        probe.publish();
     }
     loaded.push(module);
     Ok(0)
@@ -150,7 +163,9 @@ pub(crate) async fn load(thread: &Thread, regs: [u64; SYSCALL_REGS_NUM]) -> KRes
 pub(crate) fn list() -> String {
     let mut out = String::new();
     for module in LOADED.read().iter() {
-        let kind = if module.character {
+        let kind = if module.probe.is_some() {
+            "trace"
+        } else if module.character {
             "char"
         } else {
             "extension"
@@ -170,14 +185,20 @@ pub(crate) fn list() -> String {
 impl INode for Extension {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> vfs::Result<usize> {
         let mut data = alloc::vec![0; buf.len().min(MAX_TRANSFER)];
-        let n = self.call(READ, offset, &mut data)?;
+        let n = match &self.probe {
+            Some(probe) => probe.read(offset, &mut data),
+            None => self.call(READ, offset, &mut data)?,
+        };
         buf[..n].copy_from_slice(&data[..n]);
         Ok(n)
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> vfs::Result<usize> {
         let mut data = buf[..buf.len().min(MAX_TRANSFER)].to_vec();
-        self.call(WRITE, offset, &mut data)
+        match &self.probe {
+            Some(probe) => probe.write(&data),
+            None => self.call(WRITE, offset, &mut data),
+        }
     }
 
     fn poll(&self) -> vfs::Result<PollStatus> {

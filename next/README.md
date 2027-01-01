@@ -1,25 +1,43 @@
-# NeXT · NeoOS 的 Rust 内核扩展
+# NeXT Rust extensions for NeoOS
 
-`neoos-next` 是一个无外部依赖的 `no_std` 库。x86-64 内核可在运行时加载单独构建的 `.next` 文件。内核只需预先包含加载器，以后增加驱动时无需重新链接内核。
+NeXT loads trusted Rust extensions into a running x86-64 NeoOS kernel.
+The `neoos-next` SDK is a dependency-free `no_std` crate. Once the kernel
+includes the loader, you can build and load a new character driver or
+subscribe to existing tracepoints without rebuilding the kernel.
 
-**只加载你信任的代码。** 扩展和内核拥有相同的权限。格式校验无法保证代码安全。v1 没有签名验证、沙箱或热卸载功能。扩展一旦启动成功，会保留至关机，更新已加载的同名驱动需要重启。建议先在一次性虚拟机中测试。
+**Load only code you trust.** Extensions run with full kernel privileges.
+The loader checks the image format but provides no signature verification,
+sandbox or bytecode verifier. A panic can crash the system. Loaded code
+stays resident until shutdown. Reboot to replace a loaded extension.
 
-## 构建和验收
+## Build and test
 
-从 NeoOS 仓库根目录运行，使用仓库的 Rust 工具链、GNU Make 和 `llvm-tools-preview` 提供的 `rust-objcopy`。
+From the repository root, use the pinned Rust toolchain, GNU Make and
+`rust-objcopy` from `llvm-tools-preview`.
 
 ```sh
 make -C next
 make -C next check
 ```
 
-第一条命令将 `nextctl`、`echo.next` 和 `boot_time.next` 写到 `next/build/`。第二条命令执行 Rust 单元测试，构建 Release 内核到 `next/build/esp/efi/boot/`，再启动临时虚拟机。测试会检查加载权限、错误回滚、设备名冲突、分段读取和跨进程读写。日志在 `next/build/ktest-{console,kernel}.log`。
+The first command writes `nextctl`, `echo.next`, `boot_time.next`, `perf.next`
+and `activity.next` to `next/build/`. The second runs the Rust unit tests,
+builds a release kernel under `next/build/esp/efi/boot/` and boots a disposable
+guest. It checks permissions, failed initialization, device name collisions,
+partial reads, cross-process writes, event discovery, wildcard subscriptions,
+exact futex counts and per-CPU totals. See `next/build/ktest-console.log` and
+`next/build/ktest-kernel.log` for details.
 
-在 Linux 宿主机上，测试需要 `test/busybox`、`mkapfs`、QEMU 和 KVM。直接在 NeoOS 内开发时，测试使用已有的 [ktest 中继](../tools/ktest.py) 和来宾的 `/busybox`。测试使用独立的临时磁盘，保留日常启动用的 `test/esp`。
+A Linux host needs `test/busybox`, `mkapfs`, QEMU and KVM. When running
+inside NeoOS, the tests use the existing [ktest relay](../tools/ktest.py)
+and the guest's `/busybox`. Both use a temporary disk and leave `test/esp`
+untouched.
 
-## 在 NeoOS 中加载
+## Load a character driver
 
-先启动包含 NeXT 的内核，确认存在 `/proc/next`。在来宾内构建，或将构建产物复制进来。在文件所在目录执行以下命令。
+Boot a kernel that exposes `/proc/next`. Build the examples in the guest
+or copy the binaries into it. Run these commands in the directory containing
+the binaries.
 
 ```sh
 sudo ./nextctl load boot_time.next
@@ -30,18 +48,145 @@ echo 'hello NeoOS' | sudo tee /dev/next_echo
 sudo cat /dev/next_echo
 ```
 
-第一次读取会看到 `Hello from Rust NeXT!`，第二次会看到 `hello NeoOS`。示例设备保存最后一次写入的数据，最多 512 字节。每次打开都有独立的读偏移量。`nextctl list` 读取 `/proc/next`，每行依次给出名称、类型、ABI 版本和文件字节数。只初始化的 `boot_time` 会记录加载时刻，不创建设备节点。
+The first read prints `Hello from Rust NeXT!`. The second prints `hello NeoOS`.
+The device remembers the most recent write of up to 512 bytes. Each open
+file description has its own read offset. The `boot_time` extension records
+its load time without creating a device.
 
-## 编写独立的 Rust 驱动
+`nextctl list` reads `/proc/next`. Each row gives the extension name, kind,
+ABI version and image size in bytes.
 
-新建一个 Cargo 二进制项目，例如 `cargo new --bin clockdev`。在其 `Cargo.toml` 的依赖表中加入 SDK，路径指向本机的 NeoOS 仓库。
+## Trace Kernel Turn and futex operations
+
+List the events built into the running kernel, load [perf.next](examples/perf.rs)
+and collect a sample.
+
+```sh
+./nextctl trace list
+sudo ./nextctl load perf.next
+sudo ./nextctl trace start perf
+# Run the workload here.
+sudo ./nextctl trace stop perf
+sudo ./nextctl map dump perf
+```
+
+Loading starts system-wide tracing immediately. Each `trace start` clears
+that program's counters and opens a new sampling interval. To follow every
+thread of an existing process, use `sudo ./nextctl trace start perf 123`
+with its global PID. Child processes have their own PIDs.
+
+You can read a running map, although different CPUs may be sampled at
+slightly different times. `trace stop` waits for in-flight callbacks to
+finish and freezes the counters. It leaves the program loaded. Operations
+that began before the current interval are excluded.
+
+`map dump` shows the total and each CPU with recorded data. Operations are
+attributed to the CPU that completed them. Times are cumulative nanoseconds.
+Overlapping waits can add up to more than the elapsed wall time.
+
+| Counters | Meaning |
+| --- | --- |
+| `turn_count`, `turn_contended` | Turns released and the subset that had to queue for a ticket |
+| `turn_wait_ns`, `turn_held_ns` | Time acquiring tickets and time holding the turn |
+| `wait_count`, `wait_fast`, `wait_bitset` | Completed waits, fast completions and WAIT_BITSET calls |
+| `wait_woken`, `wait_eagain`, `wait_timeout`, `wait_other` | Successful waits, changed values, timeouts and other errors |
+| `wait_ns` | Time in the completing wait path, including sleep and rescheduling |
+| `wake_count`, `wake_fast`, `wake_woken`, `wake_ns` | WAKE and WAKE_BITSET calls, fast completions, threads woken and time spent waking |
+
+Divide `turn_contended` by `turn_count` to estimate the fraction of turns
+that queued. Divide `turn_held_ns` by `turn_count` for mean hold time.
+Skip both calculations if the count is zero. A blocking syscall can span
+several turns. Futex retries count only on the path that finishes the
+operation. Early argument errors, cancelled futures, REQUEUE and internal
+kernel wakeups are excluded.
+
+To measure tracing overhead, run `make -C next bench`. After three warmups
+the guest alternates tracing on and off for seven rounds and reports median
+nanoseconds per syscall. Each single-threaded sample alternates 50,000
+stale WAIT calls that return EAGAIN with 50,000 WAKE calls that find no
+waiters, then runs 20,000 `getuid` calls through the regular syscall path.
+
+## Add a kernel tracepoint
+
+Emit an instantaneous event directly in the kernel at the point of interest.
+For example, [sys_sched_yield](../kernel/src/syscall/process.rs) uses one line.
+
+```rust
+crate::tracepoint!("sched_yield", pid = thread.execution.pid());
+```
+
+The macro declares the site and records it in a linker section. There is
+no central event enum to edit. Optional `result = value` and `flags = bits`
+arguments carry an `i64` and a `u32`. The macro skips argument evaluation
+when no program is listening, so keep side effects out of these expressions.
+
+For an operation with a separate start and finish, declare a reusable site
+with `crate::tracepoint!(static WAIT_POINT = "futex_wait");`. Call
+`WAIT_POINT.begin()` before the operation. A nonzero return is the starting
+TSC value. Pass it to `WAIT_POINT.emit(pid, start, end, held, flags, result)`
+after releasing any relevant locks. The kernel converts the elapsed and held
+cycles to nanoseconds. See [Kernel Turn](../kernel/src/process/execution.rs)
+for an example that dispatches after releasing the ticket.
+
+Rebuild and boot the kernel to add a new site. `nextctl trace list` reads
+`/proc/next_tracepoints` and lists each name once, even before the first
+event fires. A subscription covers every site with that name. Functions
+without instrumentation have no event to subscribe to.
+
+## Subscribe with a Rust macro
+
+The [activity example](examples/activity.rs) combines an exact event name
+with a prefix. It uses one counter for all matching futex events.
+
+```rust
+#![no_std]
+#![no_main]
+
+use neoos_next::tracepoint;
+
+tracepoint!(
+    "activity",
+    keys: ["yields", "futex_ops"],
+    "sched_yield" => |_, map| map.add(0, 1),
+    "futex_*" => |_, map| map.add(1, 1),
+);
+```
+
+The kernel resolves selectors at load time. Dispatch uses a per-site bitmap
+and a program-local handler index, so the event path performs no string
+matching. Several programs can subscribe to the same site independently.
+
+- Each program can specify up to 16 selectors. Use an exact name, a prefix
+  with one trailing `*`, or `*` for all events. Selectors are case-sensitive
+  and fit in 47 bytes. Event names accept ASCII letters, digits and `_ - . : /`.
+- Each selector must match at least one site. A missing match returns
+  `ENOENT`. Two selectors in one program matching the same site return
+  `EINVAL`. The kernel validates every selector before activating any.
+- Each CPU gets up to 16 saturating `u64` counters. Keys follow index order
+  and must be unique. Use 1 to 23 ASCII letters, digits or underscores.
+- Callbacks run concurrently on different CPUs, each with exclusive access
+  to its own counters. Keep callbacks short and bounded. They must never
+  block, allocate, reenter tracing, dereference user addresses or panic.
+
+For a custom dispatcher, implement [TraceProgram](src/trace.rs), set
+`EVENTS` and `KEYS`, and export it with `tracepoint!("name", Type);`.
+`event.point` contains a single bit corresponding to the matching selector
+in declaration order. Earlier v1 programs using the `POINTS` bitmask still
+work with the original Kernel Turn and futex events.
+
+## Build an independent Rust driver
+
+Create a binary crate with `cargo new --bin clockdev`. Add the SDK to the
+dependencies in its `Cargo.toml`, adjusting the path to your checkout.
 
 ```toml
 [dependencies]
 neoos-next = { path = "/home/neo/NeoOS/next" }
 ```
 
-把下面的代码保存为 `src/main.rs`。这个只读设备每次读取时采样单调时钟，返回小端序的纳秒值。可用 `sudo od -An -tu8 /dev/clockdev` 读取。
+Save the following as `src/main.rs`. The read-only device samples the
+monotonic clock on each read and returns nanoseconds as a little-endian
+64-bit integer.
 
 ```rust
 #![no_std]
@@ -70,31 +215,49 @@ impl CharDevice for Clock {
 character_device!("clockdev", Clock);
 ```
 
-在独立项目根目录执行，按需调整 SDK 路径。`BIN` 对应 Cargo 二进制目标名。
+From the new crate's directory, set `BIN` to the Cargo binary target name.
 
 ```sh
 SDK=/home/neo/NeoOS/next
 make -C "$SDK" driver MANIFEST="$PWD/Cargo.toml" BIN=clockdev
 ```
 
-结果是 `$SDK/build/clockdev.next`。构建规则使用 `x86_64-unknown-none`、位置无关代码和 [next.ld](next.ld)。交给内核加载的是 `.next` 文件。中间 ELF 仅供构建时使用。
+The build uses `x86_64-unknown-none`, position-independent code and
+[next.ld](next.ld). Load `$SDK/build/clockdev.next` in NeoOS and run
+`sudo od -An -tu8 /dev/clockdev`. The same build command works for an
+independent trace program.
 
-## 接口与生命周期
+## Lifecycle and ABI
 
-- [`Extension::start`](src/lib.rs) 接收 `Host`，返回一个实现了 `Send + 'static` 的状态对象。初始化失败时返回 `Err(Error::Invalid)` 等错误，内核回收映射并保留设备名供后续使用。扩展自行产生的外部副作用需要自己清理。
-- 只需要初始化时，用 [`extension!("name", Type)`](examples/boot_time.rs)。要发布字符设备，再实现 `CharDevice` 并使用 [`character_device!("name", Type)`](examples/echo.rs)。两种宏都生成元数据、入口、ABI 转换和 panic 处理器。每个文件只能有一个声明。
-- 读写回调同步执行。同一扩展的调用串行化，传入 `&mut self`、偏移量和内核缓冲区。返回实际处理的字节数，读取返回零表示 EOF。未实现的读写操作默认返回 `Error::Unsupported`。回调不能阻塞、重入或 panic。panic 会触发 CPU 异常，可能导致系统崩溃。
-- v1 支持初始化和同步字符设备。当前 `Host` 仅提供 `monotonic_ns()`。总线枚举、硬件中断、DMA、异步等待和块设备接口尚未开放。
+[`Extension::start`](src/lib.rs) receives a `Host` and returns state that
+implements `Send + 'static`. If initialization returns an error, the kernel
+reclaims the mapping and leaves the name available. The extension must
+undo any external side effects itself.
 
-## v1 限制
+Use [extension!](examples/boot_time.rs) for initialization alone or implement
+`CharDevice` and use [character_device!](examples/echo.rs) for a device.
+Each image has one export macro. The SDK generates the metadata, entry
+point, ABI conversion and panic handler.
 
-| 项目 | 约束 |
+Device reads and writes run synchronously and are serialized per device.
+Callbacks receive `&mut self`, an offset and a kernel buffer. Return the
+number of bytes handled, or zero at EOF on reads. Unimplemented operations
+return `Error::Unsupported`. Device callbacks must never block, reenter the
+driver or panic.
+
+| v1 interface | Limit |
 | --- | --- |
-| 加载 | 初始用户命名空间的有效 `CAP_SYS_MODULE`，`finit_module(fd, "", 0)` |
-| 设备 | 每个驱动一个 `/dev/<name>`，root 所有，权限 `0600` |
-| 名称 | 1 到 31 个 ASCII 字符，首字符为字母或数字，其余可额外使用 `_`、`-`、`.` |
-| 容量 | 最多 32 个扩展，每个文件最多 64 KiB |
-| 状态 | 最多 4096 字节，对齐不超过 8 字节，不能使用可写全局变量或 TLS |
-| I/O | 每次回调最多 4096 字节，可以短读写 |
+| Loading | Effective `CAP_SYS_MODULE` in the initial user namespace, via `finit_module(fd, "", 0)` |
+| Device or trace program | One root-owned `/dev/<name>` node with mode `0600` |
+| Extension name | 1 to 31 ASCII characters, starting with a letter or digit, with `_`, `-` and `.` allowed thereafter |
+| Capacity | 32 extensions, up to 64 KiB per image |
+| Device or initialization state | Up to 4096 bytes, alignment at most 8 bytes, no writable globals or TLS |
+| Device I/O | Up to 4096 bytes per callback, short reads and writes allowed |
+| Host services | `monotonic_ns()` only. Bus enumeration, IRQs, DMA, asynchronous waits and block devices are unavailable |
 
-[共享 ABI](src/abi.rs) 使用 64 字节小端文件头和版本化的 `repr(C)` 请求。内核和扩展之间不传递 Rust trait 对象。加载器只接受目标位于映像内部且无需外部符号的 `R_X86_64_RELATIVE` 重定位。内核先在私有副本中应用重定位，再将代码与只读数据映射到仅限内核访问的可执行页。可变状态单独分配。
+The [shared ABI](src/abi.rs) uses a 64-byte little-endian header and a
+versioned `repr(C)` request. Rust trait objects never cross the boundary.
+The loader accepts only symbol-free `R_X86_64_RELATIVE` relocations within
+the image. It applies them to a private copy before mapping executable code
+and constants into supervisor-only, read-only pages. Mutable state lives in
+a separate allocation.

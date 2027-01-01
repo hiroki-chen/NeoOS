@@ -629,7 +629,11 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
 
 pub fn register(process: &Arc<Mutex<Process>>, id: u64) {
     let mut table = KERNEL_PROCESS_LIST.write();
-    process.lock().process_id = id;
+    {
+        let mut p = process.lock();
+        p.process_id = id;
+        p.execution.set_pid(id);
+    }
     table.insert(id, process.clone());
     // Create /proc.
     PROC_FS.add_new(id, Arc::downgrade(process));

@@ -1,6 +1,7 @@
 //! Syscall interfaces for process and thread.
 
 use alloc::{string::String, sync::Arc, vec::Vec};
+use neoos_next::trace as point;
 use rcore_fs::vfs::INode;
 
 use crate::{
@@ -167,6 +168,37 @@ fn futex_op(op: u32, bits: u32) -> KResult<(u32, u32)> {
     Ok((cmd, mask))
 }
 
+crate::tracepoint!(static WAIT_POINT = "futex_wait");
+crate::tracepoint!(static WAKE_POINT = "futex_wake");
+
+#[inline]
+fn trace_futex(thread: &Thread, start: u64, cmd: u32, fast: bool, result: i64) {
+    if start != 0 {
+        let end = crate::arch::cpu::tsc();
+        let point = if matches!(cmd, FUTEX_WAKE | FUTEX_WAKE_BITSET) {
+            &WAKE_POINT
+        } else {
+            &WAIT_POINT
+        };
+        let mut flags = if fast { point::FAST } else { 0 };
+        if matches!(cmd, FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET) {
+            flags |= point::BITSET;
+        }
+        point.emit(thread.execution.pid(), start, end, 0, flags, result);
+    }
+}
+
+#[inline]
+fn futex_wake(thread: &Thread, addr: u64, count: u64, mask: u32, cmd: u32, fast: bool) -> usize {
+    let start = WAKE_POINT.begin();
+    let woken = thread
+        .execution
+        .futexes
+        .wake_mask(addr, count as u32 as usize, mask);
+    trace_futex(thread, start, cmd, fast, woken as i64);
+    woken
+}
+
 /// No user references or reservation handles survive a trip through the ticket queue.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FastSnapshot {
@@ -247,8 +279,6 @@ impl<'a> FastSyscalls<'a> {
         ctx: &Context,
         last_wait_woken: bool,
     ) -> Option<u64> {
-        use core::sync::atomic::Ordering;
-
         super::syscall_hook();
         if !self.snapshot.valid(thread) {
             return None;
@@ -285,63 +315,79 @@ impl<'a> FastSyscalls<'a> {
             {
                 let (cmd, mask) = futex_op(op as u32, bits as u32).ok()?;
                 if matches!(cmd, FUTEX_WAKE | FUTEX_WAKE_BITSET) {
-                    return Some(thread.execution.futexes.wake_mask(
-                        addr,
-                        value as u32 as usize,
-                        mask,
-                    ) as u64);
+                    return Some(futex_wake(thread, addr, value, mask, cmd, true) as u64);
                 }
                 // Validate even a stale wait's timeout in the full syscall.
                 if timeout != 0 {
                     return None;
                 }
-                let word = match self.word {
-                    Some(word) if word.as_ptr() as u64 == addr => word,
-                    _ => {
-                        let word = crate::sync::futex::resident_word(
-                            thread,
-                            addr,
-                            cmd == FUTEX_WAIT && last_wait_woken,
-                        )?;
-                        self.word = Some(word);
-                        word
-                    }
-                };
-                let stale = || word.load(Ordering::SeqCst) != value as u32;
-                if stale() {
-                    return Some(-(Errno::EAGAIN as i64) as u64);
+                let start = WAIT_POINT.begin();
+                let result = self.try_wait(thread, addr, cmd, value, last_wait_woken);
+                // A miss is retried by sys_futex. Count only the path that
+                // completes the operation, never both attempts.
+                if let Some(code) = result {
+                    trace_futex(thread, start, cmd, true, code as i64);
                 }
-                // A busy process can have many callers retrying a rapidly
-                // changing lock word. Leave those on the FIFO path unless
-                // the thread's last slow WAIT actually received a wake.
-                let idle = thread.execution.turn_idle();
-                if !idle && (cmd != FUTEX_WAIT || !last_wait_woken) {
-                    return None;
-                }
-                // When other threads are queued, give a short lock
-                // handoff more time and rejoin the FIFO on a change.
-                // An immediate retry here can starve the lock holder.
-                let spins = if idle { 12 } else { 24 };
-                for _ in 0..spins {
-                    core::hint::spin_loop();
-                    if stale() {
-                        return idle.then_some(-(Errno::EAGAIN as i64) as u64);
-                    }
-                }
-                if cmd == FUTEX_WAIT
-                    && thread.execution.futexes.try_handoff(
-                        word,
-                        value as u32,
-                        thread.id(),
-                        last_wait_woken,
-                    )
-                {
-                    return Some(0);
-                }
-                None
+                result
             }
             _ => None,
         }
+    }
+
+    #[inline]
+    fn try_wait(
+        &mut self,
+        thread: &'a Thread,
+        addr: u64,
+        cmd: u32,
+        value: u64,
+        last_wait_woken: bool,
+    ) -> Option<u64> {
+        use core::sync::atomic::Ordering;
+        let word = match self.word {
+            Some(word) if word.as_ptr() as u64 == addr => word,
+            _ => {
+                let word = crate::sync::futex::resident_word(
+                    thread,
+                    addr,
+                    cmd == FUTEX_WAIT && last_wait_woken,
+                )?;
+                self.word = Some(word);
+                word
+            }
+        };
+        let stale = || word.load(Ordering::SeqCst) != value as u32;
+        if stale() {
+            return Some(-(Errno::EAGAIN as i64) as u64);
+        }
+        // A busy process can have many callers retrying a rapidly
+        // changing lock word. Leave those on the FIFO path unless
+        // the thread's last slow WAIT actually received a wake.
+        let idle = thread.execution.turn_idle();
+        if !idle && (cmd != FUTEX_WAIT || !last_wait_woken) {
+            return None;
+        }
+        // When other threads are queued, give a short lock
+        // handoff more time and rejoin the FIFO on a change.
+        // An immediate retry here can starve the lock holder.
+        let spins = if idle { 12 } else { 24 };
+        for _ in 0..spins {
+            core::hint::spin_loop();
+            if stale() {
+                return idle.then_some(-(Errno::EAGAIN as i64) as u64);
+            }
+        }
+        if cmd == FUTEX_WAIT
+            && thread.execution.futexes.try_handoff(
+                word,
+                value as u32,
+                thread.id(),
+                last_wait_woken,
+            )
+        {
+            return Some(0);
+        }
+        None
     }
 }
 
@@ -391,10 +437,7 @@ pub async fn sys_futex(
         if !crate::memory::check_within_user(addr, 4) {
             return Err(Errno::EFAULT);
         }
-        return Ok(thread
-            .execution
-            .futexes
-            .wake_mask(addr, value as u32 as usize, mask));
+        return Ok(futex_wake(thread, addr, value, mask, cmd, false));
     }
     // WAIT uses a relative interval. WAIT_BITSET supplies an absolute
     // deadline in the same clock domain as clock_gettime.
@@ -412,7 +455,15 @@ pub async fn sys_futex(
     if ordinary {
         ctx.last_wait_woken = false;
     }
+    let start = WAIT_POINT.begin();
     let result = crate::sync::futex::wait(thread, addr, value as u32, mask, deadline).await;
+    trace_futex(
+        thread,
+        start,
+        cmd,
+        false,
+        result.map_or_else(|err| -(err as i64), |n| n as i64),
+    );
     if ordinary {
         ctx.last_wait_woken = result.is_ok();
     }
@@ -792,6 +843,7 @@ pub async fn sys_sched_yield(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
+    crate::tracepoint!("sched_yield", pid = thread.execution.pid());
     crate::process::Yield::default().await;
     Ok(0)
 }

@@ -1,11 +1,13 @@
 //! NeXT v1. Implement [`Extension`] for boot-lifetime state and optionally
-//! [`CharDevice`] for a devfs node. Callbacks are synchronous and serialized
-//! per module. They run in kernel context and must not block or panic.
+//! [`CharDevice`] for a devfs node. Device callbacks are serialized per
+//! module. [`trace::TraceProgram`] callbacks can run concurrently on different
+//! CPUs. All callbacks run in kernel context and must not block or panic.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[doc(hidden)]
 pub mod abi;
+pub mod trace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -91,18 +93,14 @@ pub mod export {
 
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __next_export {
-    ($name:literal, $ty:ty, $character:expr, $io:expr) => {
+macro_rules! __next_image {
+    ($meta:expr, |$req:ident| $body:block) => {
         #[used]
         #[unsafe(link_section = ".next.meta")]
-        static NEXT_META: $crate::abi::Metadata =
-            $crate::abi::Metadata::new::<$ty>($name, $character);
+        static NEXT_META: $crate::abi::Metadata = $meta;
 
         #[unsafe(no_mangle)]
-        unsafe extern "C" fn next_entry(req: *const $crate::abi::Request) -> i64 {
-            let io: fn(&mut $ty, u16, u64, &mut [u8]) -> $crate::Result<usize> = $io;
-            unsafe { $crate::export::dispatch::<$ty>(req, io) }
-        }
+        unsafe extern "C" fn next_entry($req: *const $crate::abi::Request) -> i64 $body
 
         #[cfg(target_os = "none")]
         #[panic_handler]
@@ -110,6 +108,20 @@ macro_rules! __next_export {
             // Native modules cannot unwind across the kernel ABI.
             unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
         }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __next_export {
+    ($name:literal, $ty:ty, $character:expr, $io:expr) => {
+        $crate::__next_image!(
+            $crate::abi::Metadata::new::<$ty>($name, $character),
+            |req| {
+                let io: fn(&mut $ty, u16, u64, &mut [u8]) -> $crate::Result<usize> = $io;
+                unsafe { $crate::export::dispatch::<$ty>(req, io) }
+            }
+        );
     };
 }
 

@@ -1,3 +1,4 @@
+mod maps;
 use std::{env, fs, io, os::fd::AsRawFd, process::ExitCode};
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
@@ -11,6 +12,13 @@ fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [cmd] if cmd == "list" => print!("{}", fs::read_to_string("/proc/next")?),
+        [cmd, action] if cmd == "trace" && action == "list" => {
+            print!("{}", fs::read_to_string("/proc/next_tracepoints")?)
+        }
+        [cmd, action, name] if cmd == "map" && action == "dump" => maps::dump(name)?,
+        [cmd, action, name] if cmd == "trace" && action == "stop" => maps::control(name, false, None)?,
+        [cmd, action, name] if cmd == "trace" && action == "start" => maps::control(name, true, None)?,
+        [cmd, action, name, pid] if cmd == "trace" && action == "start" => maps::control(name, true, Some(pid))?,
         [cmd, path] if cmd == "load" => {
             // Only the NeXT-enabled NeoOS kernel provides this interface.
             fs::metadata("/proc/next")
@@ -24,7 +32,7 @@ fn run() -> io::Result<()> {
         }
         _ => {
             return Err(io::Error::other(
-                "usage: nextctl list | nextctl load DRIVER.next",
+                "usage: nextctl list | load DRIVER.next | trace list | trace start NAME [PID] | trace stop NAME | map dump NAME",
             ))
         }
     }
