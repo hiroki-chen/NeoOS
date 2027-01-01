@@ -253,7 +253,7 @@ impl Thread {
     /// 7ffdbed9b000-7ffdbed9e000 r--p 00000000 00:00 0                          [vvar]
     /// 7ffdbed9e000-7ffdbed9f000 r-xp 00000000 00:00 0                          [vdso]
     /// ```
-    fn prepare_user_stack(vm: &mut MemoryManager<KernelPageTable>, init: InitInfo) -> usize {
+    fn prepare_user_stack(vm: &mut MemoryManager<KernelPageTable>, init: &InitInfo) -> usize {
         let sp = init.stack_pointer();
         let mapped_start = sp & !(PAGE_SIZE - 1);
         let flags = ArenaFlags {
@@ -364,6 +364,7 @@ impl Thread {
             vm: vm.clone(),
             exec_path: lock.exec_path.clone(),
             cmdline: lock.cmdline.clone(),
+            auxv: lock.auxv.clone(),
             start_ticks: super::usage::uptime_ticks(),
             cwd: lock.cwd.clone(),
             umask: lock.umask,
@@ -449,7 +450,7 @@ impl Thread {
         vm: &mut MemoryManager<KernelPageTable>,
         creds: &super::credentials::Credentials,
         resolve: impl FnOnce(&str) -> KResult<(Arc<dyn INode>, String)>,
-    ) -> KResult<(u64, u64)> {
+    ) -> KResult<(u64, u64, Arc<[u8]>)> {
         let elf = ElfFile::load(inode, creds, ElfRole::Program)?;
         let interpreter = if let Some(path) = &elf.interpreter {
             let (ld, path) = resolve(path)?;
@@ -486,10 +487,10 @@ impl Thread {
         if let Some((path, loader)) = interpreter {
             loader.map(vm, &path);
         }
-        vm.set_heap_end(elf.range.end);
+        vm.set_heap_end(elf.heap_start());
         vm.set_reserved();
 
-        Ok((Self::prepare_user_stack(vm, init) as u64, entry))
+        Ok((Self::prepare_user_stack(vm, &init) as u64, entry, init.auxv))
     }
 
     pub fn create(
@@ -507,7 +508,7 @@ impl Thread {
             argv: args,
             envp,
         };
-        let (stack_top, elf_entry) =
+        let (stack_top, elf_entry, auxv) =
             Self::create_memory(inode, name, args, &mut vm, &creds, |path| {
                 super::walk(ROOT_INODE.clone(), "", path, true, &creds)
                     .map(|(inode, path, _)| (inode, path))
@@ -554,6 +555,7 @@ impl Thread {
                 vm: vm.clone(),
                 exec_path: path.into(),
                 cmdline,
+                auxv,
                 start_ticks: super::usage::uptime_ticks(),
                 cwd: "/".into(),
                 umask: 0o022,

@@ -31,7 +31,7 @@ use crate::{
     },
     process::{
         credentials::Credentials,
-        ld::{AT_BASE, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM},
+        ld::{AT_BASE, AT_CLKTCK, AT_ENTRY, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM},
     },
 };
 
@@ -181,14 +181,12 @@ impl ElfFile {
             }
         }
 
-        // Only ET_DYN images can be relocated. Place the interpreter below
-        // the stack, preserving the largest LOAD alignment for both images.
+        // When invoked directly, ld-musl is itself an ET_DYN program with
+        // no PT_INTERP. Keep the usual ET_EXEC addresses free in both cases.
         let top = USER_STACK_START as u64;
-        let bias = match (header.e_type, role) {
-            (ET_DYN, ElfRole::Program) => ELF_DEFAULT_ENTRY.max(align),
-            (ET_DYN, ElfRole::Interpreter) => {
-                top.checked_sub(end).ok_or(Errno::ENOMEM)? & !(align - 1)
-            }
+        let bias = match header.e_type {
+            ET_DYN if interpreter.is_some() => ELF_DEFAULT_ENTRY.max(align),
+            ET_DYN => top.checked_sub(end).ok_or(Errno::ENOMEM)? & !(align - 1),
             _ => 0,
         };
         if end > top || bias > top - end || start + bias == 0 {
@@ -205,6 +203,16 @@ impl ElfFile {
         })
     }
 
+    /// A standalone loader ends at the stack. Leave space for the program
+    /// it will map and for subsequent allocations below the loader.
+    pub fn heap_start(&self) -> u64 {
+        if self.bias != 0 && self.interpreter.is_none() {
+            ELF_DEFAULT_ENTRY
+        } else {
+            self.range.end
+        }
+    }
+
     pub fn get_auxv(&self, interpreter_base: u64) -> BTreeMap<u8, usize> {
         let mut auxv = BTreeMap::from([
             (AT_BASE, interpreter_base as usize),
@@ -212,6 +220,7 @@ impl ElfFile {
             (AT_PHENT, SIZEOF_PHDR),
             (AT_PHNUM, self.program_headers.len()),
             (AT_PAGESZ, PAGE_SIZE),
+            (AT_CLKTCK, 100), // x86-64 USER_HZ, as in /proc/PID/stat.
         ]);
         if let Some(phdr) = self.phdr {
             auxv.insert(AT_PHDR, (self.bias + phdr) as usize);

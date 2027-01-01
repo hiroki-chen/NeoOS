@@ -92,6 +92,8 @@ pub struct Process {
     pub exec_path: String,
     /// NUL-separated arguments from the last successful exec, shared across fork.
     pub cmdline: Arc<str>,
+    /// Original ELF auxiliary vector through AT_NULL, shared across fork.
+    pub(crate) auxv: Arc<[u8]>,
     /// Process creation in USER_HZ ticks since boot, retained across exec.
     pub start_ticks: u64,
     /// Working directory.

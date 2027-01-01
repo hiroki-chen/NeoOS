@@ -375,13 +375,13 @@ ssh -p 2222 neo@127.0.0.1 'bash -s' < tools/install-gcc95-dynamic.sh
 
 After installation, plain `gcc` and `g++` link dynamically. Use `-static`
 to request a static executable. Inspect dependencies with `readelf -d`.
-For a non-PIE executable, invoking musl manually with `--list` can fail
-because the standalone loader and executable both use address `0x400000`.
-To see resolved C++ library paths, use a PIE binary.
+The standalone musl loader can list dependencies and run both PIE and
+fixed-address executables.
 
 ```sh
-g++ -O2 -std=c++17 -pthread -fPIE -pie main.cc -o main
+g++ -O2 -std=c++17 -pthread -no-pie main.cc -o main
 /lib/ld-musl-x86_64.so.1 --list ./main
+/lib/ld-musl-x86_64.so.1 ./main
 ```
 
 On older TinyCC images, `/usr/lib` can contain `libc.a` alone. Passing

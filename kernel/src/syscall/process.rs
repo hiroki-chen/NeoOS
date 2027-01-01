@@ -583,7 +583,7 @@ pub fn sys_execve(
         argv: args,
         envp,
     };
-    let (stack_top, elf_entry) =
+    let (stack_top, elf_entry, auxv) =
         Thread::create_memory(&inode, &executable, args, &mut vm, &creds, |path| {
             proc.resolve_at(crate::fs::AT_FDCWD as _, path, true, &creds)
         })?;
@@ -612,6 +612,7 @@ pub fn sys_execve(
     crate::process::posix_timer::cancel_all(&mut proc);
     proc.execed = true;
     proc.cmdline = cmdline;
+    proc.auxv = auxv;
     proc.name = name.into();
     proc.exec_path = executable;
     crate::fs::proc::PROC_FS.refresh(&proc);

@@ -65,6 +65,11 @@ static int rejected_images(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--via-loader")) {
+        // With an explicit loader the kernel's auxv describes musl itself.
+        CHECK(__ehdr_start.e_type == ET_EXEC && neoos_next() == 42);
+        return 0;
+    }
     const Elf64_Ehdr *ld = (void *)getauxval(AT_BASE);
     CHECK(ld && !memcmp(ld->e_ident, ELFMAG, SELFMAG) && ld->e_type == ET_DYN);
     CHECK(getauxval(AT_ENTRY) == (unsigned long)_start);
@@ -96,6 +101,10 @@ int main(int argc, char **argv) {
     pid_t child;
     int status;
     CHECK(posix_spawn(&child, args[1], NULL, NULL, args, env) == 0);
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    // musl must be able to map a non-PIE executable at its link address.
+    char *direct[] = {"/lib/ld-musl-x86_64.so.1", args[1], "--via-loader", NULL};
+    CHECK(posix_spawn(&child, direct[0], NULL, NULL, direct, env) == 0);
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     puts("dynamic test PASSED");
     return 0;
