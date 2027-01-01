@@ -261,6 +261,15 @@ int main(int argc, char **argv) {
     CHECK(close(open("private", O_CREAT | O_WRONLY, 0600)) == 0);
     CHECK(close(open("group", O_CREAT | O_WRONLY, 0640)) == 0);
     CHECK(chown("group", 0, 100) == 0);
+    // Timestamps have one-second resolution. Both calls must advance ctime
+    // without touching mtime, and chmod must keep the sticky bit.
+    struct stat before, after;
+    CHECK(stat("sticky", &before) == 0 && sleep(1) == 0);
+    CHECK(chmod("sticky", 01777) == 0 && stat("sticky", &after) == 0);
+    CHECK((after.st_mode & 07777) == 01777 && after.st_ctime > before.st_ctime);
+    CHECK(after.st_mtime == before.st_mtime && sleep(1) == 0);
+    CHECK(chown("sticky", 0, 0) == 0 && stat("sticky", &before) == 0);
+    CHECK(before.st_ctime > after.st_ctime && before.st_mtime == after.st_mtime);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) _exit(child());

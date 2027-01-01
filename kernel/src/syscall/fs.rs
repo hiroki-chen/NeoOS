@@ -1571,6 +1571,12 @@ pub fn sys_setattr(thread: &Thread, syscall: u64, regs: [u64; SYSCALL_REGS_NUM])
             meta.mode &= !0o6000;
         }
     }
+    // Use whole seconds like update_inode_time, so that a later write within
+    // the same second cannot move ctime backwards.
+    meta.ctime = Timespec {
+        sec: crate::time::realtime()?.as_secs() as _,
+        nsec: 0,
+    };
     inode.set_metadata(&meta).map_err(fserror_to_kerror)?;
     Ok(0)
 }

@@ -45,12 +45,16 @@ root:x:0:0:root:/root:./busybox
     if [ ! -e /home/neo ] && [ ! -L /home/neo ]; then
         mkdir -m 700 /home/neo && chown 1000:1000 /home/neo || return 1
     fi
-    [ -d /tmp ] || mkdir /tmp || return 1
-    [ ! -L /tmp ] && chmod 1777 /tmp || return 1
     : > /etc/.neoos-accounts
 }
 if [ ! -e /etc/.neoos-accounts ]; then
     setup_accounts "$1" "$2" || echo 'init: account setup failed' >&2
+fi
+
+# Repair /tmp on every boot. Without mode 1777 ordinary users either cannot
+# create files there or can remove each other's. Leave a local symlink alone.
+if [ ! -L /tmp ]; then
+    { [ -d /tmp ] || mkdir /tmp; } && chmod 1777 /tmp || echo 'init: cannot prepare /tmp' >&2
 fi
 
 # An empty marker identifies a pre-Bash installation. Migrate exactly the

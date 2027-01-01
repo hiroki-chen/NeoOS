@@ -188,9 +188,10 @@ Files created in this directory inherit group `dev`. Use
 
 To upgrade an existing disk, run `cargo krun --release --reuse-disk`.
 On first boot, init upgrades the original account templates and prepares
-the home directories and sticky `/tmp`. It preserves customized account
-databases apart from adding the sudo group. On a customized disk, create
-the desired accounts yourself. Existing images keep their sample binaries.
+the home directories. It preserves customized account databases apart from
+adding the sudo group. Every boot restores `/tmp` to mode 1777 unless it
+is a symbolic link. On a customized disk, create the desired accounts
+yourself. Existing images keep their sample binaries.
 Use a fresh image to get the new `/bin/credentials_test` program.
 
 ## TinyCC
