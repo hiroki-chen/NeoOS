@@ -33,10 +33,16 @@ is [restored](#restore-the-second-system). Its files stay.
 Back up the Mac first. Keep a second Mac at hand, which can also revive the
 target in DFU mode.
 
-1. Build m1n1 on a Mac. T6050 needs patches. These revisions are the ones the
-   [m5pro-linux](https://github.com/rolotrealanis98/m5pro-linux/blob/main/SOURCES.md)
-   project installed on a J716s. The compiler flags are its workaround for
-   Homebrew's Clang.
+m1n1 runs on the firmware of the second system. Its T6050 support was first
+tested with macOS 26.2 and 27.0 betas. Before macOS 27.3 the firmware starts
+only one core, which is all the kernel uses.
+
+1. Build m1n1 on a Mac. T6050 needs patches from the
+   [m5pro-linux](https://github.com/rolotrealanis98/m5pro-linux) project.
+   Patch 14 shrinks the image to 4 MiB. Newer firmware was
+   [reported](https://github.com/rolotrealanis98/m5pro-linux/blob/main/docs/community-2026-11-05.md)
+   to reject the larger unpatched one. The compiler flags are the project's
+   workaround for Homebrew's Clang.
 
    ```sh
    brew install llvm lld make imagemagick
@@ -45,25 +51,27 @@ target in DFU mode.
    git clone --recursive https://github.com/AsahiLinux/m1n1.git
    cd m1n1
    git checkout -b t6050 7cde7d1a
-   git am ../m5pro-linux/patches/m1n1/000*.patch ../m5pro-linux/patches/m1n1/001[0-2]*.patch
+   git am ../m5pro-linux/patches/m1n1/000*.patch ../m5pro-linux/patches/m1n1/001[0-4]*.patch
    gmake EXTRA_CFLAGS="-Wstack-usage=2048 -march=armv8.4-a"
-   # iBoot rejects sizes that are not a multiple of 16 KiB. Expect 0.
-   echo $(($(stat -f %z build/m1n1.bin) % 16384))
+   stat -f %z build/m1n1.bin    # expect 4194304
    ```
 
-2. On the target, copy `build/m1n1.bin` to `/Users/Shared` of the second
-   system. Note that system's volume group UUID from
+   The size must be a multiple of 16 KiB in any case.
+
+2. On the target, copy `build/m1n1.bin` to `Users/Shared` on the data volume
+   of the second system. Note that system's volume group UUID from
    `diskutil apfs listVolumeGroups`.
 3. Select the second system in System Settings > General > Startup Disk. The
    recovery environment has to belong to the system that is changed.
 4. Shut down. Hold the power button until the startup options appear, then
    choose Options and open Utilities > Terminal.
-5. Check the name of the volume in `/Volumes` and that `bputil -d` reports
-   the expected UUID. Then lower the security of this system only and install
-   m1n1. The file is on the data volume, which may need unlocking in Disk
-   Utility.
+5. The first command below must report the one true recoveryOS and that it is
+   paired with the UUID. Otherwise stop and repeat step 3. The other commands
+   lower the security of this system only and install m1n1. Unlock the data
+   volume in Disk Utility if it is not in `/Volumes`.
 
    ```sh
+   bputil -d -v UUID
    bputil -nc -v UUID
    kmutil configure-boot -c "/Volumes/SECOND - Data/Users/Shared/m1n1.bin" \
      --raw --entry-point 2048 --lowest-virtual-address 0 -v "/Volumes/SECOND"
@@ -104,6 +112,8 @@ NeoOS: 11 timer ticks, 6 from EL0
 NeoOS: finished, hold the power button to turn off
 ```
 
+- If macOS reports that the custom kernel failed to boot, iBoot refused m1n1.
+  Start the main system from the startup options.
 - If m1n1's text stays on the display, the kernel stopped before it found
   the framebuffer.
 - Zero timer ticks mean that the timer FIQ does not arrive. The other checks
