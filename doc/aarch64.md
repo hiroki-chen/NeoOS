@@ -70,6 +70,7 @@ The page table builder also has host tests, including RAM above 1 TiB.
 
 ```sh
 rustc --edition=2021 --test tools/arm_tables.rs -o arm-tables && ./arm-tables
+rustc --edition=2021 --test tools/mtp.rs -o mtp-test && ./mtp-test
 ```
 
 ### Output and disk lifetime

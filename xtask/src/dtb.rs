@@ -59,7 +59,7 @@ pub fn j716s() -> Vec<u8> {
         dt.node("chosen", |dt| {
             dt.bus(2, 2);
             dt.prop("ranges", b"");
-            // There is no keyboard driver yet, so show what works.
+            // Show what works before the shell starts.
             dt.prop("bootargs", b"/etc/selftest.sh\0");
             dt.node("framebuffer", |dt| {
                 dt.prop("compatible", b"simple-framebuffer\0");
@@ -80,6 +80,17 @@ pub fn j716s() -> Vec<u8> {
             dt.bus(2, 2);
             dt.prop("compatible", b"simple-bus\0");
             dt.prop("ranges", b"");
+            // These are the CPU control, the mailbox and the FIFO data of the
+            // MTP coprocessor. Linux describes them as four separate devices.
+            dt.node("keyboard@294600000", |dt| {
+                dt.prop("compatible", b"neoos,mtp-keyboard\0");
+                let registers = [
+                    [0x2, 0x9460_0000, 0, 0x4000],
+                    [0x2, 0x9460_8000, 0, 0x4000],
+                    [0x2, 0x94b3_4000, 0, 0x1000],
+                ];
+                dt.prop("reg", &cells(registers.as_flattened()));
+            });
             // The kernel has no driver yet. m1n1 only needs to find it.
             dt.node("interrupt-controller", |dt| {
                 dt.prop("compatible", b"apple,t6050-aic3\0apple,t8122-aic3\0");

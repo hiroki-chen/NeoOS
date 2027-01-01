@@ -2,12 +2,12 @@
 
 The target is the 16-inch MacBook Pro with M5 Pro (J716s, T6050). The kernel
 boots through [m1n1](https://asahilinux.org/docs/sw/m1n1-user-guide/), shows
-its console on the built-in display, starts BusyBox from a RAM disk and checks
-itself. It has no driver for the SSD, the keyboard, USB or PCIe, so the shell
-at the end cannot be used yet.
+its console on the built-in display, starts BusyBox from a RAM disk, checks
+itself and offers a shell for the built-in keyboard. It has no driver for the
+SSD, USB or PCIe.
 
-This has run under an emulated m1n1 handoff in QEMU only. Bare metal is
-untested.
+This has run under an emulated m1n1 handoff in QEMU only, with a script in
+place of the keyboard's firmware. Bare metal is untested.
 
 ## Build
 
@@ -120,8 +120,9 @@ Welcome to NeoOS on AArch64!
 neoos:~#
 ```
 
-With `initrd-min` the last line is `AArch64 checks passed`. Hold the power
-button to turn the Mac off.
+With `initrd-min` the last line is `AArch64 checks passed`. There is no shell
+then, but the terminal still shows what you type. Hold the power button to turn
+the Mac off.
 
 - If macOS reports that the custom kernel failed to boot, iBoot refused m1n1.
   Start the main system from the startup options.
@@ -129,6 +130,10 @@ button to turn the Mac off.
   the framebuffer.
 - If the output stops after `ok   machine`, the timer FIQ probably does not
   arrive. The next check is the first one that sleeps.
+- The log reports the keyboard twice, with `coprocessor online` and `ready`.
+  Anything else that starts with `keyboard:` names the step that failed. If
+  `looking for the coprocessor` is the last line, the register addresses in the
+  device tree are wrong. Remove the `keyboard` node to boot without it.
 - A panic names the exception registers. Photograph it before turning off.
 
 iBoot counts starts that never reach macOS. After several of them it can claim
@@ -153,9 +158,15 @@ system starts macOS again.
   is missing.
 - Cores from M4 on lose register state in WFI. The kernel polls instead.
 - IRQs stay masked until there is a driver for the AIC.
+- The keyboard belongs to a coprocessor, the MTP, whose firmware iBoot loads.
+  The [driver](../kernel/src/platform/mtp.rs) wakes it through a mailbox and
+  polls its FIFO on every timer tick. It uses the US layout. Fn with the arrow
+  keys and Delete gives Home, End, Page Up, Page Down and forward delete, and
+  Option is Meta. The register addresses come from the J716s device tree of the
+  m5pro-linux project. The trackpad is not enabled.
 - The kernel leaves the first 512 MiB of RAM alone, because coprocessors keep
   writing there, and uses at most 1 GiB behind that.
 - The console supports the 32-bit `x8r8g8b8` and `x2r10g10b10` formats, scales
-  its font with the panel width and wraps to the top of a full screen. An
+  its font with the panel width and ignores colors. An
   initialized `apple,s5l-uart` named by `/chosen/stdout-path` receives the
   same text.

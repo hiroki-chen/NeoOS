@@ -57,6 +57,9 @@ pub fn init(tree: &Fdt) {
     virtio::probe(tree);
 }
 
+/// Called on every timer tick. All devices of this board have interrupts.
+pub fn poll() {}
+
 /// Only returns if the firmware refuses.
 pub fn power(restart: bool) -> KResult<()> {
     const SYSTEM_OFF: u64 = 0x8400_0008;

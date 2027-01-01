@@ -1,7 +1,7 @@
 //! Interrupt dispatch, independent of the controller. A board installs one
 //! with init().
 use super::timer;
-use crate::drivers::IRQ_MANAGER;
+use crate::{drivers::IRQ_MANAGER, platform};
 use alloc::boxed::Box;
 use spin::Once;
 
@@ -55,7 +55,10 @@ pub(super) fn dispatch(line: Line) -> bool {
     let mut expired = false;
     while let Some(source) = controller.claim(line) {
         match source {
-            Source::Timer => expired |= timer::tick(),
+            Source::Timer => {
+                expired |= timer::tick();
+                platform::poll();
+            }
             Source::Device(id) => {
                 if let Err(errno) = IRQ_MANAGER.dispatch_irq(id as u64) {
                     kerror!("no handler for interrupt {id}: {errno:?}");

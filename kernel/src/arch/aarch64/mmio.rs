@@ -16,3 +16,19 @@ pub unsafe fn read(addr: usize) -> u32 {
 pub unsafe fn write(addr: usize, value: u32) {
     asm!("str {:w}, [{}]", in(reg) value, in(reg) addr, options(nostack));
 }
+
+/// # Safety
+/// `addr` must be a mapped device register that permits this access.
+#[cfg(feature = "apple")]
+pub unsafe fn read64(addr: usize) -> u64 {
+    let value;
+    asm!("ldr {}, [{}]", out(reg) value, in(reg) addr, options(nostack));
+    value
+}
+
+/// # Safety
+/// `addr` must be a mapped device register that permits this access.
+#[cfg(feature = "apple")]
+pub unsafe fn write64(addr: usize, value: u64) {
+    asm!("str {}, [{}]", in(reg) value, in(reg) addr, options(nostack));
+}
