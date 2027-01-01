@@ -2,18 +2,23 @@
 //! Output goes to the boot framebuffer and, when /chosen/stdout-path names
 //! one, an already configured debug UART. Input comes from the built-in
 //! keyboard.
-use super::{mtp, ramdisk, screen::Screen};
+pub use crate::drivers::apple::poll;
+
+use super::{ramdisk, screen::Screen};
 use crate::{
     arch::{
         interrupt::{
             controller::{self, Controller, Line, Source},
             timer,
         },
-        mm, mmio,
+        mm,
     },
-    drivers::{serial::SerialDriver, Driver, Type},
+    drivers::{
+        apple::{keyboard, wifi},
+        serial::SerialDriver,
+        Driver, Type,
+    },
     error::{Errno, KResult},
-    fs::devfs::tty::TTY,
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 use alloc::{boxed::Box, sync::Arc};
@@ -23,7 +28,6 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 use fdt::{node::FdtNode, Fdt};
-use spin::Once;
 
 pub const NAME: &str = "Apple Silicon";
 
@@ -150,139 +154,38 @@ impl Controller for Fiq {
     fn complete(&self, _: Source) {}
 }
 
-/// Registers of the keyboard coprocessor: its CPU control, its mailbox and
-/// the data side of its FIFO.
-struct Mtp {
-    cpu: usize,
-    mailbox: usize,
-    fifo: usize,
+/// Map all register ranges of a device.
+fn map_all<const N: usize>(node: FdtNode) -> Option<[usize; N]> {
+    let mut ranges = node
+        .reg()?
+        .map(|range| mm::map_device(range.starting_address as usize, range.size?));
+    let mut mapped = [0; N];
+    for address in &mut mapped {
+        *address = ranges.next()??;
+    }
+    Some(mapped)
 }
 
-static KEYBOARD: Once<Mutex<mtp::Keyboard<Mtp>>> = Once::new();
-
-impl Mtp {
-    const CPU_CONTROL: usize = 0x44;
-    const START: u32 = 1 << 4;
-
-    const SEND_CONTROL: usize = 0x110;
-    const SEND: usize = 0x800;
-    const FULL: u32 = 1 << 16;
-    const RECEIVE_CONTROL: usize = 0x114;
-    const RECEIVE: usize = 0x830;
-    const EMPTY: u32 = 1 << 17;
-
-    const FIFO_SEND: usize = 0x10;
-    const FIFO_SPACE: usize = 0x14;
-    const FIFO_RECEIVE: usize = 0x28;
-    const FIFO_COUNT: usize = 0x2c;
-    /// Bytes in each direction.
-    const FIFO_SIZE: usize = 0x800;
-
-    fn probe(node: FdtNode) -> Option<Self> {
-        let mut registers = node
-            .reg()?
-            .map(|region| mm::map_device(region.starting_address as usize, region.size?));
-        Some(Self {
-            cpu: registers.next()??,
-            mailbox: registers.next()??,
-            fifo: registers.next()??,
-        })
-    }
-
-    /// Words in the FIFO according to one of its counters. Ignore the upper
-    /// bits, and a count that is impossible because nothing responds.
-    fn count(&self, register: usize) -> usize {
-        // SAFETY: probe() mapped the registers.
-        let bytes = unsafe { mmio::read(self.fifo + register) } as usize;
-        let bytes = bytes & (2 * Self::FIFO_SIZE - 1);
-        if bytes <= Self::FIFO_SIZE {
-            bytes / 4
-        } else {
-            0
-        }
-    }
-}
-
-// SAFETY of all accesses: probe() mapped the registers, and the only user of
-// this type is behind a lock.
-impl mtp::Host for Mtp {
-    fn running(&self) -> bool {
-        unsafe { mmio::read(self.cpu + Self::CPU_CONTROL) & Self::START != 0 }
-    }
-
-    fn start(&self) {
-        let register = self.cpu + Self::CPU_CONTROL;
-        unsafe { mmio::write(register, mmio::read(register) | Self::START) }
-    }
-
-    fn writable(&self) -> bool {
-        unsafe { mmio::read(self.mailbox + Self::SEND_CONTROL) & Self::FULL == 0 }
-    }
-
-    fn send(&self, message: u64) {
-        // The second word holds the endpoint and sends the message.
-        unsafe {
-            mmio::write64(self.mailbox + Self::SEND, message);
-            mmio::write64(self.mailbox + Self::SEND + 8, 0);
-        }
-    }
-
-    fn receive(&self) -> Option<(u64, u8)> {
-        unsafe {
-            if mmio::read(self.mailbox + Self::RECEIVE_CONTROL) & Self::EMPTY != 0 {
-                return None;
-            }
-            let message = mmio::read64(self.mailbox + Self::RECEIVE);
-            Some((
-                message,
-                mmio::read64(self.mailbox + Self::RECEIVE + 8) as u8,
-            ))
-        }
-    }
-
-    fn available(&self) -> usize {
-        self.count(Self::FIFO_COUNT)
-    }
-
-    fn pop(&self) -> u32 {
-        unsafe { mmio::read(self.fifo + Self::FIFO_RECEIVE) }
-    }
-
-    fn space(&self) -> usize {
-        self.count(Self::FIFO_SPACE)
-    }
-
-    fn push(&self, word: u32) {
-        unsafe { mmio::write(self.fifo + Self::FIFO_SEND, word) }
-    }
-
-    fn input(&self, bytes: &[u8]) {
-        TTY.receive(bytes);
-    }
-
-    fn log(&self, text: &str) {
-        kinfo!("keyboard: {text}");
-    }
-}
-
-fn now() -> u64 {
-    timer::monotonic().as_millis() as u64
-}
-
-/// Called on every timer tick. Without an AIC driver there are no device
-/// interrupts, and a keyboard does not need them.
-pub fn poll() {
-    if let Some(keyboard) = KEYBOARD.get() {
-        keyboard.lock().poll(now());
-    }
+/// The N1 needs the SMC, which controls its power.
+fn init_wifi(tree: &Fdt) -> Option<()> {
+    let port = tree.find_compatible(&["neoos,n1"])?;
+    let smc = tree.find_compatible(&["neoos,smc"])?;
+    let memory = smc.reg()?.nth(2)?;
+    let start = memory.starting_address as usize;
+    let [cpu, mailbox, _] = map_all(smc)?;
+    // SAFETY: The device tree describes these ranges, and they are mapped.
+    unsafe { wifi::init([cpu, mailbox], start..start + memory.size?, map_all(port)?) };
+    Some(())
 }
 
 pub fn init(tree: &Fdt) {
     if let Some(node) = tree.find_compatible(&["neoos,mtp-keyboard"]) {
-        let mtp = Mtp::probe(node).expect("keyboard registers");
-        // Print this first. A wrong address ends in an exception.
-        kinfo!("keyboard: looking for the coprocessor");
-        KEYBOARD.call_once(|| Mutex::new(mtp::Keyboard::new(mtp, now())));
+        let registers = map_all(node).expect("keyboard registers");
+        // SAFETY: The device tree describes them.
+        unsafe { keyboard::init(registers) };
+    }
+    if init_wifi(tree).is_none() {
+        kwarn!("no N1 in the device tree");
     }
     // The loader may have used the other EL1 timer.
     unsafe { asm!("msr cntp_ctl_el0, xzr", "isb", options(nostack)) };

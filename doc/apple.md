@@ -3,8 +3,9 @@
 The target is the 16-inch MacBook Pro with M5 Pro (J716s, T6050). The kernel
 boots through [m1n1](https://asahilinux.org/docs/sw/m1n1-user-guide/), shows
 its console on the built-in display, starts BusyBox from a RAM disk, checks
-itself and offers a shell for the built-in keyboard. It has no driver for the
-SSD, USB or PCIe.
+itself and offers a shell for the built-in keyboard. It can also start the
+PCIe link of the wireless chip, but not use the chip yet. It has no driver for
+the SSD or USB.
 
 The shell and the keyboard work on this machine. Other models are untested.
 
@@ -133,6 +134,10 @@ the Mac off.
   Anything else that starts with `keyboard:` names the step that failed. If
   `looking for the coprocessor` is the last line, the register addresses in the
   device tree are wrong. Remove the `keyboard` node to boot without it.
+- `echo up > /dev/n1` starts the wireless chip, once per boot and only as root.
+  The last line should be `found 106b:1900, the N1 waits for firmware`. Any
+  other line that starts with `n1:` names the last step or the failure, with the
+  register value in parentheses. Nothing touches the chip without this command.
 - A panic names the exception registers. Photograph it before turning off.
 
 iBoot counts starts that never reach macOS. After several of them it can claim
@@ -158,11 +163,17 @@ system starts macOS again.
 - Cores from M4 on lose register state in WFI. The kernel polls instead.
 - IRQs stay masked until there is a driver for the AIC.
 - The keyboard belongs to a coprocessor, the MTP, whose firmware iBoot loads.
-  The [driver](../kernel/src/platform/mtp.rs) wakes it through a mailbox and
+  The [driver](../kernel/src/drivers/apple/mtp.rs) wakes it through a mailbox and
   polls its FIFO on every timer tick. It uses the US layout. Fn with the arrow
   keys and Delete gives Home, End, Page Up, Page Down and forward delete, and
   Option is Meta. The register addresses come from the J716s device tree of the
   m5pro-linux project. The trackpad is not enabled.
+- Wi-Fi and Bluetooth are in the N1, behind port 0 of the first PCIe
+  controller. The [driver](../kernel/src/drivers/apple/n1.rs) repeats what macOS
+  does to start that port. It resets the chip through the SMC, the coprocessor
+  that controls power lines, so that the boot ROM of the chip answers. The PHY
+  parameters that the port shares with the SSD stay untouched. There is no
+  driver for the DART and no firmware yet, so there is no network either.
 - The kernel leaves the first 512 MiB of RAM alone, because coprocessors keep
   writing there, and uses at most 1 GiB behind that.
 - The console supports the 32-bit `x8r8g8b8` and `x2r10g10b10` formats and

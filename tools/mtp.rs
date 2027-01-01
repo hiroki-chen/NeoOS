@@ -2,10 +2,14 @@
 //! rustc --edition=2021 --test tools/mtp.rs -o mtp-test && ./mtp-test
 
 #[allow(dead_code)]
-#[path = "../kernel/src/platform/mtp.rs"]
+#[path = "../kernel/src/drivers/apple/mtp.rs"]
 mod mtp;
+#[allow(dead_code)]
+#[path = "../kernel/src/drivers/apple/rtkit.rs"]
+mod rtkit;
 
 use mtp::*;
+use rtkit::Mailbox;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 /// The firmware's side of the registers.
@@ -26,7 +30,7 @@ struct Device {
 #[derive(Clone, Default)]
 struct Fake(Rc<RefCell<Device>>);
 
-impl Host for Fake {
+impl Mailbox for Fake {
     fn running(&self) -> bool {
         self.0.borrow().running
     }
@@ -36,12 +40,19 @@ impl Host for Fake {
     fn writable(&self) -> bool {
         !self.0.borrow().mailbox_full
     }
-    fn send(&self, message: u64) {
-        assert!(self.writable());
+    fn send(&self, message: u64, endpoint: u8) {
+        assert!(self.writable() && endpoint == 0);
         self.0.borrow_mut().messages.push(message);
     }
     fn receive(&self) -> Option<(u64, u8)> {
         self.0.borrow_mut().mailbox.pop_front()
+    }
+}
+
+impl Host for Fake {
+    type Mailbox = Self;
+    fn mailbox(&self) -> &Self {
+        self
     }
     fn available(&self) -> usize {
         self.0.borrow().fifo.len()

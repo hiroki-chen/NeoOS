@@ -3,8 +3,6 @@
 #[cfg(feature = "apple")]
 mod apple;
 #[cfg(feature = "apple")]
-mod mtp;
-#[cfg(feature = "apple")]
 mod ramdisk;
 #[cfg(feature = "apple")]
 mod screen;

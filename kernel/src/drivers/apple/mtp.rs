@@ -8,17 +8,12 @@
 //!
 //! This file only depends on core so that tools/mtp.rs can test it on the
 //! host. All times are in milliseconds.
+use super::rtkit::{Handshake, Mailbox};
 
 /// The registers behind the protocol and the users of its output.
 pub trait Host {
-    fn running(&self) -> bool;
-    fn start(&self);
-    /// The mailbox has room for a message.
-    fn writable(&self) -> bool;
-    /// Send a message to the management endpoint.
-    fn send(&self, message: u64);
-    /// The next message and the endpoint it came from.
-    fn receive(&self) -> Option<(u64, u8)>;
+    type Mailbox: Mailbox;
+    fn mailbox(&self) -> &Self::Mailbox;
     /// Words waiting in the FIFO.
     fn available(&self) -> usize;
     fn pop(&self) -> u32;
@@ -32,16 +27,11 @@ pub trait Host {
     fn log(&self, text: &str);
 }
 
-/// The power-up handshake on the mailbox. Each state waits for the message of
-/// the same name.
-#[derive(Clone, Copy, PartialEq)]
+/// The power-up handshake on the mailbox.
 enum Link {
     /// The boot loader may have left a working session behind.
     Listen,
-    Hello,
-    Endpoints,
-    IopPower,
-    ApPower,
+    Shake(Handshake),
     /// Nothing more to negotiate, or no answer.
     Done,
 }
@@ -64,17 +54,6 @@ enum Setup {
     /// Enabled. Reset the interface if it does not report in time.
     Settle,
 }
-
-// Management messages have their type in bits 52 to 59.
-const HELLO: u64 = 1;
-const HELLO_ACK: u64 = 2;
-const IOP_POWER: u64 = 6;
-const IOP_POWER_ACK: u64 = 7;
-const ENDPOINTS: u64 = 8;
-const AP_POWER: u64 = 0xb;
-const LAST_ENDPOINTS: u64 = 1 << 51;
-const POWER_ON: u64 = 0x20;
-const POWER_INIT: u64 = 0x220;
 
 // The first word of a frame holds the channel, the header length of eight
 // bytes and, in its upper half, the payload length.
@@ -115,7 +94,7 @@ pub struct Keyboard<H> {
 
 impl<H: Host> Keyboard<H> {
     pub fn new(host: H, now: u64) -> Self {
-        let wait = if host.running() { TIMEOUT } else { 0 };
+        let wait = if host.mailbox().running() { TIMEOUT } else { 0 };
         Self {
             host,
             link: Link::Listen,
@@ -307,12 +286,8 @@ impl<H: Host> Keyboard<H> {
         self.setup_due = now + TIMEOUT;
     }
 
-    fn message(&self, kind: u64, body: u64) {
-        self.host.send(kind << 52 | body);
-    }
-
     fn handshake(&mut self, now: u64) {
-        if self.link == Link::Listen {
+        if matches!(self.link, Link::Listen) {
             if self.announced || self.ready {
                 self.link = Link::Done;
                 return;
@@ -320,77 +295,42 @@ impl<H: Host> Keyboard<H> {
             if now < self.link_due {
                 return;
             }
-            if !self.host.writable() {
+            if !self.host.mailbox().writable() {
                 if now >= self.link_due + TIMEOUT {
                     self.link = Link::Done;
                     self.host.log("the coprocessor does not take messages");
                 }
                 return;
             }
-            if !self.host.running() {
-                self.host.start();
-            }
-            self.message(IOP_POWER, POWER_INIT);
-            self.link = Link::Hello;
-            self.link_due = now + 2 * TIMEOUT;
+            self.link = Link::Shake(Handshake::new(self.host.mailbox(), now));
         }
         // Keep the mailbox empty afterwards. Every message may need an answer.
         for _ in 0..16 {
-            if !self.host.writable() {
+            if !self.host.mailbox().writable() {
                 break;
             }
-            let Some((message, endpoint)) = self.host.receive() else {
+            let Some((message, endpoint)) = self.host.mailbox().receive() else {
                 break;
             };
-            if endpoint == 0 {
-                self.manage(message);
+            if let (Link::Shake(shake), 0) = (&mut self.link, endpoint) {
+                let online = shake.receive(self.host.mailbox(), message);
+                self.progress(online);
             }
         }
-        if self.link != Link::Done && now >= self.link_due {
-            let missing = match self.link {
-                Link::Hello => "the coprocessor does not start",
-                Link::Endpoints => "no endpoints from the coprocessor",
-                _ => "the coprocessor does not confirm its power state",
-            };
-            self.link = Link::Done;
-            self.host.log(missing);
+        if let Link::Shake(shake) = &self.link {
+            let late = shake.check(now);
+            self.progress(late.map(|()| false));
         }
     }
 
-    fn manage(&mut self, message: u64) {
-        // The power states have flags in the upper byte.
-        let power = message & 0xff;
-        match (self.link, message >> 52 & 0xff) {
-            (Link::Hello, HELLO) => {
-                let (low, high) = (message & 0xffff, message >> 16 & 0xffff);
-                let version = high.min(12);
-                if version < low.max(11) {
-                    self.link = Link::Done;
-                    return self.host.log("unknown coprocessor protocol");
-                }
-                self.message(HELLO_ACK, version << 16 | version);
-                self.link = Link::Endpoints;
-            }
-            (Link::Endpoints, ENDPOINTS) => {
-                // Acknowledge the list and start none of the endpoints. They
-                // only offer diagnostics.
-                let last = message & LAST_ENDPOINTS;
-                let more = if last == 0 { 1 } else { 0 };
-                self.message(ENDPOINTS, message & 7 << 32 | last | more);
-                if last != 0 {
-                    self.link = Link::IopPower;
-                }
-            }
-            (Link::IopPower, IOP_POWER_ACK) if power == POWER_ON => {
-                self.message(AP_POWER, POWER_ON);
-                self.link = Link::ApPower;
-            }
-            (Link::ApPower, AP_POWER) if power == POWER_ON => {
-                self.link = Link::Done;
-                self.host.log("coprocessor online");
-            }
-            _ => (),
-        }
+    fn progress(&mut self, online: Result<bool, &str>) {
+        let text = match online {
+            Ok(false) => return,
+            Ok(true) => "coprocessor online",
+            Err(text) => text,
+        };
+        self.link = Link::Done;
+        self.host.log(text);
     }
 }
 

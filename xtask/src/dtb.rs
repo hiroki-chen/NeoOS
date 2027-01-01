@@ -91,6 +91,34 @@ pub fn j716s() -> Vec<u8> {
                 ];
                 dt.prop("reg", &cells(registers.as_flattened()));
             });
+            // The CPU control, the mailbox and the memory of the SMC.
+            dt.node("smc@28c600000", |dt| {
+                dt.prop("compatible", b"neoos,smc\0");
+                let registers = [
+                    [0x2, 0x8c60_0000, 0, 0x4000],
+                    [0x2, 0x8c60_8000, 0, 0x4000],
+                    [0x2, 0x8de0_0000, 0, 0x14_0000],
+                ];
+                dt.prop("reg", &cells(registers.as_flattened()));
+            });
+            // Everything on the way to the N1, which is behind port 0 of the
+            // first PCIe controller. The driver defines the order.
+            dt.node("wifi@1cb0100000", |dt| {
+                dt.prop("compatible", b"neoos,n1\0");
+                let registers = [
+                    [0x2, 0x8090_0000, 0, 0x4000],   // power domains
+                    [0x2, 0x9c00_0000, 0, 0x4000],   // GPIO pads
+                    [0x1c, 0xb000_0000, 0, 0x1000],  // root port
+                    [0x1c, 0xb010_0000, 0, 0x1000],  // N1
+                    [0x4, 0x1400_0000, 0, 0x4000],   // controller
+                    [0x4, 0x1700_4000, 0, 0x4000],   // clock
+                    [0x4, 0x1702_0000, 0, 0x4000],   // PHY
+                    [0x4, 0x1701_0000, 0, 0x1_0000], // lanes
+                    [0x4, 0x1002_8000, 0, 0x4000],   // port
+                    [0x4, 0x1798_0000, 0, 0x4000],   // PHY supply
+                ];
+                dt.prop("reg", &cells(registers.as_flattened()));
+            });
             // The kernel has no driver yet. m1n1 only needs to find it.
             dt.node("interrupt-controller", |dt| {
                 dt.prop("compatible", b"apple,t6050-aic3\0apple,t8122-aic3\0");

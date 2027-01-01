@@ -1,5 +1,7 @@
 #[cfg(target_arch = "x86_64")]
 pub mod ahci;
+#[cfg(feature = "apple")]
+pub(crate) mod apple;
 pub mod block;
 #[cfg(target_arch = "x86_64")]
 pub mod intel_e1000;
