@@ -6,8 +6,7 @@ its console on the built-in display, starts BusyBox from a RAM disk, checks
 itself and offers a shell for the built-in keyboard. It has no driver for the
 SSD, USB or PCIe.
 
-This has run under an emulated m1n1 handoff in QEMU only, with a script in
-place of the keyboard's firmware. Bare metal is untested.
+The shell and the keyboard work on this machine. Other models are untested.
 
 ## Build
 
@@ -30,7 +29,7 @@ run something else first.
 With a second Mac, use `initrd`. To start without one, append the files to
 m1n1 as its payload. Newer firmware was reported to refuse boot objects above
 5046272 bytes (0x4D0000), including m1n1 itself. In a release build, the kernel
-takes about 560 KB with `gzip -9` or 410 KB with
+takes about 590 KB with `gzip -9` or 440 KB with
 `xz -9e --check=crc32`, `initrd` another 670 or 540 KB, and `initrd-min` 7 or
 4 KB. Next to an m1n1 of 4 MiB or more, only `initrd-min` fits.
 
@@ -166,7 +165,7 @@ system starts macOS again.
   m5pro-linux project. The trackpad is not enabled.
 - The kernel leaves the first 512 MiB of RAM alone, because coprocessors keep
   writing there, and uses at most 1 GiB behind that.
-- The console supports the 32-bit `x8r8g8b8` and `x2r10g10b10` formats, scales
-  its font with the panel width and ignores colors. An
-  initialized `apple,s5l-uart` named by `/chosen/stdout-path` receives the
-  same text.
+- The console supports the 32-bit `x8r8g8b8` and `x2r10g10b10` formats and
+  ignores colors. It takes the resolution from the device tree and picks the
+  largest font that leaves 50 rows and 80 columns. An initialized
+  `apple,s5l-uart` named by `/chosen/stdout-path` receives the same text.

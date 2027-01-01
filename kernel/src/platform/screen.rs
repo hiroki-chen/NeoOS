@@ -2,16 +2,17 @@
 use crate::arch::mm;
 use alloc::{vec, vec::Vec};
 use fdt::node::FdtNode;
-use font8x8::legacy::BASIC_LEGACY;
+use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 
-/// Text on a 32-bit linear framebuffer. All ones is white and zero is black
-/// in both pixel formats, so they need no separate conversion.
+/// Text on a 32-bit linear framebuffer.
 pub struct Screen {
     base: usize,
     width: usize,
     height: usize,
     stride: usize,
-    scale: usize,
+    /// Ten bits per color instead of eight.
+    deep: bool,
+    font: RasterHeight,
     /// The text on the screen. Reading it back from the pixels is slow.
     cells: Vec<u8>,
     column: usize,
@@ -32,19 +33,21 @@ enum Parser {
 }
 
 impl Screen {
-    const GLYPH: usize = 8;
-    const LINE: usize = 10;
+    const WEIGHT: FontWeight = FontWeight::Regular;
 
     /// m1n1 fills in the geometry and enables the node. Without a display
     /// it leaves the template disabled with an empty register range.
     pub fn probe(node: FdtNode) -> Option<Self> {
         let text = |name| node.property(name).and_then(|p| p.as_str());
         let number = |name| node.property(name).and_then(|p| p.as_usize());
-        if !matches!(text("status"), None | Some("okay" | "ok"))
-            || !matches!(text("format"), Some("x8r8g8b8" | "x2r10g10b10"))
-        {
+        if !matches!(text("status"), None | Some("okay" | "ok")) {
             return None;
         }
+        let deep = match text("format")? {
+            "x8r8g8b8" => false,
+            "x2r10g10b10" => true,
+            _ => return None,
+        };
         let region = node.reg()?.next()?;
         let addr = region.starting_address as usize;
         let mut screen = Self {
@@ -52,8 +55,8 @@ impl Screen {
             width: number("width")?,
             height: number("height")?,
             stride: number("stride")?,
-            // Keep text readable on high-density panels.
-            scale: (number("width")? / 960).max(1),
+            deep,
+            font: Self::font(number("width")?, number("height")?),
             cells: Vec::new(),
             column: 0,
             row: 0,
@@ -72,43 +75,69 @@ impl Screen {
             return None;
         }
         screen.base = mm::map_framebuffer(addr, region.size?)?;
-        screen.fill(0, 0, screen.width, screen.height, 0);
+        for y in 0..screen.height {
+            (0..screen.width).for_each(|x| screen.set(x, y, 0));
+        }
         screen.cells = vec![b' '; screen.rows() * screen.columns()];
         Some(screen)
     }
 
+    /// The largest font that leaves enough room for text. The loader reports
+    /// the resolution but not how large the panel is.
+    fn font(width: usize, height: usize) -> RasterHeight {
+        use RasterHeight::*;
+        let fits = |font: &RasterHeight| {
+            let columns = width / get_raster_width(Self::WEIGHT, *font);
+            columns >= 80 && height / font.val() >= 50
+        };
+        [Size32, Size24, Size20]
+            .into_iter()
+            .find(fits)
+            .unwrap_or(Size16)
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
     pub fn columns(&self) -> usize {
-        self.width / (Self::GLYPH * self.scale)
+        self.width / get_raster_width(Self::WEIGHT, self.font)
     }
 
     pub fn rows(&self) -> usize {
-        self.height / (Self::LINE * self.scale)
+        self.height / self.font.val()
     }
 
-    fn fill(&self, x: usize, y: usize, width: usize, height: usize, pixel: u32) {
-        for y in y..y + height {
-            let line = self.base + y * self.stride;
-            for x in x..x + width {
-                // SAFETY: probe() checked the geometry against the region.
-                unsafe { ((line + x * 4) as *mut u32).write_volatile(pixel) }
+    /// Set a pixel to a shade of gray.
+    fn set(&self, x: usize, y: usize, level: u8) {
+        let level = level as u32;
+        let pixel = if self.deep {
+            (level << 2 | level >> 6) * 0x0010_0401
+        } else {
+            level * 0x0001_0101
+        };
+        let pointer = (self.base + y * self.stride + x * 4) as *mut u32;
+        // SAFETY: probe() checked the geometry against the region.
+        unsafe { pointer.write_volatile(pixel) }
+    }
+
+    /// Draw a cell, black on white under the cursor.
+    fn paint(&self, row: usize, column: usize, cursor: bool) {
+        let byte = self.cells[row * self.columns() + column];
+        let raster = |byte| get_raster(byte as char, Self::WEIGHT, self.font);
+        let glyph = raster(byte).or_else(|| raster(b'?')).unwrap();
+        let (left, top) = (column * glyph.width(), row * glyph.height());
+        for (y, line) in glyph.rows().enumerate() {
+            for (x, &level) in line.iter().enumerate() {
+                self.set(left + x, top + y, if cursor { !level } else { level });
             }
         }
     }
 
     fn draw(&mut self, row: usize, column: usize, byte: u8) {
         let index = row * self.columns() + column;
-        if core::mem::replace(&mut self.cells[index], byte) == byte {
-            return;
-        }
-        let x = column * Self::GLYPH * self.scale;
-        let y = row * Self::LINE * self.scale;
-        let glyph = BASIC_LEGACY.get(byte as usize).unwrap_or(&BASIC_LEGACY[63]);
-        for (dy, bits) in glyph.iter().enumerate() {
-            for dx in 0..Self::GLYPH {
-                let pixel = if bits >> dx & 1 != 0 { u32::MAX } else { 0 };
-                let (x, y) = (x + dx * self.scale, y + dy * self.scale);
-                self.fill(x, y, self.scale, self.scale, pixel);
-            }
+        if core::mem::replace(&mut self.cells[index], byte) != byte {
+            self.paint(row, column, false);
         }
     }
 
@@ -120,13 +149,9 @@ impl Screen {
         }
     }
 
-    /// Underline the next character, or remove the line again. It uses the
-    /// space between the rows.
-    fn cursor(&self, pixel: u32) {
-        let x = self.column.min(self.columns() - 1) * Self::GLYPH * self.scale;
-        let y = (self.row * Self::LINE + Self::GLYPH) * self.scale;
-        let height = (Self::LINE - Self::GLYPH) * self.scale;
-        self.fill(x, y, Self::GLYPH * self.scale, height, pixel);
+    /// Mark the next character, or remove the mark again.
+    fn cursor(&self, visible: bool) {
+        self.paint(self.row, self.column.min(self.columns() - 1), visible);
     }
 
     fn newline(&mut self) {
@@ -196,9 +221,9 @@ impl Screen {
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
-        self.cursor(0);
+        self.cursor(false);
         bytes.iter().for_each(|&byte| self.put(byte));
-        self.cursor(u32::MAX);
+        self.cursor(true);
     }
 
     fn put(&mut self, byte: u8) {

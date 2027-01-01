@@ -56,11 +56,15 @@ pub fn init_console(tree: &Fdt) {
     let (rows, columns) = screen
         .as_ref()
         .map_or((24, 80), |screen| (screen.rows(), screen.columns()));
+    let size = screen.as_ref().map(Screen::size);
     let console = Arc::new(Console {
         screen: screen.map(Mutex::new),
         uart: find_uart(tree),
     });
     super::register_console(console, rows, columns);
+    if let Some((width, height)) = size {
+        kinfo!("display: {width}x{height}, {columns} columns and {rows} rows");
+    }
 }
 
 impl Driver for Console {
