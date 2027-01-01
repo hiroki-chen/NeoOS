@@ -1,6 +1,6 @@
 //! Linux epoll interest lists. Keep only weak references: a watch must not
 //! prevent the last close of a pipe, socket or another epoll instance.
-use super::file::FileObject;
+use super::{eventfd::EventFd, file::FileObject, pipe::PipeEnd};
 use crate::{
     error::{Errno, KResult},
     process::{thread::Thread, Process},
@@ -12,7 +12,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+};
 
 pub type Description = Weak<dyn Send + Sync>;
 type Key = (u64, usize);
@@ -36,21 +39,65 @@ fn identity(target: &Description) -> usize {
     target.as_ptr() as *const () as usize
 }
 
+/// Sample readiness and the sequence of peer notifications together. A
+/// drain and refill can both finish before after_io observes the queue.
+pub(crate) trait EdgeSource: Send + Sync {
+    fn edge(&self, mask: u16) -> (u16, u64);
+}
+
+// After fork the last descriptor may belong to a different process.
+fn edge_source(file: &FileObject) -> Option<Weak<dyn EdgeSource>> {
+    match file {
+        FileObject::File(f) => {
+            // The console and PTY slaves share the input line discipline.
+            // A PTY master reads the opposite queue.
+            if let Some((tty, false)) = f.terminal() {
+                return Some(Arc::downgrade(tty) as Weak<dyn EdgeSource>);
+            }
+            let inode: Arc<dyn Any + Send + Sync> = f.inode.clone();
+            match inode.downcast::<EventFd>() {
+                Ok(counter) => Some(Arc::downgrade(&counter) as Weak<dyn EdgeSource>),
+                Err(inode) => {
+                    Some(Arc::downgrade(&inode.downcast::<PipeEnd>().ok()?) as Weak<dyn EdgeSource>)
+                }
+            }
+        }
+        FileObject::Socket(s) => Some(
+            s.as_any_ref()
+                .downcast_ref::<crate::net::unix::UnixSocket>()?
+                .edge_source(),
+        ),
+        FileObject::Epoll(_) => None,
+    }
+}
+
+enum Trigger {
+    Level,
+    Edge(Arc<AtomicU16>),
+    // Each watch consumes notifications independently. None is a new watch.
+    Notified {
+        source: Weak<dyn EdgeSource>,
+        last: Option<(u16, u64)>,
+    },
+}
+
 struct Watch {
     target: Description,
     nested: Option<Weak<Mutex<Interests>>>,
     event: EpollEvent,
     disabled: bool,
-    last: Option<Arc<AtomicU16>>,
+    trigger: Trigger,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let Some(last) = self.last.take() else { return };
+        let Trigger::Edge(last) = &self.trigger else {
+            return;
+        };
         let id = identity(&self.target);
         let mut index = EDGES.lock();
         if let Some(entries) = index.get_mut(&id) {
-            entries.retain(|entry| entry.as_ptr() != Arc::as_ptr(&last));
+            entries.retain(|entry| entry.as_ptr() != Arc::as_ptr(last));
             if entries.is_empty() {
                 index.remove(&id);
             }
@@ -161,13 +208,17 @@ impl EpollInstance {
                 }
             }
         }
-        let last = flags.contains(Flags::EPOLLET).then(|| {
+        let trigger = if !flags.contains(Flags::EPOLLET) {
+            Trigger::Level
+        } else if let Some(source) = edge_source(file) {
+            Trigger::Notified { source, last: None }
+        } else {
             let last = Arc::new(AtomicU16::new(0));
             let mut index = EDGES.lock();
             index.entry(key.1).or_default().push(Arc::downgrade(&last));
             HAS_EDGES.store(true, Ordering::Release);
-            last
-        });
+            Trigger::Edge(last)
+        };
         set.watches.insert(
             key,
             Watch {
@@ -175,7 +226,7 @@ impl EpollInstance {
                 nested,
                 event,
                 disabled: false,
-                last,
+                trigger,
             },
         );
         Ok(0)
@@ -215,7 +266,22 @@ fn scan(set: &Set, p: &Process, out: &mut Vec<EpollEvent>, max: usize, depth: us
             }
             let flags = w.event.events;
             let mask = flags.bits() as u16;
-            let ready = if let Some(ref child) = w.nested {
+            let ready = if let Trigger::Notified { source, last } = &mut w.trigger {
+                let Some(source) = source.upgrade() else {
+                    continue;
+                };
+                let (ready, sequence) = source.edge(mask);
+                // A hangup or error can arrive without a data notification.
+                if ready == 0
+                    || last.is_some_and(|(bits, seq)| seq == sequence && ready & !bits == 0)
+                {
+                    continue;
+                }
+                if max != 0 {
+                    *last = Some((ready, sequence));
+                }
+                ready
+            } else if let Some(ref child) = w.nested {
                 if child
                     .upgrade()
                     .is_some_and(|c| scan(&c, p, out, 0, depth + 1))
@@ -236,9 +302,9 @@ fn scan(set: &Set, p: &Process, out: &mut Vec<EpollEvent>, max: usize, depth: us
                 };
                 crate::syscall::readiness(p, file, mask)
             };
-            let bits = match &w.last {
-                Some(last) => ready & !last.fetch_and(ready, Ordering::Relaxed),
-                None => ready,
+            let bits = match &w.trigger {
+                Trigger::Edge(last) => ready & !last.fetch_and(ready, Ordering::Relaxed),
+                _ => ready,
             };
             if bits == 0 {
                 continue;
@@ -251,7 +317,7 @@ fn scan(set: &Set, p: &Process, out: &mut Vec<EpollEvent>, max: usize, depth: us
                 data: w.event.data,
             });
             w.disabled = flags.contains(Flags::EPOLLONESHOT);
-            if let Some(last) = &w.last {
+            if let Trigger::Edge(last) = &w.trigger {
                 last.store(ready, Ordering::Relaxed);
             }
             next = (key.0, key.1 + 1);

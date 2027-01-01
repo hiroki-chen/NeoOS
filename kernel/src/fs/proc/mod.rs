@@ -18,7 +18,12 @@ use spin::RwLock;
 use crate::{
     error::{Errno, KResult},
     fs::file::FileObject,
-    process::{thread::current, Process, KERNEL_PROCESS_LIST},
+    process::{
+        credentials::Credentials,
+        namespace::{MapFile, UserNamespace},
+        thread::current,
+        Process, KERNEL_PROCESS_LIST,
+    },
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
@@ -43,13 +48,28 @@ fn mounts() -> String {
     super::MOUNTS.get().cloned().unwrap_or_default()
 }
 
+fn hostname() -> String {
+    let name = current().map_or_else(
+        |_| *crate::sys::NODENAME.read(),
+        |t| t.parent.lock().creds.hostname(),
+    );
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let mut text = String::from_utf8_lossy(&name[..end]).into_owned();
+    text.push('\n');
+    text
+}
+
 fn net_dev() -> String {
     use core::fmt::Write;
     let mut text = String::from(
         "Inter-|   Receive                                                |  Transmit\n\
          \x20face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
     );
-    for dev in crate::drivers::NETWORK_DRIVERS.read().iter() {
+    for dev in current()
+        .map(|t| t.parent.lock().creds.net_ns.clone())
+        .unwrap_or_default()
+        .devices()
+    {
         let s = dev.statistics();
         let _ = writeln!(
             text,
@@ -68,6 +88,7 @@ fn net_dev() -> String {
 }
 
 mod meminfo;
+mod net;
 mod system;
 pub(crate) use system::mount_id;
 mod task;
@@ -126,17 +147,35 @@ impl ProcFileSystem {
         for name in ["online", "present", "possible"] {
             cpu.child(name, Some(range.clone()));
         }
+        net::populate(&fs.mount_point);
         fs
     }
 
     pub fn new() -> Arc<Self> {
         let fs = Self::empty(PROC_ID);
-        fs.mount_point.generated_file("mounts", mounts);
+        fs.mount_point.generated_file("mounts", || {
+            let ns = current()
+                .ok()
+                .and_then(|t| t.parent.lock().creds.mount_ns.clone());
+            ns.map_or_else(mounts, |ns| ns.tree.read().render(false))
+        });
         fs.mount_point.generated_file("meminfo", meminfo::render);
         fs.mount_point.generated_file("uptime", system::uptime);
         fs.mount_point.generated_file("loadavg", system::loadavg);
         fs.mount_point.generated_file("stat", system::stat);
         fs.mount_point.generated_file("cpuinfo", system::cpuinfo);
+        fs.mount_point
+            .generated_file("diskstats", system::diskstats);
+        let kernel = fs.mount_point.child("sys", None).child("kernel", None);
+        kernel.generated_file("hostname", hostname);
+        // Match the nobody/nogroup entries shipped in the initial user database.
+        for name in ["overflowuid", "overflowgid"] {
+            kernel.child(name, Some("65534\n".into()));
+        }
+        kernel.child(
+            "cap_last_cap",
+            Some(format!("{}\n", crate::process::capabilities::LAST_CAP)),
+        );
         fs.mount_point
             .generated_file("filesystems", system::filesystems);
         fs.mount_point
@@ -175,8 +214,30 @@ impl ProcFileSystem {
             }
         }
         dir.children.write().insert("fd".into(), Entry::Node(fds));
-        dir.generated_file("mounts", mounts);
-        dir.generated_file("mountinfo", system::mountinfo);
+        let namespaces = ProcInode::with_id(
+            Some(&dir),
+            Content::Directory,
+            INODE_COUNT.fetch_add(1, Ordering::Relaxed),
+            dir.task.clone(),
+        );
+        for (name, kind) in [
+            ("user", TaskFile::UserNs),
+            ("mnt", TaskFile::MountNs),
+            ("pid", TaskFile::PidNs),
+            ("net", TaskFile::NetNs),
+            ("ipc", TaskFile::IpcNs),
+            ("uts", TaskFile::UtsNs),
+        ] {
+            let id = INODE_COUNT.fetch_add(1, Ordering::Relaxed);
+            namespaces
+                .children
+                .write()
+                .insert(name.into(), Entry::Task { id, kind });
+        }
+        dir.children
+            .write()
+            .insert("ns".into(), Entry::Node(namespaces));
+
         for &(name, kind) in TaskFile::FILES {
             let id = INODE_COUNT.fetch_add(1, Ordering::Relaxed);
             dir.children
@@ -232,10 +293,12 @@ impl FileSystem for ProcFileSystem {
     }
 }
 
+type Render = Arc<dyn Fn() -> String + Send + Sync>;
+
 #[derive(Clone)]
 enum Entry {
     Node(Arc<dyn INode>),
-    Generated { id: u64, render: fn() -> String },
+    Generated { id: u64, render: Render },
     SelfLink(u64),
     Descriptor { id: u64, path: String },
     Task { id: u64, kind: TaskFile },
@@ -243,34 +306,51 @@ enum Entry {
 
 enum Content {
     Directory,
+    NetDevices,
     Descriptors,
     File(String),
+    IdMap(MapFile, Option<Arc<UserNamespace>>, String),
     Link(String),
+    Exe {
+        path: String,
+        reader: Option<(u32, u32)>,
+    },
+    Cmdline {
+        args: Arc<str>,
+        reader: Option<u32>,
+    },
+    Auxv {
+        bytes: Arc<[u8]>,
+        reader: Option<(u32, u32)>,
+    },
     Task(TaskFile, spin::Once<String>),
-    Generated(fn() -> String, spin::Once<String>),
+    Generated(Render, spin::Once<String>),
 }
 
 impl Content {
     fn is_dir(&self) -> bool {
-        matches!(self, Self::Directory | Self::Descriptors)
+        matches!(self, Self::Directory | Self::NetDevices | Self::Descriptors)
     }
 }
 
-/// The caller may inspect its own private data. Other processes' mappings,
-/// command arguments and links are only available to root.
-pub(crate) fn check_access(inode: &dyn INode, root: bool) -> KResult<()> {
-    if root {
+/// Use the credentials selected by the path walk (including access(2)).
+/// Self and root may also inspect mappings, descriptors, cwd and root.
+pub(crate) fn check_access(inode: &dyn INode, creds: &Credentials) -> KResult<()> {
+    if creds.capable(crate::process::capabilities::SYS_PTRACE) {
         return Ok(());
     }
-    if let Some(node) = inode.as_any_ref().downcast_ref::<ProcInode>() {
+    if let Some(node) = super::mount::proc_node(inode) {
         if let Some(task) = &node.task {
-            let private = matches!(
-                node.contents,
-                Content::Link(_)
-                    | Content::Descriptors
-                    | Content::Task(TaskFile::Maps | TaskFile::Cmdline, _)
-            );
-            if private && !task.is_self(&current()?.parent) {
+            let allowed = match node.contents {
+                Content::Cmdline { reader, .. } => reader == Some(creds.uid.effective),
+                Content::Task(TaskFile::Io, _) => task.io_visible(creds),
+                Content::Exe { reader, .. } | Content::Auxv { reader, .. } => {
+                    reader == Some((creds.uid.effective, creds.gid.effective))
+                }
+                Content::Link(_) | Content::Descriptors | Content::Task(TaskFile::Maps, _) => false,
+                _ => true,
+            };
+            if !allowed && !task.is_self(&current()?.parent) {
                 return Err(Errno::EACCES);
             }
         }
@@ -289,6 +369,34 @@ pub struct ProcInode {
 }
 
 impl ProcInode {
+    // Path lookup may already own the caller's process lock.
+    fn pid_view(&self) -> Option<crate::process::namespace::PidNamespace> {
+        if !self.self_ptr.ptr_eq(&self.parent_ptr) || self.fs.read().upgrade()?.dev != PROC_ID {
+            return None;
+        }
+        let t = current().ok()?;
+        t.pid_ns.isolated().then(|| t.pid_ns.clone())
+    }
+    pub(crate) fn is_id_map(&self) -> bool {
+        matches!(self.contents, Content::IdMap(..))
+    }
+
+    pub(crate) fn write_id_map(
+        &self,
+        offset: usize,
+        buf: &[u8],
+        caller: &Credentials,
+        caps: crate::process::capabilities::Capabilities,
+    ) -> KResult<usize> {
+        let Content::IdMap(file, Some(ns), _) = &self.contents else {
+            return Err(Errno::EPERM);
+        };
+        if offset != 0 {
+            return Err(Errno::EINVAL);
+        }
+        ns.write(*file, buf, caller, caps)
+    }
+
     fn new(parent: Option<&Arc<Self>>, contents: Option<String>) -> Arc<Self> {
         let content = contents.map_or(Content::Directory, Content::File);
         Self::with_id(
@@ -361,13 +469,14 @@ impl ProcInode {
             let text = task.render(*kind)?;
             data.call_once(|| text);
         } else if let Content::Generated(render, data) = &self.contents {
-            data.call_once(*render);
+            data.call_once(|| render());
         }
         Ok(())
     }
 
-    fn generated_file(&self, name: &str, render: fn() -> String) {
+    fn generated_file(&self, name: &str, render: impl Fn() -> String + Send + Sync + 'static) {
         let id = INODE_COUNT.fetch_add(1, Ordering::SeqCst);
+        let render = Arc::new(render);
         self.children
             .write()
             .insert(name.into(), Entry::Generated { id, render });
@@ -376,14 +485,20 @@ impl ProcInode {
 
 impl INode for ProcInode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        let data = match &self.contents {
-            Content::Directory | Content::Descriptors => return Err(FsError::IsDir),
-            Content::File(text) | Content::Link(text) => text,
-            Content::Task(_, data) | Content::Generated(_, data) => {
-                data.get().ok_or(FsError::NotFile)?
+        let data: &[u8] = match &self.contents {
+            Content::Directory | Content::NetDevices | Content::Descriptors => {
+                return Err(FsError::IsDir)
             }
-        }
-        .as_bytes();
+            Content::File(text)
+            | Content::IdMap(_, _, text)
+            | Content::Link(text)
+            | Content::Exe { path: text, .. } => text.as_bytes(),
+            Content::Cmdline { args, .. } => args.as_bytes(),
+            Content::Auxv { bytes, .. } => bytes,
+            Content::Task(_, data) | Content::Generated(_, data) => {
+                data.get().ok_or(FsError::NotFile)?.as_bytes()
+            }
+        };
         let n = buf.len().min(data.len().saturating_sub(offset));
         if n > 0 {
             buf[..n].copy_from_slice(&data[offset..offset + n]);
@@ -395,9 +510,24 @@ impl INode for ProcInode {
         if !self.contents.is_dir() {
             return Err(FsError::NotDir);
         }
+        let view = self.pid_view();
+        let private = matches!(self.contents, Content::NetDevices) && net::isolated();
         self.children
             .read()
             .iter()
+            .filter(|(name, _)| !private || name.as_str() == "lo")
+            .filter_map(|(name, child)| {
+                let name = if let (Some(ns), Ok(pid)) = (&view, name.parse::<u64>()) {
+                    let local = ns.local(pid);
+                    if local == 0 {
+                        return None;
+                    }
+                    format!("{local}")
+                } else {
+                    name.clone()
+                };
+                Some((name, child))
+            })
             .map(|(name, child)| {
                 let ino = match child {
                     Entry::Node(node) => node.metadata()?.inode,
@@ -444,6 +574,16 @@ impl INode for ProcInode {
             ".." => self.parent_ptr.upgrade().ok_or(FsError::EntryNotFound)?,
             "." => self.self_ptr.upgrade().ok_or(FsError::EntryNotFound)?,
             name => {
+                if matches!(self.contents, Content::NetDevices) && name != "lo" && net::isolated() {
+                    return Err(FsError::EntryNotFound);
+                }
+                let key;
+                let name = if let (Ok(pid), Some(ns)) = (name.parse::<u64>(), self.pid_view()) {
+                    key = format!("{}", ns.global(pid).map_err(|_| FsError::EntryNotFound)?);
+                    key.as_str()
+                } else {
+                    name
+                };
                 let entry = self
                     .children
                     .read()
@@ -463,15 +603,11 @@ impl INode for ProcInode {
                             .iter()
                             .find_map(|(&pid, p)| Arc::ptr_eq(p, &thread.parent).then_some(pid))
                             .ok_or(FsError::EntryNotFound)?;
-                        (id, Content::Link(format!("{pid}")))
+                        (id, Content::Link(format!("{}", thread.pid_ns.local(pid))))
                     }
                     Entry::Task { id, kind } => {
                         let task = self.task.as_ref().ok_or(FsError::EntryNotFound)?;
-                        let content = match task.link(kind) {
-                            Some(path) => Content::Link(path),
-                            None => Content::Task(kind, spin::Once::new()),
-                        };
-                        (id, content)
+                        (id, task.content(kind))
                     }
                 };
                 let parent = self.self_ptr.upgrade().ok_or(FsError::EntryNotFound)?;
@@ -483,10 +619,18 @@ impl INode for ProcInode {
     fn metadata(&self) -> Result<Metadata> {
         let (type_, mode, nlinks, size) = match &self.contents {
             Content::Descriptors => (FileType::Dir, 0o500, 2, self.children.read().len()),
-            Content::Directory => (FileType::Dir, 0o555, 2, self.children.read().len()),
-            Content::Link(text) => (FileType::SymLink, 0o777, 1, text.len()),
+            Content::Directory | Content::NetDevices => {
+                (FileType::Dir, 0o555, 2, self.children.read().len())
+            }
+            Content::Link(text) | Content::Exe { path: text, .. } => {
+                (FileType::SymLink, 0o777, 1, text.len())
+            }
             Content::File(text) => (FileType::File, 0o444, 1, text.len()),
-            Content::Task(..) | Content::Generated(..) => (FileType::File, 0o444, 1, 0),
+            Content::IdMap(..) => (FileType::File, 0o644, 1, 0),
+            Content::Auxv { .. } | Content::Task(TaskFile::Io, _) => (FileType::File, 0o400, 1, 0),
+            Content::Cmdline { .. } | Content::Task(..) | Content::Generated(..) => {
+                (FileType::File, 0o444, 1, 0)
+            }
         };
         let (uid, gid) = self.task.as_ref().map_or((0, 0), |task| task.owner());
         Ok(Metadata {

@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -121,7 +122,58 @@ static int flow(void) {
     return 0;
 }
 
+// Terminal applications can return to epoll after parsing a fixed-size
+// buffer. More input must wake each watcher even with unread bytes queued.
+static int input_edges(void) {
+    int m, s;
+    struct termios t;
+    CHECK(openpty(&m, &s, NULL, NULL, NULL) == 0 && !tcgetattr(s, &t));
+    cfmakeraw(&t);
+    CHECK(!tcsetattr(s, TCSANOW, &t));
+    int a = epoll_create1(0), b = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLET}, got;
+    CHECK(a >= 0 && b >= 0);
+    CHECK(!epoll_ctl(a, EPOLL_CTL_ADD, s, &ev));
+    CHECK(!epoll_ctl(b, EPOLL_CTL_ADD, s, &ev));
+    char burst[1728], buf[1024];
+    memset(burst, 'x', sizeof(burst));
+    CHECK(write(m, burst, sizeof(burst)) == sizeof(burst));
+    CHECK(epoll_wait(a, &got, 1, 250) == 1 && got.events == EPOLLIN);
+    CHECK(epoll_wait(b, &got, 1, 250) == 1);
+    CHECK(read(s, buf, sizeof(buf)) == sizeof(buf));
+    CHECK(epoll_wait(a, &got, 1, 0) == 0);
+    CHECK(write(m, "q", 1) == 1);
+    CHECK(epoll_wait(a, &got, 1, 250) == 1 && got.events == EPOLLIN);
+    CHECK(epoll_wait(b, &got, 1, 250) == 1);
+    CHECK(epoll_wait(a, &got, 1, 0) == 0);
+    const size_t left = sizeof(burst) - sizeof(buf);
+    CHECK(read(s, buf, sizeof(buf)) == (ssize_t)(left + 1) && buf[left] == 'q');
+    CHECK(write(m, "?", 1) == 1 && epoll_wait(a, &got, 1, 250) == 1);
+    CHECK(read(s, buf, 1) == 1 && buf[0] == '?');
+
+    // A new canonical record makes the slave readable. Consuming the
+    // record alone must not generate another writable notification.
+    t.c_lflag |= ICANON;
+    CHECK(!tcsetattr(s, TCSANOW, &t));
+    ev.events |= EPOLLOUT;
+    CHECK(!epoll_ctl(a, EPOLL_CTL_MOD, s, &ev));
+    CHECK(epoll_wait(a, &got, 1, 250) == 1 && got.events == EPOLLOUT);
+    CHECK(write(m, "x", 1) == 1 && epoll_wait(a, &got, 1, 10) == 0);
+    CHECK(write(m, "\n", 1) == 1 && epoll_wait(a, &got, 1, 250) == 1);
+    CHECK(got.events == (EPOLLIN | EPOLLOUT));
+    CHECK(read(s, buf, sizeof(buf)) == 2 && !memcmp(buf, "x\n", 2));
+    CHECK(epoll_wait(a, &got, 1, 0) == 0);
+    CHECK(!tcflow(s, TCOOFF) && !tcflow(s, TCOON));
+    CHECK(epoll_wait(a, &got, 1, 250) == 1 && got.events == EPOLLOUT);
+    close(a);
+    close(b);
+    close(s);
+    close(m);
+    return 0;
+}
+
 int main(void) {
+    CHECK(!input_edges());
     CHECK(!flow());
     // Device nodes must not alias each other or the /dev/pts mount point.
     const char *devices[] = {"/dev/ptmx", "/dev/tty", "/dev/console", "/dev/urandom",

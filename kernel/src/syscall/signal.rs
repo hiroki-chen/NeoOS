@@ -103,13 +103,14 @@ pub fn sys_rt_sigreturn(
 /// SIGCONT additionally permits peers in the same login session.
 fn signal_target(
     sender: &crate::process::credentials::Ids,
+    can_kill: bool,
     session: u64,
     target: &mut crate::process::Process,
     tid: i64,
     info: &SigInfo,
 ) -> KResult<()> {
     let uid = target.creds.uid;
-    if sender.effective != 0
+    if !can_kill
         && ![uid.real, uid.saved].contains(&sender.real)
         && ![uid.real, uid.saved].contains(&sender.effective)
         && !(info.signo == Signal::SIGCONT as i32 && target.session.id == session)
@@ -117,13 +118,21 @@ fn signal_target(
         return Err(Errno::EPERM);
     }
     if info.signo != 0 {
-        send_signal_locked(target, tid, info.clone());
+        let mut translated = info.clone();
+        translated.sifields.pid = target.creds.pid_ns.local(info.sifields.pid as u64) as i32;
+        translated.sifields.uid = target.creds.visible(info.sifields.uid, false);
+        send_signal_locked(target, tid, translated);
     }
     Ok(())
 }
 
 pub fn sys_kill(thread: &Thread, args: [u64; SYSCALL_REGS_NUM], syscall: u64) -> KResult<usize> {
     let pid = args[0] as i32;
+    let pid = if pid > 0 {
+        thread.pid_ns.global(pid as u64)? as i32
+    } else {
+        pid
+    };
     let sig = if syscall == super::SYS_TGKILL {
         args[2]
     } else {
@@ -134,6 +143,7 @@ pub fn sys_kill(thread: &Thread, args: [u64; SYSCALL_REGS_NUM], syscall: u64) ->
     }
     let caller = thread.parent.lock();
     let uid = caller.creds.uid;
+    let can_kill = thread.capable(crate::process::capabilities::KILL);
     let session = caller.session.id;
     let group = caller.process_group_id;
     let mut info = SigInfo::new(sig as i32, if syscall == super::SYS_KILL { 0 } else { -6 }); // SI_TKILL
@@ -142,7 +152,7 @@ pub fn sys_kill(thread: &Thread, args: [u64; SYSCALL_REGS_NUM], syscall: u64) ->
     drop(caller);
     if syscall != super::SYS_KILL {
         let tid = if syscall == super::SYS_TGKILL {
-            args[1] as i32
+            thread.pid_ns.global(args[1] as u64)? as i32
         } else {
             pid
         };
@@ -158,24 +168,28 @@ pub fn sys_kill(thread: &Thread, args: [u64; SYSCALL_REGS_NUM], syscall: u64) ->
         {
             return Err(Errno::ESRCH);
         }
-        signal_target(&uid, session, &mut target, tid as i64, &info)?;
+        signal_target(&uid, can_kill, session, &mut target, tid as i64, &info)?;
     } else if pid > 0 {
         let target = search_by_id(pid as u64)?;
-        signal_target(&uid, session, &mut target.lock(), -1, &info)?;
+        signal_target(&uid, can_kill, session, &mut target.lock(), -1, &info)?;
     } else if pid == -1 {
         return Err(Errno::ENOSYS);
     } else {
         let targets = search_by_group_id(if pid == 0 {
             group
         } else {
-            pid.unsigned_abs() as u64
+            thread.pid_ns.global(pid.unsigned_abs() as u64)?
         });
         if targets.is_empty() {
             return Err(Errno::ESRCH);
         }
         let mut delivered = false;
         for target in targets {
-            delivered |= signal_target(&uid, session, &mut target.lock(), -1, &info).is_ok();
+            if thread.pid_ns.local(target.lock().process_id) == 0 {
+                continue;
+            }
+            delivered |=
+                signal_target(&uid, can_kill, session, &mut target.lock(), -1, &info).is_ok();
         }
         if !delivered {
             return Err(Errno::EPERM);

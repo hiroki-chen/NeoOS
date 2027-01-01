@@ -22,13 +22,14 @@ use crate::{
 };
 
 use super::{
-    convert_addr, Network, Shutdown, Socket as SocketTrait, SocketType, SocketWrapper, RECVBUF_LEN,
-    SENDBUF_LEN, SOCKET_SET,
+    convert_addr, NetNamespace, Network, Shutdown, Socket as SocketTrait, SocketType,
+    SocketWrapper, RECVBUF_LEN, SENDBUF_LEN,
 };
 
 const UDP_META_LEN: usize = 32;
 
 struct Inner {
+    ns: NetNamespace,
     sockets: [SocketWrapper; 2],
     local: Option<SocketAddr>,
     peer: Option<SocketAddr>,
@@ -45,8 +46,11 @@ impl Inner {
         if self.local.is_some() {
             return Err(Errno::EINVAL);
         }
+        if self.ns.isolated() && !local.ip().is_unspecified() && !local.ip().is_loopback() {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
         let ip = (!local.ip().is_unspecified()).then(|| convert_addr(&local));
-        let mut set = SOCKET_SET.lock();
+        let mut set = self.ns.sets().lock();
         // Reserve the port and install the smoltcp filter under the same
         // lock. Closing the final descriptor removes the filter and port.
         let taken = |port| {
@@ -82,7 +86,7 @@ impl Inner {
     }
 
     fn autobind(&mut self, net: Network) -> KResult<()> {
-        net.driver()?;
+        self.ns.driver(net)?;
         if self.local.is_some_and(|addr| !net.matches(addr)) {
             return Err(Errno::EADDRNOTAVAIL);
         }
@@ -118,7 +122,7 @@ pub struct UdpStream {
 }
 
 impl UdpStream {
-    pub fn new() -> Self {
+    pub fn new(ns: NetNamespace) -> Self {
         let sockets = Network::ALL.map(|net| {
             let socket = Socket::new(
                 PacketBuffer::new(
@@ -130,10 +134,11 @@ impl UdpStream {
                     vec![0u8; SENDBUF_LEN],
                 ),
             );
-            SocketWrapper(SOCKET_SET.lock().add(net, socket))
+            SocketWrapper(ns.sets().lock().add(net, socket), ns.clone())
         });
         Self {
             inner: Arc::new(Mutex::new(Inner {
+                ns,
                 sockets,
                 local: None,
                 peer: None,
@@ -150,7 +155,7 @@ impl UdpStream {
 impl SocketTrait for UdpStream {
     fn poll(&self) -> KResult<PollStatus> {
         let inner = self.inner.lock();
-        let mut set = SOCKET_SET.lock();
+        let mut set = inner.ns.sets().lock();
         let mut status = PollStatus::default();
         for socket in &inner.sockets {
             if inner
@@ -169,7 +174,7 @@ impl SocketTrait for UdpStream {
 
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
         let inner = self.inner.lock();
-        let mut set = SOCKET_SET.lock();
+        let mut set = inner.ns.sets().lock();
         for handle in &inner.sockets {
             let socket = set.get_mut::<Socket>(handle.0);
             if inner.readable(socket) {
@@ -191,7 +196,9 @@ impl SocketTrait for UdpStream {
         }
         let net = Network::route((*to.ip()).into());
         inner.autobind(net)?;
-        SOCKET_SET
+        inner
+            .ns
+            .sets()
             .lock()
             .get_mut::<Socket>(inner.sockets[net as usize].0)
             .send_slice(buf, IpEndpoint::new(convert_addr(&to), to.port()))
@@ -263,7 +270,7 @@ impl SocketTrait for UdpStream {
         let mut local = inner.local?;
         if local.ip().is_unspecified() {
             if let Some(peer) = inner.peer {
-                let nic = Network::route(peer.ip()).driver().ok()?;
+                let nic = inner.ns.driver(Network::route(peer.ip())).ok()?;
                 local.set_ip(nic.ipv4_addr()?.0.into());
             }
         }
@@ -310,6 +317,9 @@ impl SocketTrait for UdpStream {
         self
     }
 
+    fn kind(&self) -> u32 {
+        crate::sys::SocketType::SockDgram as u32
+    }
     fn ty(&self) -> SocketType {
         SocketType::Udp
     }
@@ -323,7 +333,7 @@ impl SocketTrait for UdpStream {
             return Err(Errno::ENOTTY);
         }
         let inner = self.inner.lock();
-        let mut set = SOCKET_SET.lock();
+        let mut set = inner.ns.sets().lock();
         for handle in &inner.sockets {
             let socket = set.get_mut::<Socket>(handle.0);
             if inner.readable(socket) {

@@ -23,9 +23,12 @@ pub mod epoll;
 pub mod eventfd;
 pub mod file;
 pub(crate) mod flock;
+pub(crate) mod mount;
 pub mod pipe;
 pub mod proc;
 pub(crate) mod record_lock;
+pub(crate) mod signalfd;
+pub(crate) mod tmpfs;
 
 #[cfg(feature = "apfs")]
 pub mod apfs;
@@ -112,7 +115,7 @@ lazy_static! {
     };
 }
 
-// The namespace is fixed at boot. Build /proc/mounts from the filesystems
+// The initial namespace is fixed at boot. Build /proc/mounts from the filesystems
 // actually mounted, including older read-only images missing a mount point.
 static MOUNTS: spin::Once<String> = spin::Once::new();
 

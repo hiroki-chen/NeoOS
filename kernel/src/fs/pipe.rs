@@ -15,6 +15,7 @@ use rcore_fs::vfs::{self, FileType, FsError, INode, Metadata, PollStatus, Timesp
 use crate::{
     error::{fserror_to_kerror, Errno, KResult},
     sync::mutex::SpinLock as Mutex,
+    sys::{poll_mask, PollEvents},
 };
 
 pub const DEVICE_ID: usize = 4;
@@ -57,6 +58,8 @@ struct State {
     // An opening peer may have closed again by the time we run.
     read_epoch: u64,
     write_epoch: u64,
+    writes: u64,
+    space_events: u64,
     readers: Waiters,
     writers: Waiters,
     next_id: u64,
@@ -171,11 +174,16 @@ impl PipeEnd {
     }
 
     pub fn readiness(&self) -> (PollStatus, bool) {
-        let state = self.state.lock();
+        self.status(&self.state.lock())
+    }
+
+    fn status(&self, state: &State) -> (PollStatus, bool) {
         (
             PollStatus {
                 read: self.reader && !state.data.is_empty(),
-                write: self.writer && state.data.len() < CAPACITY,
+                // A nonblocking atomic write can still get EAGAIN when
+                // only a few bytes are free. Reserve a full PIPE_BUF.
+                write: self.writer && state.writable(),
                 error: self.writer && state.read_ends == 0,
             },
             self.reader && state.write_ends == 0 && self.initial_writers != Some(state.write_epoch),
@@ -231,7 +239,11 @@ impl PipeEnd {
                 tmp[..split].copy_from_slice(&front[..split]);
                 tmp[split..n].copy_from_slice(&back[..n - split]);
             }
+            let was_writable = state.writable();
             state.data.drain(..n);
+            if !was_writable && state.writable() {
+                state.space_events = state.space_events.wrapping_add(1);
+            }
             Ok(n)
         })
         .await
@@ -264,6 +276,7 @@ impl PipeEnd {
             }
             state.data.try_reserve(n).map_err(|_| Errno::ENOMEM)?;
             state.data.extend(&bytes[..n]);
+            state.writes = state.writes.wrapping_add(1);
             Ok(n)
         })
         .await
@@ -306,12 +319,31 @@ impl PipeEnd {
 }
 
 impl State {
+    fn writable(&self) -> bool {
+        CAPACITY - self.data.len() >= PIPE_BUF
+    }
+
     fn waiters(&mut self, writers: bool) -> &mut Waiters {
         if writers {
             &mut self.writers
         } else {
             &mut self.readers
         }
+    }
+}
+
+impl super::epoll::EdgeSource for PipeEnd {
+    fn edge(&self, mask: u16) -> (u16, u64) {
+        let state = self.state.lock();
+        let (status, hup) = self.status(&state);
+        let mut sequence = state.read_epoch.wrapping_add(state.write_epoch);
+        if self.reader && mask & PollEvents::IN.bits() != 0 {
+            sequence = sequence.wrapping_add(state.writes);
+        }
+        if self.writer && mask & PollEvents::OUT.bits() != 0 {
+            sequence = sequence.wrapping_add(state.space_events);
+        }
+        (poll_mask(mask, status, hup), sequence)
     }
 }
 

@@ -662,7 +662,12 @@ impl Statx {
     pub const BTIME: u32 = 0x800;
     pub const MNT_ID: u32 = 0x1000;
 
-    pub fn new(stat: Stat, birth: Option<rcore_fs::vfs::Timespec>, requested: u32) -> Self {
+    pub fn new(
+        stat: Stat,
+        birth: Option<rcore_fs::vfs::Timespec>,
+        requested: u32,
+        mount_id: Option<u64>,
+    ) -> Self {
         const BASIC_STATS: u32 = 0x7ff;
         let major = |d: u64| ((d >> 8) & 0xfff | (d >> 32) & 0xfffff000) as u32;
         let minor = |d: u64| (d & 0xff | (d >> 12) & 0xffffff00) as u32;
@@ -691,7 +696,7 @@ impl Statx {
             out.btime.nsec = t.nsec as u32;
         }
         if requested & Self::MNT_ID != 0 {
-            if let Some(id) = crate::fs::proc::mount_id(stat.st_dev as usize) {
+            if let Some(id) = mount_id.or_else(|| crate::fs::proc::mount_id(stat.st_dev as usize)) {
                 out.mask |= Self::MNT_ID;
                 out.mnt_id = id;
             }
@@ -740,58 +745,43 @@ const _: () = {
     assert!(core::mem::offset_of!(SysInfo, mem_unit) == 104);
 };
 
+pub const UTS_FIELD_LEN: usize = 65;
+
 #[derive(Clone, Debug)]
 #[repr(C)]
 pub struct Utsname {
     /// Operating system name
-    pub sysname: [u8; 65],
-    /// Name within "some implementationd =n,etwork"
-    pub nodename: [u8; 65],
+    pub sysname: [u8; UTS_FIELD_LEN],
+    /// System-wide hostname
+    pub nodename: [u8; UTS_FIELD_LEN],
     /// Operating system release (e.g., "2.6.28")
-    pub release: [u8; 65],
+    pub release: [u8; UTS_FIELD_LEN],
     /// Operating system version
-    pub version: [u8; 65],
+    pub version: [u8; UTS_FIELD_LEN],
     /// Hardware identifier
-    pub machine: [u8; 65],
+    pub machine: [u8; UTS_FIELD_LEN],
     /// NIS or YP domain name
-    pub domainname: [u8; 65],
+    pub domainname: [u8; UTS_FIELD_LEN],
 }
 
-impl Utsname {
-    pub fn default_uname() -> Self {
-        const SYSNAME: &[u8] = b"NeoOS";
-        const RELEASE: &[u8] = b"0.1.0";
-        const VERSION: &[u8] = b"1";
-        const MACHINE: &[u8] = b"x86_64";
-        const DOMAIN: &[u8] = b"com.qemu.kernel.neoos";
+const fn uts_field(value: &[u8]) -> [u8; UTS_FIELD_LEN] {
+    let mut field = [0; UTS_FIELD_LEN];
+    field.split_at_mut(value.len()).0.copy_from_slice(value);
+    field
+}
 
+pub(crate) static NODENAME: spin::RwLock<[u8; UTS_FIELD_LEN]> =
+    spin::RwLock::new(uts_field(b"neoos"));
+
+impl Utsname {
+    pub fn current() -> Self {
         Self {
-            sysname: {
-                let mut arr = [0u8; 65];
-                arr[..SYSNAME.len()].copy_from_slice(SYSNAME);
-                arr
-            },
-            nodename: [0u8; 65],
-            release: {
-                let mut arr = [0u8; 65];
-                arr[..RELEASE.len()].copy_from_slice(RELEASE);
-                arr
-            },
-            version: {
-                let mut arr = [0u8; 65];
-                arr[..VERSION.len()].copy_from_slice(VERSION);
-                arr
-            },
-            machine: {
-                let mut arr = [0u8; 65];
-                arr[..MACHINE.len()].copy_from_slice(MACHINE);
-                arr
-            },
-            domainname: {
-                let mut arr = [0u8; 65];
-                arr[..DOMAIN.len()].copy_from_slice(DOMAIN);
-                arr
-            },
+            sysname: uts_field(b"NeoOS"),
+            nodename: *NODENAME.read(),
+            release: uts_field(b"0.1.0"),
+            version: uts_field(b"1"),
+            machine: uts_field(b"x86_64"),
+            domainname: uts_field(b"com.qemu.kernel.neoos"),
         }
     }
 }

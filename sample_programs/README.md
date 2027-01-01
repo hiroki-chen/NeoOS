@@ -9,8 +9,9 @@ Run `cargo xtask samples` at the repository root. The command compiles the C pro
 * `nginx`: The optional nginx server, built separately with its own Makefile.
 * `tests` contains syscall tests. For new examples, use an unused disk name with `cargo krun --release --disk samples-v2.img`. Existing images retain their original binaries.
 
-Run `/bin/apfs_rw` as root in NeoOS to exercise cross-page writes, mapped
-input, truncation, explicit timestamps and journal sync. It replaces
+Run `/bin/apfs_rw` as root in NeoOS to exercise `linkat` across directory
+descriptors, symlink handling, cross-page writes, mapped input, truncation,
+explicit timestamps and journal sync. It replaces
 `/.neoos-apfs-test`. After the test passes, boot the same disk again
 and run `/bin/apfs_rw --verify` to check the saved modification time, length,
 hole and tail bytes. Use `sync` or a clean shutdown to also test native
@@ -21,6 +22,11 @@ Run `/bin/sysinfo` to check the memory and filesystem counters used by
 BusyBox `free -h` and `df -h`. The test opens a demand-paged path, reads
 proc files in seven-byte chunks and compares `statfs` with `fstatfs`. It
 also checks `/proc/self/fd` links across close and descriptor reuse.
+
+The default hostname is `neoos`. Use `sudo hostname NAME` to change it
+until reboot. Check it with `uname -n` or `cat /proc/sys/kernel/hostname`.
+Run `/bin/hostname_test` as root on a test guest to verify length limits,
+access controls and visibility to other processes. It restores the old name.
 
 Run `dmesg` as root to read the latest 64 KiB of kernel messages. Use
 `dmesg -r` to include priority tags. `dmesg -n LEVEL` changes serial
@@ -53,9 +59,22 @@ expects two child processes to receive SIGSEGV on denied port reads.
 
 Run `/bin/credentials_test` as root to check temporary and permanent ID changes,
 supplementary groups, file and directory permissions, sticky directories,
-PTY ownership, signal checks, limited ICMP echo sockets, privileged raw sockets
-and credentials across exec.
+PTY ownership, signal checks, limited ICMP echo sockets, privileged raw sockets,
+credentials across exec and procfs access by parents and siblings with
+different credentials and dumpable settings.
 The child drops privileges. The parent keeps the original console identity.
+
+The following [sandbox checks](../doc/sandbox.md) start as root in a disposable guest.
+
+* `/bin/capabilities_test` checks the Linux capability ABI, per-thread
+  drops, bounding and ambient sets, securebits and exec transitions.
+* `/bin/namespaces_test` checks ID mapping, parent isolation, PID visibility,
+  signal targeting, network and hostname isolation, mount information, read-only
+  bind mounts and both forms of `pivot_root` used by bubblewrap. It also
+  checks `openat` on a procfs directory descriptor across a root change
+  and after the last visible procfs mount is detached.
+* `/bin/seccomp_test` verifies filter validation, syscall denials, inheritance
+  through fork and exec, and termination with `SIGSYS`.
 
 Run `/bin/init_test` to check orphan adoption and zombie reaping by PID 1.
 Run `echo $$ $PPID` in the top-level shell and type `exit`. Check that
@@ -72,11 +91,14 @@ lines and return to the prompt.
 Run `/bin/pty_test` to create independent pseudoterminals, attach a session,
 and start an interactive BusyBox ash using `forkpty`. It checks canonical
 and raw input, Ctrl+C, window changes, hangup, flow control, packet mode,
-queue lengths, output draining and cleanup of devpts nodes.
+queue lengths, output draining and cleanup of devpts nodes. It also checks
+edge-triggered epoll delivery when new keys arrive after a partial read.
 
 Run `/bin/events_test` to check epoll interest changes, edge and one-shot
-delivery, nested epoll, descriptor lifetime, `epoll_pwait2`, signal mask
-restoration, interval overruns and absolute POSIX timers.
+delivery, repeated notifications on pipes, Unix sockets and `eventfd`,
+writable events after `EAGAIN`, monotonic deadlines, nested epoll,
+descriptor lifetime, `epoll_pwait2`, signal mask
+restoration, `signalfd`, `close_range`, interval overruns and absolute POSIX timers.
 
 Run `/bin/ipc_test` for thread creation and join, thread-local storage,
 relative and absolute futex timeouts, requeue and compare-and-requeue,
@@ -89,6 +111,16 @@ when a pending signal interrupts a wait.
 
 Run `/bin/exec_test` to check long compiler argument lists, inherited
 environment variables, and the exact size limits for exec and posix_spawn.
+
+Run `/bin/exec_threads_test` in a writable directory to test `execve` from
+the main thread and from a worker, including after the main thread exits.
+It checks PID and TID handling, pending signals, blocked pipe and futex
+waiters, and whether peers can continue after an invalid ELF is rejected.
+
+Run `/bin/pdeathsig_test` to check `prctl` parent death signals across
+fork, exec and credential changes. It checks the sender PID when the
+creating thread exits both with and without surviving threads. It also checks
+orphan adoption by a child subreaper.
 
 Run `/bin/dynamic_test` on a fresh image to check dynamic linking. The PIE
 loads `/lib/libneoos_test.so` at startup, checks its constructor and TLS,
@@ -146,9 +178,12 @@ lazy faults, and shared mapping boundaries.
 
 Run `time /bin/usage_test` to check CPU time across sleep, fork, wait and
 reaping. Running `time` alone should print BusyBox usage and return status 1.
-The test also checks `clock_getres` for all eight supported clocks, sub-tick
+The test also checks `pthread_getschedparam` on the calling thread and
+another live thread, `clock_getres` for all eight supported clocks, sub-tick
 monotonic time, first access to a partial page, stack and mapping isolation
-after fork, and partial unmapping.
+after fork, and partial unmapping. It checks that fault counts, peak RSS
+and voluntary switches survive child exit and agree across `wait4` and
+`getrusage(RUSAGE_CHILDREN)`.
 
 Run `/bin/alarm_test` to check that real-time interval timers survive exec,
 start disarmed in forked children, interrupt blocked UDP receives, and stop
@@ -162,10 +197,11 @@ SIGWINCH, raw input, polling and VMIN/VTIME.
 Run `/bin/local_net_test` on an APFS image with or without an Ethernet adapter.
 It checks IPv4 loopback, TCP half-close with multiple blocked readers, UDP,
 musl `getifaddrs()`, multipart NETLINK_ROUTE dumps, and UNIX stream,
-sequenced-packet and datagram sockets. It verifies queue lengths,
-`SO_REUSEADDR`, peer credentials and file descriptor passing. Pathname
-sockets require a filesystem that supports socket nodes. Abstract names
-and socket pairs work without one.
+sequenced-packet and datagram sockets. It verifies that `SO_TYPE` excludes
+`SOCK_CLOEXEC` and `SOCK_NONBLOCK` and distinguishes raw and datagram ICMP
+sockets. It also checks queue lengths, `SO_REUSEADDR`, peer credentials
+and file descriptor passing. Pathname sockets require a filesystem that
+supports socket nodes. Abstract names and socket pairs work without one.
 
 For a load test, run `stress-ng --sock 1 -t 30s --metrics-brief` and repeat
 with `--sock-if lo`. Check for nonzero operations and no worker failure lines

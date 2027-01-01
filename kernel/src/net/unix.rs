@@ -3,8 +3,8 @@
 use super::{Mutex, Shutdown, Socket, SocketType};
 use crate::{
     error::{Errno, KResult},
-    fs::file::FileObject,
-    sys::{SocketOptions, AF_UNIX},
+    fs::{epoll::EdgeSource, file::FileObject},
+    sys::{poll_mask, PollEvents, SocketOptions, AF_UNIX},
 };
 use alloc::{
     boxed::Box,
@@ -23,7 +23,7 @@ const MAX_BACKLOG: usize = 128;
 
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
 pub enum Key {
-    Abstract(u32, Vec<u8>),
+    Abstract(u64, u32, Vec<u8>),
     Path(usize, usize),
 }
 
@@ -45,6 +45,7 @@ struct Control {
 #[derive(Default)]
 struct Inbox {
     cursor: u64,
+    writes: u64,
     controls: VecDeque<Control>,
     queued_fds: usize,
     data: VecDeque<u8>,
@@ -77,6 +78,7 @@ struct State {
     key: Option<Key>,
     node: Option<Arc<dyn INode>>,
     backlog: Option<usize>,
+    connections: u64,
     pending: VecDeque<UnixSocket>,
     peer: Option<Peer>,
     reuse_addr: bool,
@@ -124,6 +126,67 @@ impl Endpoint {
             inode: self.inode,
         }
     }
+
+    fn status(&self, mask: u16) -> (PollStatus, u64) {
+        let state = self.state.lock();
+        if state.backlog.is_some() {
+            let status = PollStatus {
+                read: !state.pending.is_empty(),
+                write: false,
+                error: false,
+            };
+            return (status, state.connections);
+        }
+        // Never hold both inbox locks. A datagram can target our own inbox.
+        let mut sequence = 0u64;
+        let read = {
+            let inbox = self.inbox.lock();
+            if mask & PollEvents::IN.bits() != 0 {
+                sequence = inbox
+                    .writes
+                    .wrapping_add(u64::from(inbox.eof || inbox.closed));
+            }
+            inbox.readable()
+        };
+        let write = state.write_closed
+            || state.peer.as_ref().is_none_or(|p| {
+                let peer = p.inbox.lock();
+                if mask & PollEvents::OUT.bits() != 0 {
+                    sequence = sequence.wrapping_add(peer.cursor);
+                }
+                peer.closed || (peer.data.len() < CAPACITY && peer.records.len() < MAX_RECORDS)
+            });
+        (
+            PollStatus {
+                read,
+                write,
+                error: false,
+            },
+            sequence,
+        )
+    }
+
+    fn read_shutdown(&self) -> bool {
+        let inbox = self.inbox.lock();
+        inbox.closed || inbox.eof
+    }
+
+    fn hangup(&self) -> bool {
+        let state = self.state.lock();
+        self.read_shutdown()
+            && (state.write_closed || state.peer.as_ref().is_some_and(|p| p.inbox.lock().closed))
+    }
+}
+
+impl EdgeSource for Endpoint {
+    fn edge(&self, mask: u16) -> (u16, u64) {
+        let (status, sequence) = self.status(mask);
+        let mut ready = poll_mask(mask, status, self.hangup());
+        if mask & PollEvents::RDHUP.bits() != 0 && self.read_shutdown() {
+            ready |= PollEvents::RDHUP.bits();
+        }
+        (ready, sequence)
+    }
 }
 
 impl Drop for Endpoint {
@@ -153,6 +216,7 @@ impl Target {
 
 #[derive(Clone)]
 pub struct UnixSocket {
+    pub(crate) net_id: u64,
     end: Arc<Endpoint>,
     fd: u64,
     cloexec: bool,
@@ -171,6 +235,10 @@ fn credentials() -> KResult<[u32; 3]> {
 }
 
 impl UnixSocket {
+    pub(crate) fn edge_source(&self) -> Weak<dyn EdgeSource> {
+        Arc::downgrade(&self.end) as Weak<dyn EdgeSource>
+    }
+
     pub fn peer_credentials(&self) -> [u32; 3] {
         self.end
             .state
@@ -179,8 +247,9 @@ impl UnixSocket {
             .unwrap_or([0, u32::MAX, u32::MAX])
     }
 
-    fn with_inode(kind: u32, inode: usize) -> Self {
+    fn with_inode(kind: u32, inode: usize, net_id: u64) -> Self {
         Self {
+            net_id,
             end: Arc::new(Endpoint {
                 state: Mutex::new(State::default()),
                 inbox: Arc::new(Mutex::new(Inbox::default())),
@@ -191,15 +260,21 @@ impl UnixSocket {
             cloexec: false,
         }
     }
-    pub fn new(kind: u32) -> Self {
+    pub fn new(kind: u32, net_id: u64) -> Self {
         let inode = crate::fs::INODE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        Self::with_inode(kind, inode as usize)
+        Self::with_inode(kind, inode as usize, net_id)
     }
     pub fn pair(kind: u32, nonblocking: bool, cloexec: bool, inode: usize) -> KResult<[Self; 2]> {
         let cred = credentials()?;
+        let net_id = crate::process::thread::current()?
+            .parent
+            .lock()
+            .creds
+            .net_ns
+            .id();
         let mut ends = [
-            Self::with_inode(kind, inode),
-            Self::with_inode(kind, inode + 1),
+            Self::with_inode(kind, inode, net_id),
+            Self::with_inode(kind, inode + 1, net_id),
         ];
         for i in 0..2 {
             ends[i].cloexec = cloexec;
@@ -213,9 +288,6 @@ impl UnixSocket {
     }
     fn as_peer(&self) -> Peer {
         self.end.peer(&self.end.state.lock())
-    }
-    pub fn kind(&self) -> u32 {
-        self.end.kind
     }
     pub fn inode(&self) -> usize {
         self.end.inode
@@ -294,7 +366,7 @@ impl UnixSocket {
         if server.pending.len() >= server.backlog.ok_or(Errno::ECONNREFUSED)? {
             return Err(Errno::EAGAIN);
         }
-        let child = Self::new(self.kind());
+        let child = Self::new(self.kind(), self.net_id);
         {
             let mut state = child.end.state.lock();
             state.peer_cred = Some(cred);
@@ -307,6 +379,7 @@ impl UnixSocket {
             client.peer = Some(child.end.peer(&state));
         }
         server.pending.push_back(child);
+        server.connections = server.connections.wrapping_add(1);
         super::request_poll();
         Ok(())
     }
@@ -461,12 +534,18 @@ impl UnixSocket {
             peer.records.push_back((n, state.address.clone()));
         }
         peer.data.extend(&buf[..n]);
+        if n != 0 || record {
+            peer.writes = peer.writes.wrapping_add(1);
+        }
         super::request_poll();
         Ok(n)
     }
 }
 
 impl Socket for UnixSocket {
+    fn kind(&self) -> u32 {
+        self.end.kind
+    }
     fn queued(&self, output: bool) -> KResult<usize> {
         if output {
             let state = self.end.state.lock();
@@ -497,34 +576,13 @@ impl Socket for UnixSocket {
         Ok(())
     }
     fn read_shutdown(&self) -> bool {
-        let inbox = self.end.inbox.lock();
-        inbox.closed || inbox.eof
+        self.end.read_shutdown()
     }
     fn hangup(&self) -> bool {
-        let state = self.end.state.lock();
-        self.read_shutdown()
-            && (state.write_closed || state.peer.as_ref().is_some_and(|p| p.inbox.lock().closed))
+        self.end.hangup()
     }
     fn poll(&self) -> KResult<PollStatus> {
-        let state = self.end.state.lock();
-        if state.backlog.is_some() {
-            return Ok(PollStatus {
-                read: !state.pending.is_empty(),
-                write: false,
-                error: false,
-            });
-        }
-        let read = self.end.inbox.lock().readable();
-        let write = state.write_closed
-            || state.peer.as_ref().is_none_or(|p| {
-                let peer = p.inbox.lock();
-                peer.closed || (peer.data.len() < CAPACITY && peer.records.len() < MAX_RECORDS)
-            });
-        Ok(PollStatus {
-            read,
-            write,
-            error: false,
-        })
+        Ok(self.end.status(0).0)
     }
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
         self.receive(buf, 0).map(|(n, _)| (n, None))

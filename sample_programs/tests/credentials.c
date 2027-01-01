@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -22,6 +23,82 @@
 } } while (0)
 #define DENIED(expr, code) CHECK((expr) == -1 && errno == (code))
 
+static int inspect(pid_t target, int can_read_args, int can_read_exe) {
+    char path[64], buf[128];
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", target);
+    if (can_read_args) {
+        CHECK(access(path, R_OK) == 0);
+        int fd = open(path, O_RDONLY);
+        CHECK(fd >= 0 && read(fd, buf, sizeof(buf)) > 0 && close(fd) == 0);
+    } else {
+        DENIED(access(path, R_OK), EACCES);
+        DENIED(open(path, O_RDONLY), EACCES);
+    }
+    snprintf(path, sizeof(path), "/proc/%d/exe", target);
+    if (can_read_exe) {
+        CHECK(readlink(path, buf, sizeof(buf)) > 0);
+        CHECK(close(open(path, O_RDONLY)) == 0);
+    } else {
+        DENIED(readlink(path, buf, sizeof(buf)), EACCES);
+        DENIED(open(path, O_RDONLY), EACCES);
+    }
+    const char *private_files[] = {"auxv", "io"};
+    for (size_t i = 0; i < sizeof(private_files) / sizeof(private_files[0]); i++) {
+        snprintf(path, sizeof(path), "/proc/%d/%s", target, private_files[i]);
+        if (can_read_exe) {
+            int fd = open(path, O_RDONLY);
+            CHECK(fd >= 0 && read(fd, buf, sizeof(buf)) > 0 && close(fd) == 0);
+        } else {
+            DENIED(open(path, O_RDONLY), EACCES);
+        }
+    }
+    snprintf(path, sizeof(path), "/proc/%d/maps", target);
+    DENIED(open(path, O_RDONLY), EACCES);
+    snprintf(path, sizeof(path), "/proc/%d/fd", target);
+    DENIED(open(path, O_RDONLY | O_DIRECTORY), EACCES);
+    return 0;
+}
+
+static int inspect_as_user(pid_t target, int args, int exe) {
+    pid_t reader = fork();
+    CHECK(reader >= 0);
+    if (!reader) {
+        CHECK(setresgid(1000, 1000, 1000) == 0);
+        CHECK(setresuid(1000, 1000, 1000) == 0);
+        _exit(inspect(target, args, exe));
+    }
+    int status;
+    CHECK(waitpid(reader, &status, 0) == reader && status == 0);
+    return 0;
+}
+
+static int proc_access(void) {
+    CHECK(prctl(PR_GET_DUMPABLE) == 1);
+    DENIED(prctl(PR_SET_DUMPABLE, 2L), EINVAL);
+    for (int allowed = 1; allowed >= 0; --allowed) {
+        CHECK(prctl(PR_SET_DUMPABLE, (long)allowed) == 0);
+        CHECK(prctl(PR_GET_DUMPABLE) == allowed);
+        char buf[128];
+        CHECK(readlink("/proc/self/exe", buf, sizeof(buf)) > 0);
+        // Keep the child alive until both the parent and a sibling have read it.
+        int gate[2];
+        CHECK(pipe(gate) == 0);
+        pid_t target = fork();
+        CHECK(target >= 0);
+        if (!target) {
+            close(gate[1]);
+            _exit(prctl(PR_GET_DUMPABLE) != allowed || read(gate[0], buf, 1) != 0);
+        }
+        close(gate[0]);
+        CHECK(inspect(target, 1, allowed) == 0);
+        CHECK(inspect_as_user(target, 1, allowed) == 0);
+        close(gate[1]);
+        int status;
+        CHECK(waitpid(target, &status, 0) == target && status == 0);
+    }
+    return 0;
+}
+
 static int after_exec(void) {
     uid_t r, e, s;
     gid_t groups[2];
@@ -30,9 +107,22 @@ static int after_exec(void) {
     CHECK(getgroups(2, groups) == 2 && groups[0] == 100 && groups[1] == 123);
     CHECK(getauxval(AT_UID) == 1000 && getauxval(AT_EUID) == 1000);
     CHECK(getauxval(AT_GID) == 1000 && getauxval(AT_EGID) == 1000);
+    // The procfs snapshot must now describe the new unprivileged image.
+    int fd = open("/proc/self/auxv", O_RDONLY);
+    unsigned long pair[2];
+    int seen = 0;
+    CHECK(fd >= 0);
+    do {
+        CHECK(read(fd, pair, sizeof(pair)) == sizeof(pair));
+        if (pair[0] == AT_EUID) {
+            CHECK(pair[1] == 1000);
+            seen++;
+        }
+    } while (pair[0] != AT_NULL);
+    CHECK(close(fd) == 0 && seen == 1);
     DENIED(setuid(0), EPERM);
     DENIED(setgid(0), EPERM);
-    return 0;
+    return proc_access();
 }
 
 static int child(void) {
@@ -43,9 +133,22 @@ static int child(void) {
     DENIED(syscall(SYS_getgroups, 2, NULL), EFAULT);
     DENIED(syscall(SYS_setgroups, 65537, NULL), EINVAL);
     CHECK(setregid(-1, 1000) == 0 && getgid() == 0 && getegid() == 1000);
+    CHECK(prctl(PR_GET_DUMPABLE) == 0);
+    // A matching effective ID cannot hide a different real or saved ID.
+    pid_t mixed = fork();
+    CHECK(mixed >= 0);
+    if (!mixed) {
+        CHECK(setuid(1000) == 0);
+        CHECK(prctl(PR_SET_DUMPABLE, 1L) == 0);
+        _exit(inspect_as_user(getpid(), 1, 0));
+    }
+    int status;
+    CHECK(waitpid(mixed, &status, 0) == mixed && status == 0);
     CHECK(setresgid(1000, 1000, 1000) == 0);
     CHECK(setresuid(-1, 1000, -1) == 0);
     CHECK(getresuid(&r, &e, &s) == 0 && r == 0 && e == 1000 && s == 0);
+    CHECK(prctl(PR_SET_DUMPABLE, 1L) == 0);
+    CHECK(inspect_as_user(getpid(), 0, 0) == 0);
     CHECK(access("private", R_OK) == 0);
     DENIED(faccessat(AT_FDCWD, "private", R_OK, AT_EACCESS), EACCES);
     DENIED(open("private", O_RDONLY), EACCES);
@@ -53,6 +156,7 @@ static int child(void) {
     CHECK(getuid() == 0 && geteuid() == 1000);
     CHECK(setreuid(-1, 0) == 0 && geteuid() == 0);
     CHECK(setuid(1000) == 0);
+    CHECK(prctl(PR_GET_DUMPABLE) == 0);
     DENIED(setgroups(0, NULL), EPERM);
     DENIED(setresuid(0, 0, 0), EPERM);
     DENIED(setregid(0, 0), EPERM);
@@ -86,6 +190,7 @@ static int child(void) {
     CHECK(stat("/proc/self", &procst) == 0 && procst.st_uid == geteuid() && procst.st_gid == getegid());
     CHECK(close(open("/proc/self/maps", O_RDONLY)) == 0);
     DENIED(link("private", "shared/link"), EPERM);
+    DENIED(linkat(AT_FDCWD, "private", AT_FDCWD, "shared/link", 0), EPERM);
     DENIED(unlink("sticky/root"), EPERM);
     DENIED(rename("sticky/root", "sticky/moved"), EPERM);
     DENIED(execl("group", "group", (char *)NULL), EACCES);
@@ -98,6 +203,9 @@ static int child(void) {
     fd = open("shared/file", O_RDWR | O_CREAT | O_EXCL, 0666);
     struct stat st;
     CHECK(fd >= 0 && fstat(fd, &st) == 0);
+    DENIED(linkat(fd, "", AT_FDCWD, "shared/link", AT_EMPTY_PATH), ENOENT);
+    CHECK(!linkat(AT_FDCWD, "shared/file", AT_FDCWD, "shared/link", 0));
+    CHECK(!unlink("shared/link"));
     CHECK(st.st_uid == 1000 && st.st_gid == 100 && (st.st_mode & 0777) == 0640);
     DENIED(fchown(fd, 0, -1), EPERM);
     DENIED(fchown(fd, -1, 0), EPERM);

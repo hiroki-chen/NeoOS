@@ -6,7 +6,7 @@ use super::{
 use crate::{
     arch::interrupt::timer::tick_microsecond,
     error::{Errno, KResult},
-    net::{Network, SOCKET_SET},
+    net::{Network, SocketSets, SOCKET_SET},
     sync::mutex::SpinLock,
 };
 use alloc::{vec, vec::Vec};
@@ -21,7 +21,14 @@ use smoltcp::{
 const IP: Ipv4Address = Ipv4Address([127, 0, 0, 1]);
 const PREFIX: IpCidr = IpCidr::Ipv4(smoltcp::wire::Ipv4Cidr::new(IP, 8));
 
-pub(super) struct Loopback(SpinLock<(Interface, DeviceWithStats)>);
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
+pub(crate) struct Loopback {
+    state: SpinLock<(Interface, DeviceWithStats)>,
+    private: Option<Arc<SpinLock<SocketSets>>>,
+    up: AtomicBool,
+    assigned: AtomicBool,
+}
 
 struct DeviceWithStats {
     device: phy::Loopback,
@@ -78,7 +85,33 @@ impl Loopback {
                 .unwrap()
         });
         iface.set_any_ip(true);
-        Self(SpinLock::new((iface, device)))
+        Self {
+            state: SpinLock::new((iface, device)),
+            private: None,
+            up: AtomicBool::new(true),
+            assigned: AtomicBool::new(true),
+        }
+    }
+    pub(crate) fn private(sets: Arc<SpinLock<SocketSets>>) -> Self {
+        Self {
+            private: Some(sets),
+            up: AtomicBool::new(false),
+            assigned: AtomicBool::new(false),
+            ..Self::new()
+        }
+    }
+    fn sockets(&self) -> &SpinLock<SocketSets> {
+        self.private.as_deref().unwrap_or(&*SOCKET_SET)
+    }
+    pub(crate) fn assign_loopback(&self) -> KResult<()> {
+        if self.assigned.swap(true, Ordering::AcqRel) {
+            Err(Errno::EEXIST)
+        } else {
+            Ok(())
+        }
+    }
+    pub(crate) fn set_up(&self, up: bool) {
+        self.up.store(up, Ordering::Release);
     }
 }
 
@@ -102,24 +135,34 @@ impl NetworkDriver for Loopback {
         vec![0; 6]
     }
     fn ipv4_addr(&self) -> Option<Ipv4Address> {
-        Some(IP)
+        self.assigned.load(Ordering::Acquire).then_some(IP)
     }
     fn name(&self) -> &str {
         "lo"
     }
+    fn flags(&self) -> u16 {
+        if self.link_up() {
+            0x49
+        } else {
+            8
+        }
+    }
     fn link_up(&self) -> bool {
-        true
+        self.up.load(Ordering::Acquire)
     }
     fn statistics(&self) -> Statistics {
-        self.0.lock().1.stats
+        self.state.lock().1.stats
     }
     fn send(&self, _: &[u8]) -> KResult<usize> {
         Err(Errno::EOPNOTSUPP)
     }
     fn poll(&self) {
-        let (iface, device) = &mut *self.0.lock();
+        if !self.link_up() || self.ipv4_addr().is_none() {
+            return;
+        }
+        let (iface, device) = &mut *self.state.lock();
         let now = Instant::from_micros(tick_microsecond().as_micros() as i64);
-        iface.poll(now, device, SOCKET_SET.lock().stack(Network::Loopback));
+        iface.poll(now, device, self.sockets().lock().stack(Network::Loopback));
     }
     fn connect(
         &self,
@@ -127,13 +170,17 @@ impl NetworkDriver for Loopback {
         local: IpListenEndpoint,
         handle: SocketHandle,
     ) -> KResult<()> {
-        let mut state = self.0.lock();
-        let mut sets = SOCKET_SET.lock();
+        let mut state = self.state.lock();
+        let mut sets = self.sockets().lock();
         let s = sets.stack(Network::Loopback).get_mut::<Socket>(handle);
         s.connect(state.0.context(), addr, local)
             .map_err(|_| Errno::EADDRNOTAVAIL)
     }
     fn ip_addrs(&self) -> Vec<IpCidr> {
-        vec![PREFIX]
+        if self.ipv4_addr().is_some() {
+            vec![PREFIX]
+        } else {
+            Vec::new()
+        }
     }
 }

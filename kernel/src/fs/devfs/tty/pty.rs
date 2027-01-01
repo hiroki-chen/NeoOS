@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     fs::{
-        devfs::{DEVPTS_ID, DEV_PTS},
+        devfs::{DeviceFilesystem, DEVPTS_ID},
         file::{File, FileObject, FileType as Kind},
     },
     process::{thread::Thread, Process},
@@ -116,16 +116,17 @@ pub(super) fn service_hangups() {
 
 pub enum Pty {
     Controlling,
-    Multiplexer,
+    Multiplexer(Weak<DeviceFilesystem>),
     Node(Arc<TtyInode>),
-    Master(Arc<TtyInode>),
+    Master(Arc<TtyInode>, Arc<DeviceFilesystem>),
     Slave(Arc<TtyInode>),
 }
 
 pub fn open(inode: Arc<dyn INode>, process: &mut Process, noctty: bool) -> KResult<Arc<dyn INode>> {
     let tty = match inode.as_any_ref().downcast_ref::<Pty>() {
-        Some(Pty::Multiplexer) => {
-            let mut nodes = DEV_PTS.mount_point.children.write();
+        Some(Pty::Multiplexer(fs)) => {
+            let pts = fs.upgrade().ok_or(Errno::ENODEV)?;
+            let mut nodes = pts.mount_point.children.write();
             let n = (0..LIMIT)
                 .find(|n| !nodes.contains_key(&n.to_string()))
                 .ok_or(Errno::ENOSPC)?;
@@ -140,7 +141,7 @@ pub fn open(inode: Arc<dyn INode>, process: &mut Process, noctty: bool) -> KResu
                 }),
             });
             nodes.insert(n.to_string(), Arc::new(Pty::Node(tty.clone())));
-            return Ok(Arc::new(Pty::Master(tty)));
+            return Ok(Arc::new(Pty::Master(tty, pts.clone())));
         }
         Some(Pty::Node(tty)) => tty.clone(),
         Some(Pty::Controlling) => {
@@ -172,9 +173,8 @@ pub fn open(inode: Arc<dyn INode>, process: &mut Process, noctty: bool) -> KResu
 impl Drop for Pty {
     fn drop(&mut self) {
         match self {
-            Pty::Master(tty) => {
-                DEV_PTS
-                    .mount_point
+            Pty::Master(tty, pts) => {
+                pts.mount_point
                     .children
                     .write()
                     .remove(&tty.number.unwrap().to_string());
@@ -424,6 +424,9 @@ impl TtyInode {
                     }
                 }
                 if arg != u64::from(master) {
+                    if !state.output.is_empty() {
+                        state.space_events = state.space_events.wrapping_add(1);
+                    }
                     state.output.clear();
                     if state.packet_mode {
                         state.packet_status |= 2;
@@ -447,9 +450,9 @@ impl TtyInode {
 impl Pty {
     pub fn endpoint(&self) -> (&Arc<TtyInode>, bool) {
         match self {
-            Self::Master(tty) => (tty, true),
+            Self::Master(tty, _) => (tty, true),
             Self::Slave(tty) | Self::Node(tty) => (tty, false),
-            Self::Controlling | Self::Multiplexer => unreachable!("unopened terminal alias"),
+            Self::Controlling | Self::Multiplexer(_) => unreachable!("unopened terminal alias"),
         }
     }
 
@@ -484,6 +487,9 @@ impl Pty {
                     let prefix = usize::from(state.packet_mode);
                     let n = (buf.len() - prefix).min(state.output.len()).min(4096);
                     let data: Vec<_> = state.output.drain(..n).collect();
+                    if n != 0 {
+                        state.space_events = state.space_events.wrapping_add(1);
+                    }
                     drop(state);
                     if prefix != 0 {
                         buf[0] = 0;
@@ -588,11 +594,7 @@ impl INode for Pty {
                 error: false,
             }
         } else {
-            PollStatus {
-                read: state.hung_up || state.readable(),
-                write: !state.stopped(false) && state.output.len() < MAX_INPUT,
-                error: state.hung_up,
-            }
+            state.terminal_status()
         })
     }
     fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
@@ -603,7 +605,7 @@ impl INode for Pty {
                 meta.inode = *TTY_INODE;
                 meta.rdev = make_rdev(5, 0);
             }
-            Self::Multiplexer | Self::Master(_) => {
+            Self::Multiplexer(_) | Self::Master(..) => {
                 meta.mode = 0o666;
                 meta.inode = *PTMX_INODE;
                 meta.rdev = make_rdev(5, 2);

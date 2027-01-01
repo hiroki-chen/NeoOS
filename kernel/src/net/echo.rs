@@ -27,7 +27,7 @@ struct Request {
 }
 
 pub(super) struct Echo {
-    with_header: bool,
+    pub(super) with_header: bool,
     id: u16,
     sent: VecDeque<Request>,
 }
@@ -61,8 +61,11 @@ impl Echo {
             .into()
     }
 
-    pub fn interface(net: super::Network) -> KResult<smoltcp::wire::Ipv4Cidr> {
-        let nic = net.driver()?;
+    pub fn interface(
+        ns: &super::NetNamespace,
+        net: super::Network,
+    ) -> KResult<smoltcp::wire::Ipv4Cidr> {
+        let nic = ns.driver(net)?;
         let IpCidr::Ipv4(cidr) = nic.ip_addrs().first().copied().ok_or(Errno::ENETUNREACH)?;
         Ok(cidr)
     }

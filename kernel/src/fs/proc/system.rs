@@ -103,13 +103,26 @@ pub(super) fn cpuinfo() -> String {
     out
 }
 
+/// The first block driver supplies /dev/sda in the mount table. Linux
+/// diskstats counts 512-byte sectors. Merge and time fields are untracked.
+pub(super) fn diskstats() -> String {
+    let Some(device) = crate::drivers::BLOCK_DRIVERS.read().first().cloned() else {
+        return String::new();
+    };
+    let s = device.statistics();
+    format!(
+        "8 0 sda {} 0 {} 0 {} 0 {} 0 0 0 0\n",
+        s.reads, s.read_sectors, s.writes, s.written_sectors,
+    )
+}
+
 pub(super) fn filesystems() -> String {
     let mut out = String::new();
     #[cfg(feature = "mount_apfs")]
     out.push_str("\tapfs\n");
     #[cfg(feature = "mount_sfs")]
     out.push_str("\tsfs\n");
-    out.push_str("nodev\tproc\nnodev\tsysfs\nnodev\tdevfs\nnodev\tdevpts\n");
+    out.push_str("nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevfs\nnodev\tdevpts\n");
     if JOURNAL_FS.is_some() {
         out.push_str("nodev\tapfs-journal\n");
     }
@@ -127,7 +140,7 @@ fn mount_device(fs: &str) -> usize {
     }
 }
 
-/// The fixed mount namespace has one mount per device. Use the same
+/// The initial mount namespace has one mount per device. Use the same
 /// numbering as /proc/self/mountinfo, including on images missing a mount.
 pub(crate) fn mount_id(dev: usize) -> Option<u64> {
     crate::fs::MOUNTS

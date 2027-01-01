@@ -1,6 +1,8 @@
 // Regression tests for BusyBox time and first faults in a partial last page.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -45,6 +47,55 @@ static int clock_resolutions(void) {
     return 0;
 }
 
+static int thread_policy(pthread_t thread) {
+    struct sched_param param = {.sched_priority = -1};
+    int policy = -1;
+    CHECK(pthread_getschedparam(thread, &policy, &param) == 0);
+    CHECK(policy == SCHED_OTHER && param.sched_priority == 0);
+    return 0;
+}
+
+static void *query_policy(void *parent) {
+    if (thread_policy(pthread_self()) || thread_policy(*(pthread_t *)parent))
+        return parent;
+    return NULL;
+}
+
+static int scheduling(void) {
+    pthread_t main_thread = pthread_self(), worker;
+    void *result;
+    CHECK(!thread_policy(main_thread));
+    CHECK(!pthread_create(&worker, NULL, query_policy, &main_thread));
+    CHECK(!pthread_join(worker, &result) && !result);
+    int words[] = {-1, 42};
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
+    CHECK(syscall(SYS_sched_getparam, 0, words) == 0 && !words[0] && words[1] == 42);
+    CHECK(syscall(SYS_sched_getparam, 0, NULL) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_sched_getparam, 0, (void *)-1) == -1 && errno == EFAULT);
+    CHECK(syscall(SYS_sched_getparam, -1, words) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_sched_getscheduler, -1) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_sched_getparam, INT32_MAX, words) == -1 && errno == ESRCH);
+    CHECK(syscall(SYS_sched_getscheduler, INT32_MAX) == -1 && errno == ESRCH);
+    return 0;
+}
+
+static int faults(void) {
+    enum { pages = 16, size = pages * 4096 };
+    volatile unsigned char *mem = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct rusage start, end;
+    CHECK(mem != MAP_FAILED && getrusage(RUSAGE_SELF, &start) == 0);
+    for (int i = 0; i < size; i += 4096) mem[i] = 1;
+    CHECK(madvise((void *)mem, size, MADV_DONTNEED) == 0);
+    for (int i = 0; i < size; i += 4096) CHECK(mem[i] == 0);
+    CHECK(munmap((void *)mem, size) == 0);
+    CHECK(usleep(20000) == 0 && getrusage(RUSAGE_SELF, &end) == 0);
+    CHECK(end.ru_minflt - start.ru_minflt >= 2 * pages);
+    CHECK(end.ru_maxrss >= size / 1024 && end.ru_maxrss >= start.ru_maxrss);
+    CHECK(end.ru_nvcsw > start.ru_nvcsw);
+    return 0;
+}
+
 // Mix resident and untouched pages in both a stack and a private mapping.
 // Protection changes before first touch must survive a subsequent fork.
 static int private_pages(void) {
@@ -80,6 +131,7 @@ static int private_pages(void) {
 }
 
 int main(void) {
+    CHECK(scheduling() == 0);
     CHECK(clock_resolutions() == 0);
     volatile unsigned char *p = mmap(NULL, 4097, PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -112,6 +164,7 @@ int main(void) {
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
+        if (faults()) _exit(1);
         volatile unsigned long acc = 1;
         long first = cpu_us();
         CHECK(first >= 0);
@@ -136,6 +189,9 @@ int main(void) {
     CHECK(getrusage(RUSAGE_CHILDREN, &children) == 0);
     CHECK(micros(children.ru_utime) == micros(ru.ru_utime));
     CHECK(micros(children.ru_stime) == micros(ru.ru_stime));
+    CHECK(ru.ru_minflt >= 32 && children.ru_minflt == ru.ru_minflt);
+    CHECK(ru.ru_maxrss >= 64 && children.ru_maxrss == ru.ru_maxrss);
+    CHECK(ru.ru_nvcsw > 0 && children.ru_nvcsw == ru.ru_nvcsw);
     CHECK(times(&after) >= 0 && after.tms_cutime + after.tms_cstime >= 2);
     CHECK(wait4(pid, &status, WNOHANG, &ru) == -1 && errno == ECHILD);
     CHECK(private_pages() == 0);

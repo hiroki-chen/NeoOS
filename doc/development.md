@@ -519,6 +519,11 @@ its foreground process group.
 packet pairs. Pathname sockets and descriptor passing are unsupported.
 
 `eventfd` and `eventfd2` support nonblocking counters and semaphore mode.
+An edge-triggered epoll watch receives a new read notification on a
+successful write even if the counter is still readable. This lets uv's
+async runtime wake its event loop repeatedly without draining the counter.
+Multiple writes before a wait can share one notification.
+
 The Git HTTPS helper uses a counter to wake libcurl. Git also uses musl
 threads while receiving a pack. NeoOS implements the shared-process
 `clone` flags used by musl, per-thread TLS, and process-local futex queues.

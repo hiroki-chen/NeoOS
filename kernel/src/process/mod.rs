@@ -25,6 +25,7 @@ use event::EventBus;
 use self::thread::THREAD_TABLE;
 
 pub mod alarm;
+pub mod capabilities;
 pub mod credentials;
 pub mod event;
 pub(crate) mod execution;
@@ -33,7 +34,9 @@ pub mod posix_timer;
 pub(crate) use init::Embedded;
 pub mod ld;
 pub mod limits;
+pub mod namespace;
 pub mod scheduler;
+pub mod seccomp;
 pub mod thread;
 pub mod usage;
 
@@ -87,6 +90,8 @@ pub struct Process {
     pub real_timer: Option<alarm::Timer>,
     pub timers: posix_timer::Timers,
     pub creds: credentials::Credentials,
+    /// Controls cross-process inspection of the executable through procfs.
+    pub dumpable: bool,
     /// The thread lists.
     pub threads: Vec<u64>,
     /// struct mm_struct *mm; shared with threads.
@@ -119,6 +124,12 @@ pub struct Process {
     /// Avoid deadlock, put pid out
     /// can be self-referenced.
     pub parent: (u64, Weak<Mutex<Process>>),
+    /// The particular thread that forked us, until it exits.
+    parent_tid: u64,
+    pub(crate) child_subreaper: bool,
+    // Set under the process lock before detaching children. Later exits
+    // must skip this process when selecting an adoptive parent.
+    exiting: bool,
     /// Children process
     pub children: Vec<(u64, Weak<Mutex<Process>>)>,
     /// Signal queue.
@@ -188,7 +199,7 @@ impl Process {
         let Some(parent) = self.parent.1.upgrade() else {
             return;
         };
-        {
+        let (pid, uid) = {
             let parent = parent.lock();
             parent.event_bus.lock().set(Event::CHILD_STATE_CHANGED);
             if matches!(code, 5 | 6)
@@ -198,9 +209,14 @@ impl Process {
             {
                 return;
             }
-        }
+            (
+                parent.creds.pid_ns.local(self.process_id),
+                parent.creds.visible(self.creds.uid.real, false),
+            )
+        };
         let mut info = SigInfo::new(Signal::SIGCHLD as i32, code);
-        info.sifields.pid = self.process_id as i32;
+        info.sifields.pid = pid as i32;
+        info.sifields.uid = uid;
         info.sifields.status = status;
         send_signal(parent, -1, info);
     }
@@ -212,6 +228,38 @@ impl Process {
             if killed { 2 } else { 1 },
             if killed { status & 0x7f } else { status >> 8 },
         );
+    }
+
+    // UID/GID changes in NeoOS affect the whole process, but each task
+    // has its own capabilities, securebits and parent-death signal.
+    pub(crate) fn credentials_changed(&self, old_uid: credentials::Ids, effective_changed: bool) {
+        let table = THREAD_TABLE.read();
+        for tid in &self.threads {
+            if let Some(thread) = table.get(tid) {
+                let mut inner = thread.inner.lock();
+                inner.caps.change_uid(old_uid, self.creds.uid);
+                if effective_changed {
+                    inner.parent_death_signal = 0;
+                }
+            }
+        }
+    }
+
+    // Each task can request a signal, but delivery targets the entire process.
+    // Release the table and thread locks before waking any signal recipients.
+    fn parent_died(&mut self, pid: u64, uid: u32) {
+        for i in 0..self.threads.len() {
+            let signo = THREAD_TABLE
+                .read()
+                .get(&self.threads[i])
+                .map_or(0, |t| t.inner.lock().parent_death_signal);
+            if signo != 0 {
+                let mut info = SigInfo::new(signo, 0);
+                info.sifields.pid = pid as i32;
+                info.sifields.uid = uid;
+                crate::signal::send_signal_locked(self, -1, info);
+            }
+        }
     }
 
     /// The process has a base working directory and we can invoke this function to lookup a certain inode at a given
@@ -269,12 +317,13 @@ impl Process {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
+        let root = || ROOT_INODE.clone();
         if path.starts_with('/') {
-            return walk(ROOT_INODE.clone(), "", path, follow, creds);
+            return walk(root(), "", path, follow, creds);
         }
         if dirfd as i32 == AT_FDCWD as i32 {
             return walk(
-                ROOT_INODE.clone(),
+                root(),
                 "",
                 &alloc::format!("{}/{}", self.cwd, path),
                 follow,
@@ -282,6 +331,30 @@ impl Process {
             );
         }
         match self.get_fd_ref(dirfd)? {
+            FileObject::File(dir) if creds.mount_ns.is_some() => {
+                // Re-enter through the current root. A pre-pivot directory
+                // descriptor must not bypass a bind or read-only remount.
+                let old = dir.metadata().map_err(fserror_to_kerror)?;
+                let (visible, base, _) = match walk(root(), "", &dir.path, true, creds) {
+                    Err(Errno::ENOENT) => {
+                        // bubblewrap retains its procfs descriptor while
+                        // /proc moves under put_old. Recheck the visible
+                        // path, never walk from a detached inode.
+                        let alias = creds
+                            .mount_ns
+                            .as_ref()
+                            .and_then(|ns| ns.tree.read().visible_root(&old))
+                            .ok_or(Errno::ENOENT)?;
+                        walk(root(), "", &alias, true, creds)?
+                    }
+                    result => result?,
+                };
+                let new = visible.metadata().map_err(fserror_to_kerror)?;
+                if (old.dev, old.inode) != (new.dev, new.inode) {
+                    return Err(Errno::ENOENT);
+                }
+                walk(root(), "", &alloc::format!("{base}/{path}"), follow, creds)
+            }
             FileObject::File(dir) => walk(dir.inode(), &dir.path, path, follow, creds),
             _ => Err(Errno::ENOTDIR),
         }
@@ -318,6 +391,12 @@ fn walk(
     follow: bool,
     creds: &credentials::Credentials,
 ) -> KResult<(Arc<dyn INode>, String, Option<Metadata>)> {
+    let tree = creds.mount_ns.as_ref().map(|ns| ns.tree.read());
+    if let Some(t) = &tree {
+        node = t.point("/").ok_or(Errno::ENOENT)?;
+    }
+    let root = node.clone();
+    let mut ancestors = Vec::new();
     let mut pending = Cow::Borrowed(path);
     let mut remaining = MAXIMUM_FOLLOW;
     let mut canonical = String::with_capacity((base.len() + path.len() + 1).min(4096));
@@ -339,7 +418,19 @@ fn walk(
             }
             creds.check(&meta, credentials::EXEC)?;
             let (name, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            let next = node.find(name).map_err(fserror_to_kerror)?;
+            let next = if let Some(t) = &tree {
+                match name {
+                    "." => node.clone(),
+                    ".." => ancestors.pop().unwrap_or_else(|| root.clone()),
+                    _ => {
+                        let child = node.find(name).map_err(fserror_to_kerror)?;
+                        t.point(&alloc::format!("{canonical}/{name}"))
+                            .unwrap_or(child)
+                    }
+                }
+            } else {
+                node.find(name).map_err(fserror_to_kerror)?
+            };
             if follow || !suffix.is_empty() {
                 current_meta = Some(next.metadata().map_err(fserror_to_kerror)?);
             }
@@ -348,7 +439,7 @@ fn walk(
                 .is_some_and(|m| m.type_ == FileType::SymLink)
             {
                 remaining = remaining.checked_sub(1).ok_or(Errno::ELOOP)?;
-                crate::fs::proc::check_access(&*next, creds.root())?;
+                crate::fs::proc::check_access(&*next, creds)?;
                 let mut buf = alloc::vec![0u8;4096];
                 let len = next.read_at(0, &mut buf).map_err(fserror_to_kerror)?;
                 if len == 0 {
@@ -356,7 +447,12 @@ fn walk(
                 }
                 let target = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EINVAL)?;
                 if target.starts_with('/') {
-                    node = ROOT_INODE.clone();
+                    node = if tree.is_some() {
+                        root.clone()
+                    } else {
+                        ROOT_INODE.clone()
+                    };
+                    ancestors.clear();
                     canonical.clear();
                 }
                 link = Some(String::from(target) + suffix);
@@ -366,6 +462,9 @@ fn walk(
                 "." => (),
                 ".." => canonical.truncate(canonical.rfind('/').unwrap_or(0)),
                 _ => {
+                    if tree.is_some() {
+                        ancestors.push(node.clone());
+                    }
                     canonical.push('/');
                     canonical.push_str(name);
                 }
@@ -391,22 +490,60 @@ fn walk(
         if canonical.is_empty() {
             canonical.push('/');
         }
+        if let Some(t) = &tree {
+            node = t.finish(&canonical, node);
+        }
         return Ok((node, canonical, current_meta));
     }
 }
 
 pub const INIT_PID: u64 = 1;
 
+/// A thread can exit while its process remains alive. On exec only the
+/// caller survives, possibly taking the TID of the old group leader.
+pub(crate) fn reparent_thread_children(thread: &thread::Thread, exec_tid: Option<u64>) {
+    let (pid, uid, survivor, children) = {
+        let p = thread.parent.lock();
+        (
+            p.process_id,
+            p.creds.uid.real,
+            p.threads[0],
+            p.children.clone(),
+        )
+    };
+    for (_, weak) in children {
+        let Some(child) = weak.upgrade() else {
+            continue;
+        };
+        let mut child = child.lock();
+        if let Some(caller) = exec_tid {
+            if child.parent_tid != caller {
+                child.parent_died(pid, uid);
+            }
+        } else if child.parent_tid == thread.id() {
+            child.parent_died(pid, uid);
+        } else {
+            continue;
+        }
+        child.parent_tid = survivor;
+    }
+}
+
 /// Transfer both living children and zombies before the old parent becomes
 /// waitable. A child may be exiting and notifying its parent concurrently,
 /// so never take a child lock while holding its parent's lock.
 fn adopt_children(process: &Arc<Mutex<Process>>) {
-    let children = {
+    let (pid, uid, children) = {
         let mut p = process.lock();
+        p.exiting = true;
         if p.children.is_empty() || p.process_id == INIT_PID {
             return;
         }
-        core::mem::take(&mut p.children)
+        (
+            p.process_id,
+            p.creds.uid.real,
+            core::mem::take(&mut p.children),
+        )
     };
     let Ok(init) = search_by_id(INIT_PID) else {
         return;
@@ -416,10 +553,29 @@ fn adopt_children(process: &Arc<Mutex<Process>>) {
             continue;
         };
         let mut child = child.lock();
-        child.parent = (INIT_PID, Arc::downgrade(&init));
-        init.lock().children.push((id, weak));
+        // Walk upwards without holding more than one ancestor lock. Check
+        // liveness and insert under that same lock, so a concurrent exit
+        // either takes the new child with it or is skipped here.
+        let mut ancestor = process.lock().parent.1.upgrade();
+        loop {
+            let target = ancestor.take().unwrap_or_else(|| init.clone());
+            let mut reaper = target.lock();
+            if reaper.process_id == INIT_PID
+                || ((reaper.child_subreaper || reaper.creds.pid_ns.is_init(reaper.process_id))
+                    && !reaper.exiting
+                    && !reaper.exited())
+            {
+                child.parent = (reaper.process_id, Arc::downgrade(&target));
+                child.parent_tid = reaper.threads.first().copied().unwrap_or(reaper.process_id);
+                reaper.children.push((id, weak));
+                break;
+            }
+            ancestor = reaper.parent.1.upgrade();
+        }
         if child.exited() {
             child.notify_exit();
+        } else {
+            child.parent_died(pid, uid);
         }
     }
 }
@@ -437,6 +593,8 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
             .collect()
     };
     thread.cancel_peers(peers);
+    let pid = process.lock().process_id;
+    thread.pid_ns.shutdown(pid);
     adopt_children(process);
     let mut p = process.lock();
     alarm::cancel(&mut p);
@@ -454,6 +612,9 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
     {
         let mut table = THREAD_TABLE.write();
         for id in p.threads.drain(..) {
+            if id != pid {
+                thread.pid_ns.remove(id);
+            }
             if let Some(thread) = table.remove(&id) {
                 // A blocked sibling must drop its pending syscall on exit_group.
                 if let Some(waker) = thread.inner.lock().signal_waker.take() {
@@ -463,6 +624,8 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
         }
     }
     // Freeze the final sample before wait4 can observe the zombie.
+    p.cmdline = Arc::default();
+    PROC_FS.refresh(&p);
     p.cpu.pause();
     p.event_bus.lock().set(Event::PROCESS_QUIT);
     p.notify_exit();
@@ -490,7 +653,9 @@ pub fn remove_by_id(id: u64) {
     // Remove procfs state before the ID becomes available for reuse.
     PROC_FS.remove_pid(id);
     let removed = KERNEL_PROCESS_LIST.write().remove(&id);
-    drop(removed);
+    if let Some(p) = removed {
+        p.lock().creds.pid_ns.remove(id);
+    }
 }
 
 pub fn search_by_group_id(id: u64) -> Vec<Arc<Mutex<Process>>> {

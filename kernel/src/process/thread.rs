@@ -52,6 +52,7 @@ use crate::{
 };
 
 use super::{
+    capabilities::Capabilities,
     event::EventBus,
     execution::Execution,
     ld::InitInfo,
@@ -115,6 +116,7 @@ struct VmBinding {
 }
 
 pub struct Thread {
+    pub pid_ns: super::namespace::PidNamespace,
     /// A non-leader that execs takes over the thread group leader's TID.
     id: AtomicU64,
     /// The parent process.
@@ -174,6 +176,11 @@ impl Thread {
         self.id.load(Ordering::Relaxed)
     }
 
+    pub fn capable(&self, capability: u64) -> bool {
+        let caps = self.inner.lock().caps;
+        !caps.scoped && caps.effective & capability != 0
+    }
+
     pub fn vm(&self) -> AddressSpace {
         // Only pin the binding for the Arc clone, never for the VM lock.
         self.vm.read().space.clone()
@@ -201,6 +208,9 @@ impl Thread {
         if process.threads.len() > 1 || tid != pid {
             let mut table = THREAD_TABLE.write();
             for id in process.threads.drain(..) {
+                if id != pid {
+                    self.pid_ns.remove(id);
+                }
                 if id != tid {
                     peers.push(table.remove(&id).expect("registered sibling"));
                 }
@@ -328,15 +338,26 @@ impl Thread {
             return Err(Errno::EBUSY);
         }
         let id = find_available_tid()?;
+        let local_tid = self.pid_ns.insert(id)?;
         if let Some(addr) = parent_tid {
-            crate::syscall::write_user_record(self, addr, id as u32)?;
+            if let Err(e) = crate::syscall::write_user_record(self, addr, local_tid as u32) {
+                self.pid_ns.remove(id);
+                return Err(e);
+            }
         }
         let mut process = self.parent.lock();
+        let (sigmask, caps, filters) = {
+            let inner = self.inner.lock();
+            (inner.sigmask, inner.caps, inner.filters.clone())
+        };
         let child = Self {
+            pid_ns: self.pid_ns.clone(),
             id: id.into(),
             parent: self.parent.clone(),
             inner: Arc::new(Mutex::new(ThreadInner {
-                sigmask: self.inner.lock().sigmask,
+                sigmask,
+                caps,
+                filters,
                 thread_context: Some(context),
                 clear_child_tid,
                 ..Default::default()
@@ -358,12 +379,33 @@ impl Thread {
 
     /// Forks this thread.
     pub fn fork(&self, context: &Context, vfork: bool) -> KResult<Arc<Self>> {
+        self.fork_with_namespaces(context, vfork, 0)
+    }
+
+    pub(crate) fn fork_with_namespaces(
+        &self,
+        context: &Context,
+        vfork: bool,
+        flags: u64,
+    ) -> KResult<Arc<Self>> {
         let mut ctx = context.clone();
         ctx.regs.rax = 0;
 
         let id = find_available_tid()?;
         self.execution.quiesce();
         let mut lock = self.parent.lock();
+        let mut creds = lock.creds.clone();
+        let mut caps = self.inner.lock().caps;
+        let filters = self.inner.lock().filters.clone();
+        creds.enter_namespaces(&mut caps, flags)?;
+        if flags & super::namespace::NEWPID != 0 {
+            if self.pid_ns.isolated() {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            creds.pid_ns = super::namespace::PidNamespace::new(id);
+        }
+        let pid_ns = creds.pid_ns.clone();
+        pid_ns.insert(id)?;
         // Only a suspended single-threaded parent can lend its image.
         // Other forks get their own mappings with lazy private pages.
         let borrow = vfork && lock.threads.len() == 1;
@@ -380,7 +422,8 @@ impl Thread {
             session: lock.session.clone(),
             detached: lock.detached,
             execed: false,
-            creds: lock.creds.clone(),
+            creds,
+            dumpable: lock.dumpable,
             cpu: Default::default(),
             workers: Default::default(),
             real_timer: None,
@@ -402,6 +445,9 @@ impl Thread {
             name: lock.name.clone(),
             event_bus: EventBus::new(),
             parent: (lock.process_id, Arc::downgrade(&self.parent)),
+            parent_tid: self.id(),
+            child_subreaper: false,
+            exiting: false,
             children: Vec::new(),
             sig_queue: VecDeque::new(),
             actions: lock.actions,
@@ -418,6 +464,7 @@ impl Thread {
             )
         };
         let thread = Thread {
+            pid_ns,
             id: id.into(),
             parent: forked_process,
             inner: Arc::new(Mutex::new(ThreadInner {
@@ -432,6 +479,9 @@ impl Thread {
                     last_wait_woken: false,
                 }),
                 sigaltstack,
+                caps,
+                filters,
+                parent_death_signal: 0,
                 // A forked process has its own address space and TID.
                 clear_child_tid: 0,
             })),
@@ -498,7 +548,10 @@ impl Thread {
             None => (elf.entry, 0),
         };
         let mut auxv = elf.get_auxv(base);
-        let (uid, gid) = (creds.uid, creds.gid);
+        let (uid, gid) = (
+            creds.local_ids(creds.uid, false),
+            creds.local_ids(creds.gid, true),
+        );
         auxv.insert(AT_UID, uid.real as usize);
         auxv.insert(AT_EUID, uid.effective as usize);
         auxv.insert(AT_GID, gid.real as usize);
@@ -569,6 +622,7 @@ impl Thread {
 
         let execution = Arc::new(Execution::default());
         let thread = Thread {
+            pid_ns: Default::default(),
             id: AtomicU64::new(0),
             parent: Arc::new(Mutex::new(Process {
                 process_id: DEBUG_PROC_ID,
@@ -578,6 +632,7 @@ impl Thread {
                 detached: false,
                 execed: false,
                 creds: Default::default(),
+                dumpable: true,
                 cpu: Default::default(),
                 workers: Default::default(),
                 real_timer: None,
@@ -599,6 +654,9 @@ impl Thread {
                 job_status: None,
                 event_bus: EventBus::new(),
                 parent: (0, Weak::new()),
+                parent_tid: 0,
+                child_subreaper: false,
+                exiting: false,
                 children: Vec::new(),
                 sig_queue: VecDeque::new(),
                 actions: [SigAction::default(); 0x41],
@@ -615,6 +673,9 @@ impl Thread {
                     last_wait_woken: false,
                 }),
                 sigaltstack: SigStack::default(),
+                caps: Capabilities::initial(),
+                filters: Default::default(),
+                parent_death_signal: 0,
                 clear_child_tid: 0, // NULL by default.
             })),
             retired: AtomicBool::new(false),
@@ -644,6 +705,10 @@ impl Thread {
 #[derive(Default)]
 pub struct ThreadInner {
     task: Weak<Task>,
+    pub caps: Capabilities,
+    pub filters: super::seccomp::Filters,
+    /// PR_SET_PDEATHSIG is per task and is not inherited by fork or clone.
+    pub parent_death_signal: i32,
     /// Blocked syscall, if any.
     pub signal_waker: Option<Waker>,
     /// Mask to restore on return from a handler interrupting sigsuspend.
@@ -808,7 +873,12 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
                 if process.exited() {
                     break;
                 }
-                crate::syscall::FastSyscalls::new(&process)
+                // Every syscall of a filtered task must reach the interpreter.
+                if thread.inner.lock().filters.count() != 0 {
+                    Default::default()
+                } else {
+                    crate::syscall::FastSyscalls::new(&process)
+                }
             };
             let mut ctx = thread.take();
             // Leave the active set before blocking on the process lock

@@ -52,12 +52,13 @@ pub enum FileType {
     PIPE = 1,
     SOCKET = 2,
     EVENTFD = 3,
+    SIGNALFD = 4,
 }
 
 impl FileType {
     /// Anonymous handles with no file offset or backing file.
     pub fn is_stream(&self) -> bool {
-        matches!(self, Self::PIPE | Self::EVENTFD)
+        matches!(self, Self::PIPE | Self::EVENTFD | Self::SIGNALFD)
     }
 }
 
@@ -93,6 +94,8 @@ pub struct File {
     /// Immutable open-time name. Pinning the file for a syscall must not
     /// allocate and copy the path on every read or write.
     pub path: Arc<str>,
+    pub mount_id: Option<u64>,
+    path_only: bool,
     /// File descriptor flags are miscellaneous attributes of a file descriptor. These flags are associated with particular
     /// file descriptors, so that if you have created duplicate file descriptors from a single opening of a file, each
     /// descriptor has its own set of flags.
@@ -130,7 +133,9 @@ impl File {
         ty: FileType,
     ) -> Self {
         Self {
-            entries: if is_dir {
+            mount_id: None,
+            path_only: !open_option.intersects(FileOpenOption::READ | FileOpenOption::WRITE),
+            entries: if is_dir && open_option.contains(FileOpenOption::READ) {
                 match inode.list() {
                     Ok(entries) => Some(entries.into()),
                     Err(_) => None,
@@ -155,6 +160,8 @@ impl File {
         Self {
             inode: self.inode.clone(),
             path: self.path.clone(),
+            mount_id: self.mount_id,
+            path_only: self.path_only,
             fd_cloexec,
             file_option: self.file_option.clone(),
             ty: self.ty.clone(),
@@ -162,12 +169,22 @@ impl File {
         }
     }
 
+    pub fn path_only(&self) -> bool {
+        self.path_only
+    }
+
     pub fn pty(&self) -> Option<&crate::fs::devfs::tty::Pty> {
+        if self.path_only() {
+            return None;
+        }
         self.inode.as_any_ref().downcast_ref()
     }
 
     pub fn terminal(&self) -> Option<(&Arc<crate::fs::devfs::tty::TtyInode>, bool)> {
         use crate::fs::devfs::tty::{TtyInode, TTY};
+        if self.path_only() {
+            return None;
+        }
         if let Some(pty) = self.pty() {
             Some(pty.endpoint())
         } else if self.inode.as_any_ref().is::<TtyInode>() {
@@ -178,6 +195,10 @@ impl File {
     }
 
     fn eventfd(&self) -> Option<&super::eventfd::EventFd> {
+        self.inode.as_any_ref().downcast_ref()
+    }
+
+    pub(crate) fn signalfd(&self) -> Option<&super::signalfd::SignalFd> {
         self.inode.as_any_ref().downcast_ref()
     }
 
@@ -250,6 +271,12 @@ impl File {
     }
 
     async fn read_inner(&self, position: Option<usize>, buf: &mut [u8]) -> KResult<usize> {
+        if let Some(signals) = self.signalfd() {
+            if position.is_some() {
+                return Err(Errno::ESPIPE);
+            }
+            return signals.read(buf, self.nonblocking()).await;
+        }
         if let Some(event) = self.eventfd() {
             if position.is_some() {
                 return Err(Errno::ESPIPE);
@@ -357,6 +384,19 @@ impl File {
         if self.ty.is_stream() || self.pty().is_some() {
             return Err(Errno::ESPIPE);
         }
+        let map = self
+            .inode
+            .as_any_ref()
+            .downcast_ref::<super::proc::ProcInode>()
+            .filter(|node| node.is_id_map());
+        let writer = if let Some(node) = map {
+            let task = current()?;
+            let creds = task.parent.lock().creds.clone();
+            let caps = task.inner.lock().caps;
+            Some((node, creds, caps))
+        } else {
+            None
+        };
         let mut options = self.file_option.write();
         if !options.open_option.contains(FileOpenOption::WRITE) {
             return Err(Errno::EBADF);
@@ -374,9 +414,12 @@ impl File {
         if offset.checked_add(buf.len()).ok_or(Errno::EFBIG)? > i64::MAX as usize {
             return Err(Errno::EFBIG);
         }
-        let len = self
-            .write_inode(options.open_option, offset, buf)
-            .map_err(fserror_to_kerror)?;
+        let len = if let Some((node, creds, caps)) = writer {
+            node.write_id_map(offset, buf, &creds, caps)?
+        } else {
+            self.write_inode(options.open_option, offset, buf)
+                .map_err(fserror_to_kerror)?
+        };
         if position.is_none() && len != 0 {
             options.offset = (offset + len) as u64;
         }
@@ -454,14 +497,23 @@ impl File {
     }
 
     pub fn poll(&self) -> KResult<PollStatus> {
+        if self.path_only() {
+            return Err(Errno::EBADF);
+        }
         self.inode.poll().map_err(fserror_to_kerror)
     }
 
     pub async fn async_poll(&self) -> KResult<PollStatus> {
+        if self.path_only {
+            return Err(Errno::EBADF);
+        }
         self.inode.async_poll().await.map_err(fserror_to_kerror)
     }
 
     pub fn io_control(&self, cmd: u64, arg: u64) -> KResult<usize> {
+        if self.path_only() {
+            return Err(Errno::EBADF);
+        }
         self.inode
             .io_control(cmd as _, arg as _)
             .map_err(fserror_to_kerror)
@@ -489,6 +541,7 @@ impl File {
                 Ok(0)
             }
             FcntlCommand::FGetfd => Ok(self.fd_cloexec as _),
+            FcntlCommand::FGetfl if self.path_only => Ok(Oflags::PATH.bits() as usize),
             FcntlCommand::FGetfl => {
                 let options = self.file_option.read().open_option;
                 let mut flags = if options.contains(FileOpenOption::READ | FileOpenOption::WRITE) {
@@ -511,6 +564,7 @@ impl File {
                 );
                 Ok(flags.bits() as usize)
             }
+            FcntlCommand::FSetfl if self.path_only => Err(Errno::EBADF),
             FcntlCommand::FSetfl => {
                 self.set_option(Oflags::from_bits_truncate(arg).to_open_options());
                 Ok(0)
@@ -590,6 +644,9 @@ impl FileObject {
     pub async fn write(&self, buf: &[u8]) -> KResult<usize> {
         match self {
             FileObject::File(file) => {
+                if file.ty == FileType::SIGNALFD {
+                    return Err(Errno::EBADF);
+                }
                 if let Some(event) = file.eventfd() {
                     return event.write(buf, file.nonblocking()).await;
                 }
@@ -667,14 +724,7 @@ impl FileObject {
     /// Duplicates this file.
     pub fn dup(&self, o_cloexec: u64) -> KResult<Self> {
         match self {
-            Self::File(file) => Ok(Self::File(File {
-                inode: file.inode.clone(),
-                path: file.path.clone(),
-                fd_cloexec: o_cloexec != 0,
-                file_option: file.file_option.clone(),
-                ty: file.ty.clone(),
-                entries: file.entries.clone(),
-            })),
+            Self::File(file) => Ok(Self::File(file.clone(o_cloexec != 0))),
             Self::Socket(s) => {
                 let mut copy = s.clone();
                 copy.set_cloexec(o_cloexec != 0);

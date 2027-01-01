@@ -1,8 +1,8 @@
 //! TCP operations make one attempt. The syscall layer waits without owning
 //! the process, interface or socket-set lock.
 use super::{
-    convert_addr, Handle, Network, Shutdown, Socket as SocketTrait, SocketSets, SocketType,
-    PORT_IN_USE, SOCKET_SET,
+    convert_addr, Handle, NetNamespace, Network, Shutdown, Socket as SocketTrait, SocketSets,
+    SocketType,
 };
 use crate::{
     arch::interrupt::timer::tick_microsecond,
@@ -25,7 +25,7 @@ use core::{
     task::{Poll, Waker},
     time::Duration,
 };
-use lazy_static::lazy_static;
+
 use rcore_fs::vfs::PollStatus;
 use smoltcp::{
     socket::tcp::{Socket, SocketBuffer, State},
@@ -43,16 +43,10 @@ const LISTEN_RX_BYTES: usize = 64 * 1024;
 const CONNECT_RX_BYTES: usize = 128 * 1024;
 const TCP_TX_BYTES: usize = 32 * 1024;
 
-lazy_static! {
-    // Always take SOCKET_SET before CLOSING. The network stack must have
-    // a chance to flush queued data and FIN after the last descriptor closes.
-    static ref CLOSING: Mutex<Vec<(Handle, Duration)>> = Mutex::new(Vec::new());
-}
-
-pub(super) fn reap() {
-    let mut set = SOCKET_SET.lock();
+pub(super) fn reap(ns: &NetNamespace) {
+    let mut set = ns.sets().lock();
     let now = tick_microsecond();
-    CLOSING.lock().retain(|&(h, end)| {
+    ns.closing().lock().retain(|&(h, end)| {
         if now >= end || set.get::<Socket>(h).state() == State::Closed {
             set.remove(h);
             false
@@ -126,6 +120,7 @@ impl Wake for Readers {
 
 #[derive(Default)]
 struct Inner {
+    ns: NetNamespace,
     readers: Option<Arc<Readers>>,
     phase: Phase,
     local: Option<SocketAddr>,
@@ -145,7 +140,10 @@ impl Inner {
         if self.local.is_some() || !addr.is_ipv4() {
             return Err(Errno::EINVAL);
         }
-        let mut ports = PORT_IN_USE.lock();
+        if self.ns.isolated() && !addr.ip().is_unspecified() && !addr.ip().is_loopback() {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
+        let mut ports = self.ns.ports().lock();
         if addr.port() == 0 {
             // Rotate through the ephemeral range to avoid immediately reusing
             // a recently closed connection's four-tuple.
@@ -225,7 +223,7 @@ impl Drop for Inner {
         if !self.owns_port && matches!(self.phase, Phase::New | Phase::Failed(_)) {
             return;
         }
-        let mut set = SOCKET_SET.lock();
+        let mut set = self.ns.sets().lock();
         match &self.phase {
             Phase::Listening(handles) => {
                 for &h in handles {
@@ -242,7 +240,8 @@ impl Drop for Inner {
                 if s.state() == State::Closed {
                     set.remove(*h);
                 } else {
-                    CLOSING
+                    self.ns
+                        .closing()
                         .lock()
                         .push((*h, tick_microsecond() + Duration::from_secs(60)));
                 }
@@ -252,7 +251,7 @@ impl Drop for Inner {
         drop(set);
         if self.owns_port {
             if let Some(addr) = self.local {
-                PORT_IN_USE.lock().remove(&addr.port());
+                self.ns.ports().lock().remove(&addr.port());
             }
         }
     }
@@ -260,15 +259,19 @@ impl Drop for Inner {
 
 #[derive(Clone)]
 pub struct TcpStream {
+    ns: NetNamespace,
     inner: Arc<Mutex<Inner>>,
     fd: Option<u64>,
     cloexec: bool,
 }
 
 impl TcpStream {
-    pub fn new() -> Self {
+    pub fn new(ns: NetNamespace) -> Self {
+        let mut inner = Inner::default();
+        inner.ns = ns.clone();
         Self {
-            inner: Arc::new(Mutex::new(Inner::default())),
+            ns: ns.clone(),
+            inner: Arc::new(Mutex::new(inner)),
             fd: None,
             cloexec: false,
         }
@@ -286,7 +289,7 @@ impl TcpStream {
                 // accept and the handshake still need scheduler timer ticks.
                 return timer.as_mut().poll(cx);
             };
-            let mut sets = SOCKET_SET.lock();
+            let mut sets = self.ns.sets().lock();
             let socket = sets.get_mut::<Socket>(h);
             // Check again under the poll lock so FIN cannot arrive between
             // the unsuccessful read and registration.
@@ -315,13 +318,13 @@ impl TcpStream {
     pub fn finish_connect(&self) -> KResult<()> {
         self.inner
             .lock()
-            .connected(&mut SOCKET_SET.lock())
+            .connected(&mut self.ns.sets().lock())
             .map(|_| ())
     }
 
     pub fn accept(&self) -> KResult<Box<dyn SocketTrait>> {
         let mut inner = self.inner.lock();
-        let mut set = SOCKET_SET.lock();
+        let mut set = self.ns.sets().lock();
         let idx = inner.ready(&mut set)?.ok_or(Errno::EAGAIN)?;
         let local = inner.local.ok_or(Errno::EINVAL)?;
         let Phase::Listening(handles) = &mut inner.phase else {
@@ -336,6 +339,7 @@ impl TcpStream {
         );
         drop(set);
         let child = Inner {
+            ns: self.ns.clone(),
             readers: None,
             phase: Phase::Connected(h),
             local,
@@ -346,6 +350,7 @@ impl TcpStream {
             ..Inner::default()
         };
         Ok(Box::new(Self {
+            ns: self.ns.clone(),
             inner: Arc::new(Mutex::new(child)),
             fd: None,
             cloexec: false,
@@ -356,7 +361,7 @@ impl TcpStream {
 impl SocketTrait for TcpStream {
     fn poll(&self) -> KResult<PollStatus> {
         let mut inner = self.inner.lock();
-        let mut set = SOCKET_SET.lock();
+        let mut set = self.ns.sets().lock();
         let mut status = PollStatus {
             read: false,
             write: false,
@@ -389,7 +394,7 @@ impl SocketTrait for TcpStream {
         };
         inner.read_closed
             || matches!(
-                SOCKET_SET.lock().get::<Socket>(h).state(),
+                self.ns.sets().lock().get::<Socket>(h).state(),
                 State::CloseWait
                     | State::Closing
                     | State::LastAck
@@ -402,7 +407,7 @@ impl SocketTrait for TcpStream {
         let inner = self.inner.lock();
         match inner.phase {
             Phase::Connected(h) => {
-                let set = SOCKET_SET.lock();
+                let set = self.ns.sets().lock();
                 let s = set.get::<Socket>(h);
                 !s.may_send() && !s.may_recv()
             }
@@ -416,7 +421,7 @@ impl SocketTrait for TcpStream {
         if buf.is_empty() || inner.read_closed {
             return Ok((0, inner.peer));
         }
-        let mut set = SOCKET_SET.lock();
+        let mut set = self.ns.sets().lock();
         let h = inner.connected(&mut set)?;
         let s = set.get_mut::<Socket>(h);
         if !s.can_recv() {
@@ -440,7 +445,7 @@ impl SocketTrait for TcpStream {
         let mut polled = false;
         loop {
             let mut inner = self.inner.lock();
-            let mut set = SOCKET_SET.lock();
+            let mut set = self.ns.sets().lock();
             let h = inner.connected(&mut set)?;
             let s = set.get_mut::<Socket>(h);
             if inner.write_closed || !s.may_send() {
@@ -462,7 +467,7 @@ impl SocketTrait for TcpStream {
             }
             drop(set);
             drop(inner);
-            h.net.driver()?.poll();
+            self.ns.driver(h.net)?.poll();
             polled = true;
         }
     }
@@ -480,8 +485,11 @@ impl SocketTrait for TcpStream {
         let Phase::Listening(handles) = &mut inner.phase else {
             return Err(Errno::EINVAL);
         };
-        let mut set = SOCKET_SET.lock();
-        for net in Network::ALL.into_iter().filter(|net| net.matches(local)) {
+        let mut set = self.ns.sets().lock();
+        for net in Network::ALL
+            .into_iter()
+            .filter(|net| net.matches(local) && (!self.ns.isolated() || *net == Network::Loopback))
+        {
             let count = handles.iter().filter(|h| h.net == net).count();
             for _ in count..backlog.clamp(1, MAX_BACKLOG) {
                 handles.push(set.add(net, listener(local, net)?));
@@ -494,7 +502,7 @@ impl SocketTrait for TcpStream {
         let mut inner = self.inner.lock();
         match inner.phase {
             Phase::Connecting(..) => {
-                return match inner.connected(&mut SOCKET_SET.lock()) {
+                return match inner.connected(&mut self.ns.sets().lock()) {
                     Err(Errno::EAGAIN) => Err(Errno::EALREADY),
                     result => result.map(|_| ()),
                 }
@@ -512,7 +520,7 @@ impl SocketTrait for TcpStream {
             return Err(Errno::EINVAL);
         };
         let net = Network::route(addr.ip());
-        let driver = net.driver()?;
+        let driver = self.ns.driver(net)?;
         let local = inner.local()?;
         if !net.matches(local) {
             return Err(Errno::EADDRNOTAVAIL);
@@ -522,10 +530,10 @@ impl SocketTrait for TcpStream {
         if net == Network::Loopback {
             stream.set_ack_delay(None);
         }
-        let h = SOCKET_SET.lock().add(net, stream);
+        let h = self.ns.sets().lock().add(net, stream);
         let dst = IpEndpoint::new(convert_addr(&remote), remote.port());
         if let Err(e) = driver.connect(dst, local, h.id) {
-            SOCKET_SET.lock().remove(h);
+            self.ns.sets().lock().remove(h);
             return Err(e);
         }
         let timeout = inner
@@ -540,7 +548,7 @@ impl SocketTrait for TcpStream {
 
     fn shutdown(&mut self, how: Shutdown) -> KResult<()> {
         let mut inner = self.inner.lock();
-        let mut set = SOCKET_SET.lock();
+        let mut set = self.ns.sets().lock();
         let h = inner.connected(&mut set)?;
         if how != Shutdown::Write {
             inner.read_closed = true;
@@ -573,7 +581,7 @@ impl SocketTrait for TcpStream {
     fn getsockopt(&self, key: SocketOptions) -> KResult<Vec<u8>> {
         let mut inner = self.inner.lock();
         if key == SocketOptions::SoError {
-            let _ = inner.connected(&mut SOCKET_SET.lock());
+            let _ = inner.connected(&mut self.ns.sets().lock());
             return Ok(inner
                 .error
                 .take()
@@ -636,6 +644,9 @@ impl SocketTrait for TcpStream {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+    fn kind(&self) -> u32 {
+        crate::sys::SocketType::SockStream as u32
+    }
     fn ty(&self) -> SocketType {
         SocketType::Tcp
     }
@@ -646,7 +657,7 @@ impl SocketTrait for TcpStream {
             Phase::Connected(h) | Phase::Connecting(h, _) => h,
             _ => return Ok(0),
         };
-        let set = SOCKET_SET.lock();
+        let set = self.ns.sets().lock();
         let s = set.get::<Socket>(h);
         Ok(if output {
             s.send_queue()

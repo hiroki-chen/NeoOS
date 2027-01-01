@@ -22,6 +22,63 @@
     exit(1); \
 } } while (0)
 
+static void check_type(int fd, int expected) {
+    int type = -1;
+    socklen_t len = sizeof type;
+    CHECK(!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len));
+    CHECK(len == sizeof type && type == expected);
+}
+
+static void socket_types(void) {
+    const int flags[] = {0, SOCK_NONBLOCK, SOCK_CLOEXEC, SOCK_NONBLOCK | SOCK_CLOEXEC};
+    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; ++i) {
+        int fd = socket(AF_INET, SOCK_STREAM | flags[i], 0);
+        CHECK(fd >= 0);
+        check_type(fd, SOCK_STREAM);
+        int status = fcntl(fd, F_GETFL);
+        CHECK(status >= 0 && !!(status & O_NONBLOCK) == !!(flags[i] & SOCK_NONBLOCK));
+        CHECK(fcntl(fd, F_GETFD) == (flags[i] & SOCK_CLOEXEC ? FD_CLOEXEC : 0));
+        CHECK(!close(fd));
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    CHECK(fd >= 0);
+    int type = SOCK_DGRAM;
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_TYPE, &type, sizeof type) == -1 && errno == ENOPROTOOPT);
+    check_type(fd, SOCK_STREAM);
+    int copy = dup(fd);
+    CHECK(copy >= 0 && !close(fd));
+    check_type(copy, SOCK_STREAM);
+    unsigned char short_value[2] = {0, 0xff};
+    socklen_t len = 1;
+    CHECK(!getsockopt(copy, SOL_SOCKET, SO_TYPE, short_value, &len));
+    CHECK(len == 1 && short_value[0] == SOCK_STREAM && short_value[1] == 0xff);
+    CHECK(!close(copy));
+
+    fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0);
+    check_type(fd, SOCK_DGRAM);
+    CHECK(!close(fd));
+
+    fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    CHECK(fd >= 0);
+    check_type(fd, SOCK_DGRAM);
+    CHECK(!close(fd));
+    fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    CHECK(fd >= 0);
+    if (geteuid() == 0) {
+        // IP_HDRINCL and SO_TYPE have the same number at different levels.
+        int header = 1;
+        CHECK(!setsockopt(fd, IPPROTO_IP, IP_HDRINCL, &header, sizeof header));
+        header = 0;
+        len = sizeof header;
+        CHECK(!getsockopt(fd, IPPROTO_IP, IP_HDRINCL, &header, &len));
+        CHECK(len == sizeof header && header == 1);
+    }
+    check_type(fd, SOCK_RAW);
+    CHECK(!close(fd));
+}
+
 static void tcp_fin(int wildcard) {
     int server = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET};
@@ -37,6 +94,7 @@ static void tcp_fin(int wildcard) {
     CHECK(client >= 0 && !connect(client, (void *)&a, sizeof a));
     int peer = accept(server, NULL, NULL);
     CHECK(peer >= 0 && !close(server));
+    check_type(peer, SOCK_STREAM);
     struct sockaddr_in local;
     CHECK(!getsockname(peer, (void *)&local, &len));
     CHECK(local.sin_addr.s_addr == a.sin_addr.s_addr);
@@ -81,6 +139,7 @@ static void udp(void) {
     struct sockaddr_in a = {.sin_family = AF_INET};
     int server = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(server >= 0 && !bind(server, (void *)&a, sizeof a));
+    check_type(server, SOCK_DGRAM);
     socklen_t len = sizeof a;
     CHECK(!getsockname(server, (void *)&a, &len));
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -151,6 +210,7 @@ static void route_dump(void) {
         {{20, 22, 0x301, 0x11223344, 0}, AF_INET, {0}};
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, 0);
     CHECK(fd >= 0 && !bind(fd, (void *)&kernel, sizeof kernel));
+    check_type(fd, SOCK_RAW);
     socklen_t len = sizeof local;
     CHECK(!getsockname(fd, (void *)&local, &len) && len == sizeof local && local.pid);
     CHECK(send(fd, &req, 8, 0) == -1 && errno == EINVAL);
@@ -246,6 +306,7 @@ static void unix_listener(int kind) {
     socklen_t n = sizeof other;
     int peer = accept4(server, (void *)&other, &n, SOCK_CLOEXEC);
     CHECK(peer >= 0 && n == 2 && other.sun_family == AF_UNIX);
+    check_type(peer, kind);
     struct ucred cred;
     socklen_t size = sizeof cred;
     CHECK(!getsockopt(peer, SOL_SOCKET, SO_PEERCRED, &cred, &size));
@@ -301,6 +362,7 @@ static void unix_datagrams(void) {
 static void pass_fd(int kind) {
     int s[2], p[2], fd;
     CHECK(!socketpair(AF_UNIX, kind, 0, s) && !pipe(p));
+    check_type(s[0], kind);
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
     char byte = 'x';
     struct iovec iov = {&byte, 1};
@@ -330,6 +392,7 @@ static void pass_fd(int kind) {
 }
 
 int main(void) {
+    socket_types();
     // The kernel must be able to fault in the sockaddr while copying it.
     static const struct sockaddr_un cold __attribute__((aligned(4096))) = {
         .sun_family = AF_UNIX, .sun_path = "/tmp/neo-missing-log.sock"

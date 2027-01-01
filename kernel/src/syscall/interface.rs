@@ -1,6 +1,5 @@
 //! Read-only Linux network interface queries (x86-64 ifreq/ifconf layout).
 use crate::{
-    drivers::NETWORK_DRIVERS,
     error::{Errno, KResult},
     process::thread::Thread,
     sys::AF_INET,
@@ -44,7 +43,7 @@ fn list(thread: &Thread, arg: u64) -> KResult<usize> {
     }
     let mut len = 0;
     // Copy the handles before touching user memory, which may fault.
-    let devices = NETWORK_DRIVERS.read().clone();
+    let devices = thread.parent.lock().creds.net_ns.devices();
     for dev in devices {
         for IpCidr::Ipv4(addr) in dev.ip_addrs() {
             if ptr != 0 {
@@ -81,7 +80,7 @@ pub(super) fn ioctl(thread: &Thread, cmd: u32, arg: u64) -> KResult<usize> {
         .position(|&b| b == 0)
         .unwrap_or(IFNAMSIZ);
     let index = u32::from_ne_bytes(input[16..20].try_into().unwrap()) as usize;
-    let devices = NETWORK_DRIVERS.read();
+    let devices = thread.parent.lock().creds.net_ns.devices();
     let (i, dev) = devices
         .iter()
         .enumerate()

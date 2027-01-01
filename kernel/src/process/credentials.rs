@@ -1,4 +1,5 @@
 //! Process credentials. Process groups (job control) are unrelated to group IDs.
+use super::{capabilities as cap, thread::current};
 use crate::error::{Errno, KResult};
 use alloc::sync::Arc;
 use rcore_fs::vfs::{FileType, Metadata};
@@ -68,6 +69,14 @@ pub struct Credentials {
     pub uid: Ids,
     pub gid: Ids,
     pub groups: Arc<[u32]>,
+    pub pid_ns: super::namespace::PidNamespace,
+    pub net_ns: crate::net::NetNamespace,
+    pub ipc_ns: u64,
+    pub uts_ns: Option<Arc<super::namespace::UtsNamespace>>,
+    pub user_ns: Option<Arc<super::namespace::UserNamespace>>,
+    pub mount_ns: Option<Arc<super::namespace::MountNamespace>>,
+    // Only set on a temporary credential copy for access(2).
+    access_caps: Option<u64>,
 }
 
 pub const READ: u16 = 4;
@@ -75,8 +84,25 @@ pub const WRITE: u16 = 2;
 pub const EXEC: u16 = 1;
 
 impl Credentials {
-    pub fn root(&self) -> bool {
-        self.uid.effective == 0
+    pub fn for_access(&self, permitted: u64) -> Self {
+        let mut creds = self.clone();
+        creds.uid.effective = self.uid.real;
+        creds.gid.effective = self.gid.real;
+        creds.access_caps = Some(if self.uid.real == 0 && self.user_ns.is_none() {
+            permitted
+        } else {
+            0
+        });
+        creds
+    }
+
+    // Path walks can use different IDs for access() but normal checks must
+    // always use the calling task's own effective capabilities.
+    pub fn capable(&self, capability: u64) -> bool {
+        match self.access_caps {
+            Some(mask) => mask & capability != 0,
+            None => current().is_ok_and(|thread| thread.capable(capability)),
+        }
     }
 
     pub fn member(&self, gid: usize) -> bool {
@@ -88,12 +114,6 @@ impl Credentials {
     }
 
     pub fn check(&self, meta: &Metadata, want: u16) -> KResult<()> {
-        if self.root() {
-            if want & EXEC != 0 && meta.type_ == FileType::File && meta.mode & 0o111 == 0 {
-                return Err(Errno::EACCES);
-            }
-            return Ok(());
-        }
         let shift = if self.owns(meta) {
             6
         } else if self.member(meta.gid) {
@@ -101,10 +121,21 @@ impl Credentials {
         } else {
             0
         };
-        if (meta.mode >> shift) & want != want {
-            return Err(Errno::EACCES);
+        if (meta.mode >> shift) & want == want {
+            return Ok(());
         }
-        Ok(())
+        if (want & EXEC == 0 || meta.type_ != FileType::File || meta.mode & 0o111 != 0)
+            && self.capable(cap::DAC_OVERRIDE)
+        {
+            return Ok(());
+        }
+        if want & WRITE == 0
+            && (meta.type_ == FileType::Dir || want == READ)
+            && self.capable(cap::DAC_READ_SEARCH)
+        {
+            return Ok(());
+        }
+        Err(Errno::EACCES)
     }
 
     pub fn check_exec(&self, meta: &Metadata) -> KResult<()> {
@@ -116,7 +147,11 @@ impl Credentials {
 
     pub fn check_remove(&self, parent: &Metadata, entry: &Metadata) -> KResult<()> {
         self.check(parent, WRITE | EXEC)?;
-        if parent.mode & 0o1000 != 0 && !self.root() && !self.owns(parent) && !self.owns(entry) {
+        if parent.mode & 0o1000 != 0
+            && !self.capable(cap::FOWNER)
+            && !self.owns(parent)
+            && !self.owns(entry)
+        {
             return Err(Errno::EPERM);
         }
         Ok(())

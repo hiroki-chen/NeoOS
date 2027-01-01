@@ -174,6 +174,26 @@ pub struct SigInfo {
 pub const SI_TIMER: i32 = -2;
 
 impl SigInfo {
+    // Linux signalfd_siginfo is a flat 128-byte record, unlike siginfo_t.
+    pub(crate) fn write_signalfd(&self, buf: &mut [u8]) {
+        buf.fill(0);
+        buf[0..4].copy_from_slice(&self.signo.to_ne_bytes());
+        buf[4..8].copy_from_slice(&self.errno.to_ne_bytes());
+        buf[8..12].copy_from_slice(&self.code.to_ne_bytes());
+        let fields = &self.sifields;
+        if self.code == SI_TIMER {
+            buf[24..28].copy_from_slice(&fields.pid.to_ne_bytes());
+            buf[32..36].copy_from_slice(&fields.uid.to_ne_bytes());
+            buf[44..48].copy_from_slice(&fields.status.to_ne_bytes());
+            buf[48..52].copy_from_slice(&fields.status.to_ne_bytes());
+            buf[52..56].copy_from_slice(&fields.reserved[..4]);
+        } else {
+            buf[12..16].copy_from_slice(&fields.pid.to_ne_bytes());
+            buf[16..20].copy_from_slice(&fields.uid.to_ne_bytes());
+            buf[40..44].copy_from_slice(&fields.status.to_ne_bytes());
+        }
+    }
+
     // For SI_TIMER the siginfo union contains timerid, overrun and sigval.
     pub fn timer(signo: i32, id: i32, value: u64, overrun: u32) -> Self {
         let mut info = Self::new(signo, SI_TIMER);
@@ -393,7 +413,21 @@ pub fn send_signal_locked(process: &mut Process, dest: i64, info: SigInfo) {
     } else if signo == Signal::SIGKILL as usize {
         process.stopped = false;
     }
-    let queue = !ignored(signo, process.actions[signo])
+    // A blocked signal can be consumed via signalfd even when the default
+    // disposition would ignore it. SIGCHLD may arrive before signalfd().
+    let blocked = || {
+        let table = THREAD_TABLE.read();
+        process
+            .threads
+            .iter()
+            .filter(|&&tid| dest == -1 || tid == dest as u64)
+            .all(|tid| {
+                table
+                    .get(tid)
+                    .is_some_and(|t| t.inner.lock().sigmask.contains(signo))
+            })
+    };
+    let queue = (!ignored(signo, process.actions[signo]) || blocked())
         && !process.sig_queue.iter().any(|(old, tid)| {
             old.signo == info.signo && *tid == dest && old.code != SI_TIMER && info.code != SI_TIMER
         });
@@ -423,6 +457,16 @@ pub fn send_signal_locked(process: &mut Process, dest: i64, info: SigInfo) {
     }
 }
 
+impl Process {
+    pub(crate) fn dequeue_signal(&mut self, index: usize) -> SigInfo {
+        let (info, _) = self.sig_queue.remove(index).unwrap();
+        if info.code == SI_TIMER {
+            self.timers.delivered(info.sifields.pid, info.sifields.uid);
+        }
+        info
+    }
+}
+
 /// Deliver one signal on return to user mode. The next trap observes the
 /// handler's mask, including the current signal unless SA_NODEFER is set.
 pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
@@ -433,12 +477,7 @@ pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
     let Some(index) = pending(&process, thread) else {
         return false;
     };
-    let (info, _) = process.sig_queue.remove(index).unwrap();
-    if info.code == SI_TIMER {
-        process
-            .timers
-            .delivered(info.sifields.pid, info.sifields.uid);
-    }
+    let info = process.dequeue_signal(index);
     let signo = info.signo as usize;
     let action = process.actions[signo];
     if ignored(signo, action) {

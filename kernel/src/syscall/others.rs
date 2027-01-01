@@ -2,6 +2,7 @@
 
 use crate::{
     arch::interrupt::timer::{monotonic, tick_microsecond},
+    process::capabilities as cap,
     process::scheduler::wait_for_interrupt,
     signal::pending_action,
 };
@@ -14,7 +15,7 @@ use crate::{
     error::{Errno, KResult},
     logging::{RING_BUFFER, RING_BUF_LEN},
     process::thread::{Thread, ThreadContext},
-    sys::{SysInfo, Time, Timespec, Timeval, Timezone, Utsname},
+    sys::{SysInfo, Time, Timespec, Timeval, Timezone, Utsname, NODENAME, UTS_FIELD_LEN},
     time::realtime,
 };
 
@@ -33,7 +34,7 @@ pub async fn sys_syslog(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResu
     const SIZE_UNREAD: i32 = 9;
     const SIZE_BUFFER: i32 = 10;
 
-    if !thread.parent.lock().creds.root() {
+    if !thread.capable(cap::SYSLOG) {
         return Err(Errno::EPERM);
     }
     let (action, addr, len) = (args[0] as i32, args[1], args[2] as i32);
@@ -150,19 +151,36 @@ pub fn sys_arch_prctl(
 
 /// uname() returns system information in the structure pointed to by buf.
 /// The utsname struct is defined in <sys/utsname.h>.
-pub fn sys_uname(
-    thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<usize> {
-    let buf = syscall_registers[0];
+pub fn sys_uname(thread: &Thread, addr: u64) -> KResult<usize> {
+    let mut uts = Utsname::current();
+    uts.nodename = thread.parent.lock().creds.hostname();
+    super::write_user_record(thread, addr, uts)
+}
 
-    let buf_ptr = thread.vm().lock().get_mut_ptr(buf)?;
-
-    unsafe {
-        buf_ptr.write(Utsname::default_uname())?;
+pub fn sys_sethostname(thread: &Thread, addr: u64, len: u64) -> KResult<usize> {
+    let creds = thread.parent.lock().creds.clone();
+    if let Some(ns) = &creds.uts_ns {
+        if ns.owner != creds.user_namespace_id()
+            || thread.inner.lock().caps.effective & cap::SYS_ADMIN == 0
+        {
+            return Err(Errno::EPERM);
+        }
+    } else if !thread.capable(cap::SYS_ADMIN) {
+        return Err(Errno::EPERM);
     }
-
+    if len >= UTS_FIELD_LEN as u64 {
+        return Err(Errno::EINVAL);
+    }
+    // The input is length-delimited. Copy it before taking the global lock
+    // so a user page fault cannot block readers or publish a partial name.
+    let bytes = thread.vm().lock().get_slice::<u8>(addr, len as usize)?;
+    let mut name = [0; UTS_FIELD_LEN];
+    name[..bytes.len()].copy_from_slice(bytes);
+    if let Some(ns) = creds.uts_ns {
+        *ns.hostname.write() = name;
+    } else {
+        *NODENAME.write() = name;
+    }
     Ok(0)
 }
 
@@ -395,7 +413,7 @@ pub async fn sys_reboot(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResu
     };
     let privileged = {
         let p = thread.parent.lock();
-        p.process_id == INIT_PID && p.creds.root()
+        p.process_id == INIT_PID && thread.capable(cap::SYS_BOOT)
     };
     if !privileged {
         return Err(Errno::EPERM);
@@ -473,6 +491,7 @@ pub fn sys_rlimit(thread: &Thread, syscall: u64, args: [u64; SYSCALL_REGS_NUM]) 
     if output != 0 {
         thread.vm().lock().get_mut_slice::<u8>(output, 16)?;
     }
+    let pid = thread.pid_ns.global(pid)?;
     let target = if pid == 0 || pid == thread.id() {
         thread.parent.clone()
     } else {
@@ -485,7 +504,7 @@ pub fn sys_rlimit(thread: &Thread, syscall: u64, args: [u64; SYSCALL_REGS_NUM]) 
     let caller = thread.parent.lock().creds.clone();
     let old = {
         let mut proc = target.lock();
-        if !Arc::ptr_eq(&target, &thread.parent) && !caller.root() {
+        if !Arc::ptr_eq(&target, &thread.parent) && !thread.capable(cap::SYS_RESOURCE) {
             let matches = |ids: Ids, real| [ids.real, ids.effective, ids.saved] == [real; 3];
             if !matches(proc.creds.uid, caller.uid.real)
                 || !matches(proc.creds.gid, caller.gid.real)
@@ -493,8 +512,11 @@ pub fn sys_rlimit(thread: &Thread, syscall: u64, args: [u64; SYSCALL_REGS_NUM]) 
                 return Err(Errno::EPERM);
             }
         }
-        proc.limits
-            .exchange(resource as u32 as usize, new, caller.root())?
+        proc.limits.exchange(
+            resource as u32 as usize,
+            new,
+            thread.capable(cap::SYS_RESOURCE),
+        )?
     };
     if output != 0 {
         super::write_user_record(thread, output, old)?;

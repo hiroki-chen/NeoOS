@@ -1,7 +1,6 @@
-//! Read-only NETLINK_ROUTE dumps used by musl getifaddrs().
+//! NETLINK_ROUTE interface dumps and configuration of private loopback devices.
 use super::{Mutex, Network, Shutdown, Socket, SocketType};
 use crate::{
-    drivers::NETWORK_DRIVERS,
     error::{Errno, KResult},
     sys::{SocketOptions, AF_INET, AF_NETLINK},
 };
@@ -23,7 +22,7 @@ const NLMSG_DONE: u16 = 3;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_DUMP: u16 = 0x300;
-static PORTS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+static PORTS: Mutex<BTreeSet<(u64, u32)>> = Mutex::new(BTreeSet::new());
 
 pub fn address(pid: u32) -> [u8; 12] {
     let mut bytes = [0; 12];
@@ -51,6 +50,7 @@ fn attr(msg: &mut Vec<u8>, kind: u16, data: &[u8]) {
 
 #[derive(Default)]
 struct State {
+    ns: super::NetNamespace,
     pid: u32,
     replies: VecDeque<Vec<u8>>,
     nonblocking: bool,
@@ -60,7 +60,7 @@ struct State {
 impl Drop for State {
     fn drop(&mut self) {
         if self.pid != 0 {
-            PORTS.lock().remove(&self.pid);
+            PORTS.lock().remove(&(self.ns.id(), self.pid));
         }
     }
 }
@@ -74,14 +74,14 @@ impl State {
         let mut pid = requested;
         if pid == 0 {
             pid = process;
-            if pid == 0 || ports.contains(&pid) {
+            if pid == 0 || ports.contains(&(self.ns.id(), pid)) {
                 pid = (1..=u32::MAX)
                     .rev()
-                    .find(|id| !ports.contains(id))
+                    .find(|id| !ports.contains(&(self.ns.id(), *id)))
                     .ok_or(Errno::ENOBUFS)?;
             }
         }
-        if !ports.insert(pid) {
+        if !ports.insert((self.ns.id(), pid)) {
             return Err(Errno::EADDRINUSE);
         }
         self.pid = pid;
@@ -100,7 +100,7 @@ impl State {
             msg[12..16].copy_from_slice(&self.pid.to_ne_bytes());
             self.replies.push_back(msg);
         };
-        for (i, dev) in NETWORK_DRIVERS.read().iter().enumerate() {
+        for (i, dev) in self.ns.devices().iter().enumerate() {
             let index = (i as u32 + 1).to_ne_bytes();
             let mut name = dev.name().as_bytes().to_vec();
             name.push(0);
@@ -143,14 +143,22 @@ impl State {
 pub struct RouteSocket {
     state: Arc<Mutex<State>>,
     process: u32,
+    kind: crate::sys::SocketType,
     fd: u64,
     cloexec: bool,
 }
 impl RouteSocket {
-    pub fn new(process: u32) -> Self {
+    pub fn new(process: u32, kind: crate::sys::SocketType, ns: super::NetNamespace) -> Self {
         Self {
-            state: Arc::new(Mutex::new(State::default())),
+            state: Arc::new(Mutex::new(State {
+                ns,
+                pid: 0,
+                replies: VecDeque::new(),
+                nonblocking: false,
+                timeout: None,
+            })),
             process,
+            kind,
             fd: 0,
             cloexec: false,
         }
@@ -175,6 +183,9 @@ impl RouteSocket {
 }
 
 impl Socket for RouteSocket {
+    fn kind(&self) -> u32 {
+        self.kind as u32
+    }
     fn queued(&self, output: bool) -> KResult<usize> {
         if output {
             return Err(Errno::ENOTTY);
@@ -227,7 +238,8 @@ impl Socket for RouteSocket {
         {
             return Err(Errno::EINVAL);
         }
-        if !matches!(kind, RTM_GETLINK | RTM_GETADDR) || flags & NLM_F_DUMP == 0 {
+        let update = matches!(kind, RTM_NEWLINK | RTM_NEWADDR);
+        if !update && (!matches!(kind, RTM_GETLINK | RTM_GETADDR) || flags & NLM_F_DUMP == 0) {
             return Err(Errno::EOPNOTSUPP);
         }
         let mut state = self.state.lock();
@@ -237,7 +249,55 @@ impl Socket for RouteSocket {
         if state.pid == 0 {
             state.bind(0, self.process)?;
         }
-        state.dump(kind, &data[8..12], data[16]);
+        if update {
+            if flags & 4 == 0 {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            let request = &data[..len];
+            match kind {
+                RTM_NEWLINK
+                    if len == 32
+                        && request[20..24] == 1u32.to_ne_bytes()
+                        && request[28..32] == 1u32.to_ne_bytes() =>
+                {
+                    state.ns.configure(false, request[24] & 1 != 0)?;
+                }
+                RTM_NEWADDR
+                    if len == 40
+                        && request[16] == AF_INET as u8
+                        && request[17] == 8
+                        && request[20..24] == 1u32.to_ne_bytes() =>
+                {
+                    // Accept exactly IFA_LOCAL and IFA_ADDRESS for 127.0.0.1/8.
+                    let mut seen = 0;
+                    for a in request[24..].chunks_exact(8) {
+                        if a[..2] != 8u16.to_ne_bytes()
+                            || a[3] != 0
+                            || !matches!(a[2], 1 | 2)
+                            || a[4..] != [127, 0, 0, 1]
+                        {
+                            return Err(Errno::EINVAL);
+                        }
+                        seen |= a[2];
+                    }
+                    if seen != 3 {
+                        return Err(Errno::EINVAL);
+                    }
+                    state.ns.configure(true, false)?;
+                }
+                _ => return Err(Errno::EOPNOTSUPP),
+            }
+            // NLMSG_ERROR with a zero error and the original message header.
+            let mut reply = alloc::vec![0;36];
+            reply[..4].copy_from_slice(&36u32.to_ne_bytes());
+            reply[4..6].copy_from_slice(&2u16.to_ne_bytes());
+            reply[8..12].copy_from_slice(&data[8..12]);
+            reply[12..16].copy_from_slice(&state.pid.to_ne_bytes());
+            reply[20..].copy_from_slice(&data[..16]);
+            state.replies.push_back(reply);
+        } else {
+            state.dump(kind, &data[8..12], data[16]);
+        }
         drop(state);
         super::request_poll();
         Ok(data.len())

@@ -1,6 +1,9 @@
 //! Networking syscall interfaces.
 
-use crate::{net::retry, process::scheduler::wait_for_interrupt};
+use crate::{
+    net::retry,
+    process::{capabilities as cap, scheduler::wait_for_interrupt},
+};
 use core::net::{Ipv4Addr, SocketAddr};
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -20,6 +23,9 @@ use crate::{
 };
 
 type Regs = [u64; SYSCALL_REGS_NUM];
+
+const SOL_SOCKET: u64 = 1;
+const SO_TYPE: u64 = 3;
 
 fn socket(thread: &Arc<Thread>, fd: u64) -> KResult<Box<dyn Socket>> {
     match thread.parent.lock().get_fd_ref(fd)? {
@@ -68,7 +74,7 @@ fn unix_path(addr: &[u8]) -> KResult<&str> {
 
 fn bind_unix(thread: &Thread, local: &UnixSocket, addr: Vec<u8>) -> KResult<()> {
     if addr[2] == 0 {
-        let key = Key::Abstract(local.kind(), addr[2..].to_vec());
+        let key = Key::Abstract(local.net_id, local.kind(), addr[2..].to_vec());
         return local.bind_name(addr, || Ok((key, None)));
     }
     let path = unix_path(&addr)?;
@@ -102,7 +108,11 @@ fn bind_unix(thread: &Thread, local: &UnixSocket, addr: Vec<u8>) -> KResult<()> 
 fn unix_target(thread: &Thread, local: &UnixSocket, ptr: u64, len: u64) -> KResult<Target> {
     let addr = unix_address(thread, ptr, len)?;
     if addr[2] == 0 {
-        return local.lookup(&Key::Abstract(local.kind(), addr[2..].to_vec()));
+        return local.lookup(&Key::Abstract(
+            local.net_id,
+            local.kind(),
+            addr[2..].to_vec(),
+        ));
     }
     let process = thread.parent.lock();
     let (_, _, meta) =
@@ -226,9 +236,10 @@ pub fn sys_socket(
     if ty & !(0x80000 | 0x800 | 15) != 0 {
         return Err(Errno::EINVAL);
     }
-    let socket_type = SocketType::from((ty & 0xff) as u8);
+    let socket_type = SocketType::from((ty & 15) as u8);
     let ipproto_type = IpProto::from((protocol & 0xff) as u8);
 
+    let ns = thread.parent.lock().creds.net_ns.clone();
     let mut socket: Box<dyn Socket> = match domain {
         AF_UNIX => {
             if !matches!(protocol, 0 | AF_UNIX) {
@@ -238,7 +249,7 @@ pub fn sys_socket(
             if !matches!(kind, 1 | 2 | 5) {
                 return Err(Errno::ESOCKTNOSUPPORT);
             }
-            Box::new(UnixSocket::new(kind))
+            Box::new(UnixSocket::new(kind, ns.id()))
         }
         AF_NETLINK => {
             if protocol != 0 {
@@ -247,23 +258,30 @@ pub fn sys_socket(
             if !matches!(socket_type, SocketType::SockRaw | SocketType::SockDgram) {
                 return Err(Errno::ESOCKTNOSUPPORT);
             }
-            Box::new(RouteSocket::new(thread.parent.lock().process_id as u32))
+            Box::new(RouteSocket::new(
+                thread.pid_ns.local(thread.parent.lock().process_id) as u32,
+                socket_type,
+                ns,
+            ))
         }
         AF_INET => match socket_type {
-            SocketType::SockStream => Box::new(TcpStream::new()),
+            SocketType::SockStream => Box::new(TcpStream::new(ns)),
+
             SocketType::SockDgram if protocol == IpProto::IpprotoIcmp as u64 => {
-                Box::new(RawSocket::echo(false)?)
+                Box::new(RawSocket::echo(false, ns)?)
             }
-            SocketType::SockDgram => Box::new(UdpStream::new()),
+            SocketType::SockDgram => Box::new(UdpStream::new(ns)),
             // BusyBox uses the raw ABI even for an ordinary ping. Give
             // unprivileged callers only the filtered echo endpoint.
-            SocketType::SockRaw if !thread.parent.lock().creds.root() => {
+            SocketType::SockRaw if ns.isolated() || !thread.capable(cap::NET_RAW) => {
                 if protocol != IpProto::IpprotoIcmp as u64 {
                     return Err(Errno::EPERM);
                 }
-                Box::new(RawSocket::echo(true)?)
+                Box::new(RawSocket::echo(true, ns)?)
             }
-            SocketType::SockRaw => Box::new(RawSocket::new(IpProtocol::from(ipproto_type as u8))),
+            SocketType::SockRaw => {
+                Box::new(RawSocket::new(IpProtocol::from(ipproto_type as u8), ns))
+            }
             SocketType::Unknown => return Err(Errno::EINVAL),
         },
 
@@ -322,7 +340,7 @@ pub fn sys_bind(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult
     }
     let addr = address(thread, r[1], r[2])?;
     let mut proc = thread.parent.lock();
-    if (1..1024).contains(&addr.port()) && !proc.creds.root() {
+    if (1..1024).contains(&addr.port()) && !thread.capable(cap::NET_BIND_SERVICE) {
         return Err(Errno::EACCES);
     }
     let FileObject::Socket(s) = proc.get_fd(r[0])? else {
@@ -403,7 +421,10 @@ pub fn sys_setsockopt(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> K
             return raw.set_ttl(&value).map(|_| 0);
         }
     }
-    if s.ty() == crate::net::SocketType::Unix && r[1] != 1 {
+    if (r[1], r[2]) == (SOL_SOCKET, SO_TYPE) {
+        return Err(Errno::ENOPROTOOPT);
+    }
+    if s.ty() == crate::net::SocketType::Unix && r[1] != SOL_SOCKET {
         return Err(Errno::ENOPROTOOPT);
     }
     s.setsockopt(SocketOptions::from(r[2]), value).map(|_| 0)
@@ -411,17 +432,27 @@ pub fn sys_setsockopt(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> K
 
 pub fn sys_getsockopt(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
     let s = socket(thread, r[0])?;
+    // Option 3 is also IP_HDRINCL at the IP level.
+    if (r[1], r[2]) == (SOL_SOCKET, SO_TYPE) {
+        return output(thread, r[3], r[4], &s.kind().to_ne_bytes(), false).map(|_| 0);
+    }
     let bytes = if let Some(local) = s.as_any_ref().downcast_ref::<UnixSocket>() {
-        if r[1] != 1 {
+        if r[1] != SOL_SOCKET {
             return Err(Errno::ENOPROTOOPT);
         }
         match r[2] {
-            3 => local.kind().to_ne_bytes().to_vec(), // SO_TYPE
-            17 => local
-                .peer_credentials()
+            17 => {
+                let [pid, uid, gid] = local.peer_credentials();
+                let p = thread.parent.lock();
+                [
+                    thread.pid_ns.local(pid as u64) as u32,
+                    p.creds.visible(uid, false),
+                    p.creds.visible(gid, true),
+                ]
                 .into_iter()
                 .flat_map(u32::to_ne_bytes)
-                .collect(), // SO_PEERCRED
+                .collect()
+            } // SO_PEERCRED
             39 => (AF_UNIX as i32).to_ne_bytes().to_vec(), // SO_DOMAIN
             _ => s.getsockopt(SocketOptions::from(r[2]))?,
         }

@@ -13,10 +13,12 @@ use crate::{
     process::thread::{Thread, ThreadContext},
 };
 
+mod capability;
 mod fs;
 mod id;
 mod interface;
 mod mem;
+mod mount;
 mod net;
 mod others;
 mod process;
@@ -357,6 +359,7 @@ pub const SYS_KEXEC_FILE_LOAD: u64 = 320;
 pub const SYS_BPF: u64 = 321;
 pub const SYS_EXECVEAT: u64 = 322;
 pub const SYS_STATX: u64 = 332;
+pub const SYS_CLOSE_RANGE: u64 = 436;
 pub const SYS_FACCESSAT2: u64 = 439;
 pub const SYS_EPOLL_PWAIT2: u64 = 441;
 
@@ -379,6 +382,28 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
 
     let syscall_number = ctx.get_user_context().get_syscall_number();
     let syscall_registers = ctx.get_user_context().get_syscall_params();
+
+    use crate::process::seccomp::Verdict;
+    let verdict = thread.inner.lock().filters.evaluate(
+        syscall_number,
+        ctx.get_user_context().regs.rip,
+        syscall_registers,
+    );
+    match verdict {
+        Verdict::Allow => (),
+        Verdict::Deny(errno) => {
+            ctx.get_user_context().regs.rax = 0u64.wrapping_sub(errno as u64);
+            return false;
+        }
+        Verdict::KillProcess | Verdict::KillThread => {
+            if matches!(verdict, Verdict::KillThread) && thread.parent.lock().threads.len() > 1 {
+                let _ = sys_exit(thread, ctx, [0; 6]);
+            } else {
+                crate::process::exit_process(thread, crate::signal::Signal::SIGSYS as i32);
+            }
+            return true;
+        }
+    }
 
     // Check if we are handling syscall?
     assert_eq!(
@@ -531,6 +556,7 @@ async fn do_handle_syscall(
             .await
         }
         SYS_CLOSE => sys_close(thread, ctx, syscall_registers),
+        SYS_CLOSE_RANGE => sys_close_range(thread, syscall_registers),
         SYS_POLL | SYS_PPOLL => {
             sys_poll(thread, syscall_registers, syscall_number == SYS_PPOLL).await
         }
@@ -587,6 +613,14 @@ async fn do_handle_syscall(
             },
         ),
         SYS_LINK => sys_link(thread, syscall_registers[0], syscall_registers[1]),
+        SYS_LINKAT => sys_linkat(
+            thread,
+            syscall_registers[0],
+            syscall_registers[1],
+            syscall_registers[2],
+            syscall_registers[3],
+            syscall_registers[4],
+        ),
         SYS_READLINK => sys_readlink(thread, ctx, syscall_registers),
         SYS_READLINKAT => sys_readlinkat(thread, ctx, syscall_registers),
         SYS_SENDFILE => sys_sendfile(thread, ctx, syscall_registers).await,
@@ -663,6 +697,7 @@ async fn do_handle_syscall(
         SYS_EPOLL_PWAIT2 | SYS_EPOLL_PWAIT | SYS_EPOLL_WAIT => {
             sys_epoll_pwait(thread, syscall_number, syscall_registers).await
         }
+        SYS_SIGNALFD | SYS_SIGNALFD4 => sys_signalfd(thread, syscall_number, syscall_registers),
         SYS_EVENTFD => sys_eventfd(thread, syscall_registers[0] as u32, 0),
         SYS_EVENTFD2 => sys_eventfd(
             thread,
@@ -690,6 +725,15 @@ async fn do_handle_syscall(
         SYS_SIGALTSTACK => sys_sigaltstack(thread, ctx, syscall_registers),
         SYS_RT_SIGRETURN => sys_rt_sigreturn(thread, ctx, syscall_registers),
 
+        SYS_MOUNT | SYS_PIVOT_ROOT | SYS_UMOUNT2 => {
+            mount::syscall(thread, syscall_number, syscall_registers)
+        }
+        SYS_CAPGET | SYS_CAPSET => capability::syscall(
+            thread,
+            syscall_number,
+            syscall_registers[0],
+            syscall_registers[1],
+        ),
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID | SYS_SETUID | SYS_SETGID
         | SYS_SETREUID | SYS_SETREGID | SYS_SETRESUID | SYS_SETRESGID | SYS_GETRESUID
         | SYS_GETRESGID | SYS_GETGROUPS | SYS_SETGROUPS => {
@@ -699,23 +743,38 @@ async fn do_handle_syscall(
         SYS_GETPPID => sys_getppid(thread, ctx, syscall_registers),
         SYS_SETSID => sys_setsid(thread),
         SYS_GETSID => sys_getsid(thread, syscall_registers[0]),
-        SYS_GETPGRP => Ok(thread.parent.lock().process_group_id as usize),
+        SYS_GETPGRP => Ok(thread.pid_ns.local(thread.parent.lock().process_group_id) as usize),
         SYS_GETPGID => sys_getpgid(thread, ctx, syscall_registers),
         SYS_SETPGID => sys_setpgid(thread, ctx, syscall_registers),
         SYS_GETTID => sys_gettid(thread, ctx, syscall_registers),
+        SYS_GETCPU => sys_getcpu(thread, syscall_registers),
         SYS_GETPID => sys_getpid(thread, ctx, syscall_registers),
         SYS_EXECVE => sys_execve(thread, ctx, syscall_registers),
         SYS_SET_TID_ADDRESS => sys_set_tid_address(thread, ctx, syscall_registers),
         SYS_EXIT => sys_exit(thread, ctx, syscall_registers),
         SYS_CLONE => sys_clone(thread, ctx, syscall_registers).await,
+        SYS_UNSHARE => sys_unshare(thread, syscall_registers[0]),
         SYS_FUTEX => sys_futex(thread, ctx, syscall_registers).await,
         SYS_FORK => sys_fork(thread, ctx, syscall_registers),
         SYS_VFORK => sys_vfork(thread, ctx, 0).await,
         SYS_WAIT4 => sys_wait4(thread, ctx, syscall_registers).await,
         SYS_EXIT_GROUP => sys_exit_group(thread, ctx, syscall_registers),
+        SYS_SCHED_GETPARAM | SYS_SCHED_GETSCHEDULER => sys_sched_query(
+            thread,
+            syscall_number,
+            syscall_registers[0] as i32,
+            syscall_registers[1],
+        ),
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(thread, ctx, syscall_registers),
         SYS_SCHED_YIELD => sys_sched_yield(thread, ctx, syscall_registers).await,
 
+        SYS_SECCOMP => crate::process::seccomp::syscall(
+            thread,
+            syscall_registers[0],
+            syscall_registers[1],
+            syscall_registers[2],
+        ),
+        SYS_PRCTL => sys_prctl(thread, syscall_registers),
         SYS_ARCH_PRCTL => sys_arch_prctl(thread, ctx, syscall_registers),
         SYS_GETRANDOM => sys_getrandom(thread, syscall_registers),
         SYS_IOPL | SYS_IOPERM => Err(Errno::EPERM),
@@ -729,7 +788,8 @@ async fn do_handle_syscall(
         SYS_ALARM | SYS_GETITIMER | SYS_SETITIMER => {
             sys_itimer(thread, syscall_number, syscall_registers)
         }
-        SYS_UNAME => sys_uname(thread, ctx, syscall_registers),
+        SYS_UNAME => sys_uname(thread, syscall_registers[0]),
+        SYS_SETHOSTNAME => sys_sethostname(thread, syscall_registers[0], syscall_registers[1]),
         SYS_SYSINFO => sys_sysinfo(thread, syscall_registers[0]),
         SYS_SYSLOG => sys_syslog(thread, syscall_registers).await,
         SYS_NANOSLEEP => {

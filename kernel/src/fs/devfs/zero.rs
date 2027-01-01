@@ -1,4 +1,4 @@
-//! /dev/zero A zerod device.
+//! /dev/zero and /dev/full both read as a stream of zeroes.
 
 use core::sync::atomic::Ordering;
 
@@ -8,11 +8,13 @@ use crate::fs::INODE_COUNT;
 
 pub struct ZeroINode {
     pub id: u64,
+    full: bool,
 }
 
 impl ZeroINode {
-    pub fn new() -> Self {
+    pub fn new(full: bool) -> Self {
         Self {
+            full,
             id: INODE_COUNT.fetch_add(1, Ordering::SeqCst),
         }
     }
@@ -25,14 +27,17 @@ impl INode for ZeroINode {
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> rcore_fs::vfs::Result<usize> {
-        // Do not write to zero.
-        Ok(0)
+        if self.full {
+            Err(rcore_fs::vfs::FsError::NoDeviceSpace)
+        } else {
+            Ok(buf.len())
+        }
     }
 
     fn poll(&self) -> rcore_fs::vfs::Result<rcore_fs::vfs::PollStatus> {
         Ok(rcore_fs::vfs::PollStatus {
             read: true,
-            write: false,
+            write: true,
             error: false,
         })
     }
@@ -56,7 +61,7 @@ impl INode for ZeroINode {
             nlinks: 1,
             uid: 0,
             gid: 0,
-            rdev: make_rdev(4, self.id as _),
+            rdev: make_rdev(1, if self.full { 7 } else { 5 }),
         })
     }
 

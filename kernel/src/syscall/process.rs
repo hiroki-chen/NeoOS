@@ -28,7 +28,7 @@ pub fn sys_fork(
     let new_thread = thread.fork(&ctx.get_user_context(), false)?;
     let new_pid = new_thread.parent.lock().process_id;
     spawn(new_thread)?;
-    Ok(new_pid as _)
+    Ok(thread.pid_ns.local(new_pid) as _)
 }
 
 /// musl posix_spawn enters its child on a caller-provided stack and reports
@@ -43,11 +43,32 @@ pub async fn sys_vfork(thread: &Thread, ctx: &mut ThreadContext, stack: u64) -> 
         context.set_rsp(stack);
     }
     let child = thread.fork(&context, true)?;
-    let pid = child.id();
+    let pid = thread.pid_ns.local(child.id());
     let bus = child.parent.lock().event_bus.clone();
     spawn(child)?;
     wait_for_event(bus, Event::PROCESS_EXEC | Event::PROCESS_QUIT).await;
     Ok(pid as usize)
+}
+
+pub fn sys_unshare(thread: &Thread, flags: u64) -> KResult<usize> {
+    // unshare(CLONE_NEWPID) affects only future children, unlike clone.
+    if flags & crate::process::namespace::NEWPID != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    if flags == 0 {
+        return Ok(0);
+    }
+    let mut proc = thread.parent.lock();
+    if proc.threads.len() != 1 {
+        return Err(Errno::EINVAL);
+    }
+    let mut creds = proc.creds.clone();
+    let mut caps = thread.inner.lock().caps;
+    creds.enter_namespaces(&mut caps, flags)?;
+    proc.creds = creds;
+    thread.inner.lock().caps = caps;
+    crate::fs::proc::PROC_FS.refresh(&proc);
+    Ok(0)
 }
 
 /// Linux x86-64 clone ABI for pthreads. Shared VM, file table, filesystem
@@ -70,6 +91,20 @@ pub async fn sys_clone(
     const CLONE_DETACHED: u64 = 0x400000;
 
     let [flags, stack, parent_tid, child_tid, tls, _] = args;
+    let namespaces = flags & crate::process::namespace::SUPPORTED;
+    if flags & !crate::process::namespace::SUPPORTED == crate::signal::Signal::SIGCHLD as u64 {
+        let mut context = ctx.get_user_context().as_ref().clone();
+        if stack != 0 {
+            if !crate::memory::check_within_user(stack, 1) {
+                return Err(Errno::EINVAL);
+            }
+            context.set_rsp(stack);
+        }
+        let child = thread.fork_with_namespaces(&context, false, namespaces)?;
+        let pid = thread.pid_ns.local(child.id());
+        spawn(child)?;
+        return Ok(pid as usize);
+    }
     if flags == (CLONE_VM | CLONE_VFORK | crate::signal::Signal::SIGCHLD as u64) {
         return sys_vfork(thread, ctx, stack).await;
     }
@@ -103,7 +138,7 @@ pub async fn sys_clone(
         0
     };
     let child = thread.clone_thread(child, parent_tid, clear_tid)?;
-    let tid = child.id();
+    let tid = thread.pid_ns.local(child.id());
     spawn(child)?;
     Ok(tid as usize)
 }
@@ -148,7 +183,10 @@ impl<'a> FastSyscalls<'a> {
     pub(crate) fn new(process: &crate::process::Process) -> Self {
         Self {
             epoch: process.execution.syscall_epoch(),
-            pid: if process.stopped || !process.sig_queue.is_empty() {
+            pid: if process.creds.pid_ns.isolated()
+                || process.stopped
+                || !process.sig_queue.is_empty()
+            {
                 0
             } else {
                 process.process_id
@@ -347,11 +385,12 @@ pub async fn sys_wait4(
                 continue;
             };
             let mut child = child.lock();
+            let local_id = thread.pid_ns.local(id);
             let matches = match pid {
                 -1 => true,
                 0 => child.process_group_id == group,
-                p if p > 0 => id == p as u64,
-                p => child.process_group_id == p.unsigned_abs() as u64,
+                p if p > 0 => local_id == p as u64,
+                p => thread.pid_ns.local(child.process_group_id) == p.unsigned_abs() as u64,
             };
             if !matches {
                 continue;
@@ -388,7 +427,7 @@ pub async fn sys_wait4(
                 drop(parent);
                 remove_by_id(id);
             }
-            return Ok(id as usize);
+            return Ok(local_id as usize);
         }
         if !eligible {
             return Err(Errno::ECHILD);
@@ -423,6 +462,69 @@ pub fn sys_times(thread: &Thread, addr: u64) -> KResult<usize> {
     Ok((crate::arch::interrupt::timer::tick_microsecond().as_millis() / 10) as usize)
 }
 
+pub fn sys_prctl(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    let [option, arg, ..] = args;
+    const PR_SET_PDEATHSIG: u64 = 1;
+    const PR_GET_PDEATHSIG: u64 = 2;
+    const PR_GET_DUMPABLE: u64 = 3;
+    const PR_SET_DUMPABLE: u64 = 4;
+    const PR_GET_SECCOMP: u64 = 21;
+    const PR_SET_SECCOMP: u64 = 22;
+    const PR_SET_CHILD_SUBREAPER: u64 = 36;
+    const PR_GET_CHILD_SUBREAPER: u64 = 37;
+    const PR_GET_AUXV: u64 = 0x4155_5856;
+    match option {
+        PR_GET_SECCOMP => Ok(thread.inner.lock().filters.mode()),
+        PR_SET_SECCOMP if arg == 2 => crate::process::seccomp::syscall(thread, 1, 0, args[2]),
+        PR_GET_AUXV => {
+            if args[3] != 0 || args[4] != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let auxv = thread.parent.lock().auxv.clone();
+            let count = auxv.len().min(args[2] as usize);
+            if count != 0 {
+                let dest = thread
+                    .vm()
+                    .lock()
+                    .get_mut_slice::<u8>(arg, count)
+                    .map_err(|_| Errno::EFAULT)?;
+                dest.copy_from_slice(&auxv[..count]);
+            }
+            Ok(auxv.len())
+        }
+        PR_SET_PDEATHSIG => {
+            if arg > crate::signal::Signal::SIGRTMAX as u64 {
+                return Err(Errno::EINVAL);
+            }
+            thread.inner.lock().parent_death_signal = arg as i32;
+            Ok(0)
+        }
+        PR_GET_PDEATHSIG => {
+            let signal = thread.inner.lock().parent_death_signal;
+            super::write_user_record(thread, arg, signal)
+        }
+        PR_GET_DUMPABLE => Ok(thread.parent.lock().dumpable as usize),
+        PR_SET_DUMPABLE => {
+            if arg > 1 {
+                return Err(Errno::EINVAL);
+            }
+            let mut proc = thread.parent.lock();
+            proc.dumpable = arg == 1;
+            crate::fs::proc::PROC_FS.refresh(&proc);
+            Ok(0)
+        }
+        PR_SET_CHILD_SUBREAPER => {
+            thread.parent.lock().child_subreaper = arg != 0;
+            Ok(0)
+        }
+        PR_GET_CHILD_SUBREAPER => {
+            let enabled = thread.parent.lock().child_subreaper;
+            super::write_user_record(thread, arg, enabled as i32)
+        }
+        _ => thread.inner.lock().caps.prctl(args),
+    }
+}
+
 /// The system call set_tid_address() sets the clear_child_tid value for the calling thread to tidptr.
 pub fn sys_set_tid_address(
     thread: &Arc<Thread>,
@@ -434,7 +536,7 @@ pub fn sys_set_tid_address(
     thread.inner.lock().clear_child_tid = tidptr;
 
     // musl caches this TID for raise() and pthread_kill().
-    Ok(thread.id() as usize)
+    Ok(thread.pid_ns.local(thread.id()) as usize)
 }
 
 /// Tells the kernel that the current process ends.
@@ -454,12 +556,16 @@ pub fn sys_exit(
         proc.sig_queue
             .retain(|&(_, dest)| dest != thread.id() as i64);
         THREAD_TABLE.write().remove(&thread.id());
+        if thread.id() != proc.process_id {
+            thread.pid_ns.remove(thread.id());
+        }
     }
 
     drop(proc);
     if last {
         exit_process(thread, i32::from(error_code as u8) << 8);
     } else {
+        crate::process::reparent_thread_children(thread, None);
         // Only peers sharing this address space can be waiting for the TID.
         // The store may fault in a page, so do not hold the VM or process lock.
         let addr = thread.inner.lock().clear_child_tid;
@@ -490,7 +596,7 @@ pub fn sys_getppid(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    Ok(thread.parent.lock().parent.0 as _)
+    Ok(thread.pid_ns.local(thread.parent.lock().parent.0) as _)
 }
 
 /// getpid() returns the process ID of the the calling process.
@@ -499,7 +605,18 @@ pub fn sys_getpid(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    Ok(thread.parent.lock().process_id as _)
+    Ok(thread.pid_ns.local(thread.parent.lock().process_id) as _)
+}
+
+/// Linux getcpu(2) has two optional outputs. NeoOS has one NUMA node.
+pub fn sys_getcpu(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    if args[0] != 0 {
+        super::write_user_record(thread, args[0], crate::arch::cpu::cpu_id() as u32)?;
+    }
+    if args[1] != 0 {
+        super::write_user_record(thread, args[1], 0u32)?;
+    }
+    Ok(0)
 }
 
 /// gettid() returns the caller's thread ID (TID).
@@ -508,14 +625,16 @@ pub fn sys_gettid(
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    Ok(thread.id() as _)
+    Ok(thread.pid_ns.local(thread.id()) as _)
 }
 
 pub fn sys_getsid(thread: &Thread, pid: u64) -> KResult<usize> {
     if pid == 0 {
-        return Ok(thread.parent.lock().session.id as usize);
+        return Ok(thread.pid_ns.local(thread.parent.lock().session.id) as usize);
     }
-    Ok(search_by_id(pid)?.lock().session.id as usize)
+    Ok(thread
+        .pid_ns
+        .local(search_by_id(thread.pid_ns.global(pid)?)?.lock().session.id) as usize)
 }
 
 pub fn sys_setsid(thread: &Thread) -> KResult<usize> {
@@ -530,7 +649,7 @@ pub fn sys_setsid(thread: &Thread) -> KResult<usize> {
     process.process_group_id = pid;
     process.session = crate::fs::devfs::tty::Session::new(pid);
     process.detached = false;
-    Ok(pid as usize)
+    Ok(thread.pid_ns.local(pid) as usize)
 }
 
 /// getpgid() returns the PGID of the process specified by pid. If pid is zero, the process ID of the calling process is used.
@@ -543,11 +662,11 @@ pub fn sys_getpgid(
     let proc = thread.parent.lock();
 
     match pid {
-        0 => Ok(proc.process_group_id as _),
+        0 => Ok(thread.pid_ns.local(proc.process_group_id) as _),
         _ => {
             drop(proc);
-            let proc = search_by_id(pid)?;
-            let pid = proc.lock().process_group_id as usize;
+            let proc = search_by_id(thread.pid_ns.global(pid)?)?;
+            let pid = thread.pid_ns.local(proc.lock().process_group_id) as usize;
             Ok(pid)
         }
     }
@@ -565,6 +684,8 @@ pub fn sys_setpgid(
     if pid > i32::MAX as u64 || pgid > i32::MAX as u64 {
         return Err(Errno::EINVAL);
     }
+    let pid = thread.pid_ns.global(pid)?;
+    let pgid = thread.pid_ns.global(pgid)?;
     let target = if pid == 0 {
         thread.parent.clone()
     } else {
@@ -611,6 +732,30 @@ pub async fn sys_sched_yield(
     Ok(0)
 }
 
+fn check_sched_target(thread: &Thread, tid: i32) -> KResult<()> {
+    let tid = thread.pid_ns.global(tid as u64)?;
+    if tid != 0 && tid != thread.id() && !THREAD_TABLE.read().contains_key(&tid) {
+        return Err(Errno::ESRCH);
+    }
+    Ok(())
+}
+
+/// NeoOS currently has one normal scheduling class. musl queries both
+/// the static priority and policy for the target TID in pthread_getschedparam.
+pub fn sys_sched_query(thread: &Thread, op: u64, tid: i32, addr: u64) -> KResult<usize> {
+    const SCHED_OTHER: usize = 0;
+    if tid < 0 || (op == super::SYS_SCHED_GETPARAM && addr == 0) {
+        return Err(Errno::EINVAL);
+    }
+    check_sched_target(thread, tid)?;
+    if op == super::SYS_SCHED_GETPARAM {
+        // The Linux kernel ABI writes only sched_priority, a single int.
+        super::write_user_record(thread, addr, 0i32)
+    } else {
+        Ok(SCHED_OTHER)
+    }
+}
+
 /// All runnable threads currently share the scheduler's set of logical CPUs.
 /// The raw syscall returns the number of mask bytes copied. libc turns this
 /// into zero on success and clears the rest of a larger cpu_set_t.
@@ -627,9 +772,7 @@ pub fn sys_sched_getaffinity(
     if len < bytes || len % core::mem::size_of::<usize>() != 0 {
         return Err(Errno::EINVAL);
     }
-    if tid != 0 && tid as u64 != thread.id() && !THREAD_TABLE.read().contains_key(&(tid as u64)) {
-        return Err(Errno::ESRCH);
-    }
+    check_sched_target(thread, tid)?;
     let addr = regs[2];
     if addr == 0 || addr.checked_add(bytes as u64).is_none() {
         return Err(Errno::EFAULT);
@@ -639,6 +782,7 @@ pub fn sys_sched_getaffinity(
     let mask = vm
         .get_mut_slice::<u8>(addr, bytes)
         .map_err(|_| Errno::EFAULT)?;
+    drop(vm);
     mask.fill(0);
     for cpu in 0..cpus {
         mask[cpu / 8] |= 1 << (cpu % 8);
@@ -718,12 +862,18 @@ pub fn sys_execve(
         proc.resolve_at(crate::fs::AT_FDCWD as _, &pathname, true, &proc.creds)?
     };
 
+    // An execute-only script or executable must not become inspectable via exec.
+    let mut readable = true;
     // Use the original spelling of each script as the interpreter argument.
     // In particular, BusyBox selects the sh applet from argv[0].
     let mut script = None;
     for depth in 0..=5 {
-        proc.creds
-            .check_exec(&inode.metadata().map_err(crate::error::fserror_to_kerror)?)?;
+        let meta = inode.metadata().map_err(crate::error::fserror_to_kerror)?;
+        proc.creds.check_exec(&meta)?;
+        readable &= proc
+            .creds
+            .check(&meta, crate::process::credentials::READ)
+            .is_ok();
         let Some((interpreter, option)) = shebang(&*inode)? else {
             break;
         };
@@ -756,9 +906,18 @@ pub fn sys_execve(
             .downcast_ref::<crate::process::Embedded>(),
         Some(crate::process::Embedded::Auth)
     );
+    let mut caps = thread.inner.lock().caps;
     let mut creds = proc.creds.clone();
     if auth {
-        creds.uid.effective = 0;
+        if !caps.no_new_privs
+            && creds.user_ns.is_none()
+            && !creds
+                .mount_ns
+                .as_ref()
+                .is_some_and(|ns| ns.tree.read().flags(&executable) & crate::fs::mount::NOSUID != 0)
+        {
+            creds.uid.effective = 0;
+        }
         envp.clear();
     }
     let space = thread.exec_space(&proc);
@@ -776,6 +935,11 @@ pub fn sys_execve(
         })?;
     creds.uid.saved = creds.uid.effective;
     creds.gid.saved = creds.gid.effective;
+    caps.exec(creds.local_ids(creds.uid, false), auth);
+    proc.dumpable = readable
+        && !auth
+        && creds.uid.real == creds.uid.effective
+        && creds.gid.real == creds.gid.effective;
     proc.creds = creds;
     if auth {
         proc.umask = 0o077;
@@ -788,6 +952,10 @@ pub fn sys_execve(
     }
     {
         let mut inner = thread.inner.lock();
+        inner.caps = caps;
+        if auth {
+            inner.parent_death_signal = 0;
+        }
         // set_tid_address points into the previous image. Even a valid
         // mapping at that address now belongs to the new executable.
         inner.clear_child_tid = 0;
@@ -823,10 +991,14 @@ pub fn sys_execve(
     });
 
     vm.validate();
+    let caller = thread.id();
     let peers = thread.finish_exec(&mut proc, &space);
     proc.event_bus.lock().set(Event::PROCESS_EXEC);
     drop(vm);
     drop(proc);
+    if !peers.is_empty() || caller != thread.id() {
+        crate::process::reparent_thread_children(thread, Some(caller));
+    }
     thread.cancel_peers(peers);
 
     // Drop the old TLS bases and register contents, including the envp

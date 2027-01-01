@@ -32,7 +32,9 @@ mod echo;
 #[cfg(any(feature = "raw_socket", test))]
 mod raw;
 
+mod namespace;
 pub mod netlink;
+pub use namespace::NetNamespace;
 pub mod tcp;
 pub mod udp;
 pub mod unix;
@@ -147,7 +149,8 @@ pub fn service_io() {
     for driver in NETWORK_DRIVERS.read().iter() {
         driver.poll();
     }
-    tcp::reap();
+    tcp::reap(&NetNamespace::default());
+    namespace::poll();
 }
 
 pub async fn retry<T>(
@@ -225,10 +228,10 @@ pub enum Shutdown {
 
 /// A UDP or raw handle shared by duplicated descriptors.
 #[derive(Debug)]
-struct SocketWrapper(Handle);
+struct SocketWrapper(Handle, NetNamespace);
 impl Drop for SocketWrapper {
     fn drop(&mut self) {
-        SOCKET_SET.lock().remove(self.0);
+        self.1.sets().lock().remove(self.0);
     }
 }
 
@@ -316,7 +319,10 @@ pub trait Socket: Send + Sync {
     /// Cast between trait objects as reference.
     fn as_any_mut(&mut self) -> &mut dyn Any;
 
-    /// Gets the type of this socket.
+    /// Linux SO_TYPE value without the descriptor creation flags.
+    fn kind(&self) -> u32;
+
+    /// Internal socket implementation used for syscall dispatch.
     fn ty(&self) -> SocketType;
 }
 

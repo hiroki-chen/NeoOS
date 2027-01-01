@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -18,6 +19,43 @@
       return 1;                                                             \
     }                                                                       \
   } while (0)
+
+static int test_linkat(void) {
+  char path[] = "/.linkat-XXXXXX";
+  CHECK(mkdtemp(path));
+  int a = open(path, O_DIRECTORY | O_RDONLY);
+  CHECK(a >= 0 && !mkdirat(a, "sub", 0700));
+  int b = openat(a, "sub", O_DIRECTORY | O_RDONLY);
+  int fd = openat(a, "file", O_CREAT | O_EXCL | O_RDWR, 0600);
+  CHECK(b >= 0 && fd >= 0 && write(fd, "abc", 3) == 3);
+  struct stat st, other;
+  CHECK(!linkat(a, "file", b, "alias", 0));
+  CHECK(!fstat(fd, &st) && st.st_nlink == 2);
+  CHECK(!fstatat(b, "alias", &other, 0) && other.st_ino == st.st_ino);
+  CHECK(linkat(a, "file", b, "alias", 0) == -1 && errno == EEXIST);
+  CHECK(linkat(a, "file", b, "bad", AT_SYMLINK_NOFOLLOW) == -1 && errno == EINVAL);
+  CHECK(linkat(-1, "file", b, "bad", 0) == -1 && errno == EBADF);
+  CHECK(linkat(a, "file", fd, "bad", 0) == -1 && errno == ENOTDIR);
+  CHECK(linkat(a, "sub", b, "bad", 0) == -1 && errno == EPERM);
+  CHECK(linkat(a, "file", b, "", 0) == -1 && errno == ENOENT);
+  CHECK(linkat(fd, "", b, "bad", 0) == -1 && errno == ENOENT);
+  CHECK(linkat(-1, "/dev/null", b, "bad", 0) == -1 && errno == EXDEV);
+  CHECK(!linkat(fd, "", b, "by-fd", AT_EMPTY_PATH));
+  CHECK(!symlinkat("file", a, "sym"));
+  CHECK(!linkat(a, "sym", b, "copy", 0));
+  CHECK(!fstatat(b, "copy", &other, AT_SYMLINK_NOFOLLOW));
+  CHECK(S_ISLNK(other.st_mode) && other.st_nlink == 2);
+  CHECK(!linkat(a, "sym", b, "follow", AT_SYMLINK_FOLLOW));
+  CHECK(!fstatat(b, "follow", &other, AT_SYMLINK_NOFOLLOW));
+  CHECK(other.st_ino == st.st_ino && other.st_nlink == 4);
+  CHECK(!unlinkat(a, "sym", 0) && !unlinkat(b, "copy", 0));
+  CHECK(!unlinkat(a, "file", 0) && !unlinkat(b, "alias", 0));
+  CHECK(!unlinkat(b, "by-fd", 0) && !unlinkat(b, "follow", 0));
+  CHECK(linkat(fd, "", b, "gone", AT_EMPTY_PATH) == -1 && errno == ENOENT);
+  CHECK(!close(fd) && !close(b) && !unlinkat(a, "sub", AT_REMOVEDIR));
+  CHECK(!close(a) && !rmdir(path));
+  return 0;
+}
 
 int main(int argc, char **argv) {
   puts("APFS musl syscall test running");
@@ -36,6 +74,7 @@ int main(int argc, char **argv) {
     puts("APFS reboot test PASSED");
     return 0;
   }
+  CHECK(!test_linkat());
   int fd = openat(AT_FDCWD, path, O_CREAT | O_TRUNC | O_RDWR, 0600);
   CHECK(fd >= 0);
 

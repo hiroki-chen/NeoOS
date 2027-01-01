@@ -15,6 +15,7 @@ use crate::{
     process::{search_by_group_id, thread::current},
     signal::{send_signal, SigInfo, Signal, SIG_IGN},
     sync::mutex::SpinLockNoInterrupt as Mutex,
+    sys::{poll_mask, PollEvents},
 };
 
 mod pty;
@@ -210,6 +211,10 @@ struct Input {
     // A zero-length record represents an EOF at the start of a line.
     bytes: VecDeque<u8>,
     records: VecDeque<usize>,
+    // An EPOLLET reader may leave data queued. Track new input even if
+    // poll never sees the queue empty between successive arrivals.
+    input_events: u64,
+    space_events: u64,
     editing: Vec<u8>,
     quoted: bool,
     echo: Vec<u8>,
@@ -251,6 +256,9 @@ impl Input {
             self.xoff = stop;
         }
         let after = self.stopped(false);
+        if before && !after {
+            self.space_events = self.space_events.wrapping_add(1);
+        }
         if self.packet_mode && before != after {
             // TIOCPKT_STOP and TIOCPKT_START supersede one another.
             self.packet_status = (self.packet_status & !12) | if after { 4 } else { 8 };
@@ -258,6 +266,7 @@ impl Input {
     }
 
     fn configure(&mut self, next: Termios, flush: bool) {
+        let was_readable = self.readable();
         if next.c_iflag & InputModes::IXON.bits() == 0 {
             self.set_flow(false, false, false);
         }
@@ -283,6 +292,9 @@ impl Input {
                 // Bytes that were already readable stay readable after tcsetattr.
                 self.records.push_back(self.bytes.len());
             }
+        }
+        if !was_readable && self.readable() {
+            self.input_events = self.input_events.wrapping_add(1);
         }
     }
 
@@ -409,6 +421,7 @@ impl Input {
         if !canon {
             self.echo_byte(ch);
             self.bytes.push_back(ch);
+            self.input_events = self.input_events.wrapping_add(1);
             return;
         }
         if ext && key(VLNEXT) {
@@ -465,6 +478,15 @@ impl Input {
         if end || key(VEOF) {
             self.records.push_back(self.editing.len());
             self.bytes.extend(self.editing.drain(..));
+            self.input_events = self.input_events.wrapping_add(1);
+        }
+    }
+
+    fn terminal_status(&self) -> PollStatus {
+        PollStatus {
+            read: self.hung_up || self.readable(),
+            write: !self.stopped(false) && self.output.len() < MAX_INPUT,
+            error: self.hung_up,
         }
     }
 
@@ -533,6 +555,23 @@ struct ReadTimer {
 pub struct TtyInode {
     input: Mutex<Input>,
     number: Option<usize>,
+}
+
+impl crate::fs::epoll::EdgeSource for TtyInode {
+    fn edge(&self, mask: u16) -> (u16, u64) {
+        let input = self.input.lock();
+        let ready = poll_mask(mask, input.terminal_status(), input.hung_up);
+        let mut sequence = 0;
+        // Key the sequence to the interest mask. Draining the input must
+        // not generate a second EPOLLOUT for a combined IN | OUT watch.
+        if mask & PollEvents::IN.bits() != 0 {
+            sequence = input.input_events;
+        }
+        if mask & PollEvents::OUT.bits() != 0 {
+            sequence = sequence.wrapping_add(input.space_events);
+        }
+        (ready, sequence)
+    }
 }
 
 impl TtyInode {
@@ -796,12 +835,7 @@ impl INode for TtyInode {
     }
 
     fn poll(&self) -> rcore_fs::vfs::Result<PollStatus> {
-        let input = self.input.lock();
-        Ok(PollStatus {
-            read: input.readable(),
-            write: !input.stopped(false),
-            error: false,
-        })
+        Ok(self.input.lock().terminal_status())
     }
 
     fn as_any_ref(&self) -> &dyn Any {

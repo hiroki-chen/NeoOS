@@ -36,14 +36,15 @@ lazy_static! {
         let fs = DeviceFilesystem::new(DEVICE_ID);
         let mut devices = Vec::<(String, Arc<dyn INode>)>::new();
         devices.push(("null".into(), Arc::new(NullINode::new())));
-        devices.push(("zero".into(), Arc::new(ZeroINode::new())));
+        devices.push(("zero".into(), Arc::new(ZeroINode::new(false))));
+        devices.push(("full".into(),Arc::new(ZeroINode::new(true))));
         devices.push(("random".into(), Arc::new(Random::new(8))));
         devices.push(("urandom".into(), Arc::new(Random::new(9))));
         // /dev/tty is an alias resolved in the opening process's session.
         // The boot descriptors have a concrete, reopenable console name.
         devices.push(("tty".into(), Arc::new(tty::Pty::Controlling)));
         devices.push(("console".into(), TTY.clone()));
-        devices.push(("ptmx".into(), Arc::new(tty::Pty::Multiplexer)));
+        devices.push(("ptmx".into(), Arc::new(tty::Pty::Multiplexer(Arc::downgrade(&DEV_PTS)))));
         let pts = DeviceINode::new(DEVICE_ID, Some(Arc::downgrade(&fs.mount_point)));
         *pts.fs.write() = Arc::downgrade(&fs);
         devices.push(("pts".into(), pts));
@@ -62,6 +63,14 @@ pub struct DeviceFilesystem {
 }
 
 impl DeviceFilesystem {
+    pub(crate) fn private_pts() -> Arc<Self> {
+        let fs = Self::new(DEVPTS_ID);
+        fs.mount_point.children.write().insert(
+            "ptmx".into(),
+            Arc::new(tty::Pty::Multiplexer(Arc::downgrade(&fs))),
+        );
+        fs
+    }
     fn new(dev: usize) -> Arc<Self> {
         let fs = Arc::new(Self {
             mount_point: DeviceINode::new(dev, None),

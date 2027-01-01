@@ -21,14 +21,15 @@ use crate::{
 use rcore_fs::vfs::PollStatus;
 
 use super::{
-    Network, Shutdown, Socket as SocketTrait, SocketType, SocketWrapper, IPV4_HDR_LEN, RECVBUF_LEN,
-    SENDBUF_LEN, SOCKET_SET,
+    NetNamespace, Network, Shutdown, Socket as SocketTrait, SocketType, SocketWrapper,
+    IPV4_HDR_LEN, RECVBUF_LEN, SENDBUF_LEN,
 };
 
 /// Represents a L3-layer raw socket that can be used to examine the IP header and construct the corresponding network
 /// protocols like ICMP, ARP, etc.
 #[derive(Clone)]
 pub struct RawSocket {
+    ns: NetNamespace,
     sockets: Arc<[SocketWrapper; 2]>,
     /// Raw file descriptor.
     raw_fd: Option<u64>,
@@ -46,7 +47,7 @@ pub struct RawSocket {
 }
 
 impl RawSocket {
-    pub fn new(protocol_type: IpProtocol) -> Self {
+    pub fn new(protocol_type: IpProtocol, ns: NetNamespace) -> Self {
         // Prepare a raw socket.
         let sockets = Network::ALL.map(|net| {
             let socket = Socket::new(
@@ -56,9 +57,10 @@ impl RawSocket {
                 PacketBuffer::new(vec![PacketMetadata::EMPTY; 64], vec![0u8; SENDBUF_LEN]),
             );
 
-            SocketWrapper(SOCKET_SET.lock().add(net, socket))
+            SocketWrapper(ns.sets().lock().add(net, socket), ns.clone())
         });
         Self {
+            ns,
             sockets: Arc::new(sockets),
             raw_fd: None,
             addr: None,
@@ -72,8 +74,8 @@ impl RawSocket {
         }
     }
 
-    pub fn echo(with_header: bool) -> KResult<Self> {
-        let mut socket = Self::new(IpProtocol::Icmp);
+    pub fn echo(with_header: bool, ns: NetNamespace) -> KResult<Self> {
+        let mut socket = Self::new(IpProtocol::Icmp, ns);
         socket.echo = Some(Arc::new(Mutex::new(Echo::new(with_header)?)));
         Ok(socket)
     }
@@ -109,7 +111,7 @@ impl RawSocket {
 
 impl SocketTrait for RawSocket {
     fn poll(&self) -> KResult<PollStatus> {
-        let mut set = SOCKET_SET.lock();
+        let mut set = self.ns.sets().lock();
         let mut status = PollStatus::default();
         for handle in self.sockets.iter() {
             let socket = set.get_mut::<Socket>(handle.0);
@@ -133,7 +135,7 @@ impl SocketTrait for RawSocket {
     }
 
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
-        let mut socket_set = SOCKET_SET.lock();
+        let mut socket_set = self.ns.sets().lock();
         for handle in self.sockets.iter() {
             let socket = socket_set.get_mut::<Socket>(handle.0);
 
@@ -169,12 +171,12 @@ impl SocketTrait for RawSocket {
             };
             let dest = Ipv4Address(to.ip().octets());
             let net = Network::route((*to.ip()).into());
-            let interface = Echo::interface(net)?;
+            let interface = Echo::interface(&self.ns, net)?;
             if !dest.is_unicast() || interface.broadcast() == Some(dest) {
                 return Err(Errno::EACCES);
             }
             let mut packet = self.make_packet(interface.address(), dest, buf)?;
-            let mut set = SOCKET_SET.lock();
+            let mut set = self.ns.sets().lock();
             echo.lock().send(
                 &mut packet,
                 set.get_mut::<Socket>(self.sockets[net as usize].0),
@@ -192,7 +194,7 @@ impl SocketTrait for RawSocket {
         if has_header {
             let ip = Ipv4Packet::new_checked(buf).map_err(|_| Errno::EINVAL)?;
             let net = Network::route(ip.dst_addr().0.into());
-            let mut set = SOCKET_SET.lock();
+            let mut set = self.ns.sets().lock();
             let socket = set.get_mut::<Socket>(self.sockets[net as usize].0);
             if socket.can_send() {
                 match socket.send_slice(buf) {
@@ -218,7 +220,7 @@ impl SocketTrait for RawSocket {
                         Some(_) => return Err(Errno::ESOCKTNOSUPPORT),
                         None => {
                             // Get from the network driver.
-                            net.driver()?.ipv4_addr().ok_or(Errno::ENOMEDIUM)?.0
+                            self.ns.driver(net)?.ipv4_addr().ok_or(Errno::ENOMEDIUM)?.0
                         }
                     };
 
@@ -227,7 +229,8 @@ impl SocketTrait for RawSocket {
                     let src_addr = Ipv4Address::from_bytes(&src_addr);
                     let packet = self.make_packet(src_addr, dst_addr, buf)?;
                     // Send the packet.
-                    SOCKET_SET
+                    self.ns
+                        .sets()
                         .lock()
                         .get_mut::<Socket>(self.sockets[net as usize].0)
                         .send_slice(packet.as_slice())
@@ -252,7 +255,7 @@ impl SocketTrait for RawSocket {
             };
             if !v4.ip().is_unspecified()
                 && v4.ip().octets()
-                    != Echo::interface(Network::route((*v4.ip()).into()))?
+                    != Echo::interface(&self.ns, Network::route((*v4.ip()).into()))?
                         .address()
                         .0
             {
@@ -333,6 +336,15 @@ impl SocketTrait for RawSocket {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn kind(&self) -> u32 {
+        // ICMP datagram and raw echo sockets share this backend.
+        if self.echo.as_ref().is_some_and(|e| !e.lock().with_header) {
+            crate::sys::SocketType::SockDgram as u32
+        } else {
+            crate::sys::SocketType::SockRaw as u32
+        }
     }
 
     fn ty(&self) -> SocketType {
