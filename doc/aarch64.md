@@ -23,7 +23,8 @@ cargo kcheck --platform aarch64
 cargo krun --platform aarch64 --release
 ```
 
-QEMU runs a single Cortex-A72 with TCG and 512 MiB by default. The
+QEMU runs a single Cortex-A72 with TCG and 512 MiB by default. On an Apple
+Silicon Mac, add `--hvf` to run on the host CPU instead. The
 `--memory-gib` option changes the guest RAM. A successful boot includes
 these lines, with the address depending on the user binary.
 

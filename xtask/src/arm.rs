@@ -157,13 +157,19 @@ impl Options {
 
     fn arm_qemu(&self, test: bool) -> Command {
         let mut cmd = Command::new("qemu-system-aarch64");
+        let (accel, cpu) = if self.hvf {
+            ("hvf", "host")
+        } else {
+            ("tcg,thread=single", "cortex-a72")
+        };
         cmd.current_dir(&self.work).args([
             "-machine",
-            "virt,gic-version=2",
+            // HVF has no GICv2 emulation.
+            "virt,gic-version=3",
             "-accel",
-            "tcg,thread=single",
+            accel,
             "-cpu",
-            "cortex-a72",
+            cpu,
             "-smp",
             "1",
             "-m",
@@ -206,6 +212,9 @@ impl Options {
     }
 
     fn arm_boot(&self, test: bool) -> Result {
+        if self.hvf && !self.dry && !(MAC && cfg!(target_arch = "aarch64")) {
+            return Err("--hvf needs an Apple Silicon Mac".into());
+        }
         if !self.dry {
             for name in ["Image", &self.disk] {
                 let file = self.work.join(name);
@@ -276,6 +285,14 @@ mod tests {
             .iter()
             .any(|a| a.starts_with("file=disk.raw,format=raw,readonly=on")));
         assert!(args.contains(&"virtio-blk-device,drive=fs"));
+        assert!(args.windows(2).any(|a| a == ["-cpu", "cortex-a72"]));
+        let opts = options("run", &["--platform", "aarch64", "--hvf"]).unwrap();
+        let cmd = opts.arm_qemu(false);
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(args.windows(2).any(|a| a == ["-accel", "hvf"]));
+        assert!(args.windows(2).any(|a| a == ["-cpu", "host"]));
+        assert!(options("run", &["--hvf"]).is_err());
+        assert!(options("run", &["--platform", "aarch64", "--hvf", "--tcg"]).is_err());
         let opts = options("run", &["--platform", "apple", "--dry-run"]).unwrap();
         assert!(opts.work.ends_with("apple"));
         assert!(opts.execute("run").is_err());

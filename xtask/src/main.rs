@@ -45,6 +45,7 @@ Options:
   --log-level LVL   Kernel log level (OS_LOG_LEVEL, default info)
   --reuse-disk      Require an existing disk, fail if missing
   --tcg             Use software emulation and the legacy APIC
+  --hvf             Run --platform aarch64 on the host CPU of an Apple Silicon Mac
   --cpus N          Virtual CPUs (default 32, TCG requires 1)
   --memory-gib N    Guest RAM in GiB (default 8, or 1 with TCG)
   --no-net          Disable QEMU networking
@@ -79,6 +80,7 @@ struct Options {
     release: bool,
     reuse: bool,
     tcg: bool,
+    hvf: bool,
     cpus: Option<std::num::NonZeroU8>,
     memory_gib: Option<std::num::NonZeroU16>,
     no_net: bool,
@@ -119,6 +121,7 @@ impl Options {
             release: false,
             reuse: false,
             tcg: false,
+            hvf: false,
             cpus: None,
             memory_gib: None,
             no_net: false,
@@ -148,6 +151,7 @@ impl Options {
                 "--release" => opts.release = true,
                 "--reuse-disk" => opts.reuse = true,
                 "--tcg" => opts.tcg = true,
+                "--hvf" => opts.hvf = true,
                 "--cpus" => opts.cpus = Some(value()?.parse()?),
                 "--memory-gib" => opts.memory_gib = Some(value()?.parse()?),
                 "--no-net" => opts.no_net = true,
@@ -194,6 +198,9 @@ impl Options {
             }
             "sfs".to_string()
         };
+        if opts.hvf && (opts.platform != Platform::Aarch64 || opts.tcg) {
+            return Err("--hvf requires --platform aarch64 and excludes --tcg".into());
+        }
         if opts.tcg && opts.cpus.is_some_and(|n| n.get() != 1) {
             return Err("--tcg requires --cpus 1".into());
         }
