@@ -1,13 +1,17 @@
-//! EL1 identity map and one isolated 2 MiB EL0 address space. A 39-bit
-//! TTBR0 walk starts at level 1. TTBR1 walks are disabled.
+//! EL1 identity map and one isolated 2 MiB EL0 address space. Apple IOMMUs
+//! use 16 KiB pages, so the CPU does too. A 47-bit TTBR0 walk starts at
+//! level 1. TTBR1 walks are disabled.
+use super::halt;
 use crate::error::{Errno, KResult};
 use core::{arch::asm, ptr::addr_of_mut};
 
-pub const PAGE: usize = 4096;
-const BLOCK: usize = 512 * PAGE;
-pub const USER_BASE: usize = BLOCK;
-pub const USER_END: usize = USER_BASE + BLOCK;
-pub const STACK: usize = USER_END - 32 * PAGE;
+pub const PAGE: usize = 16384;
+const ENTRIES: usize = PAGE / 8;
+const BLOCK: usize = ENTRIES * PAGE;
+const USER_SIZE: usize = 2 << 20;
+pub const USER_BASE: usize = 2 << 20;
+pub const USER_END: usize = USER_BASE + USER_SIZE;
+pub const STACK: usize = USER_END - (128 << 10);
 
 const VALID: usize = 1;
 const TABLE: usize = 3;
@@ -17,12 +21,12 @@ const RO: usize = 1 << 7;
 const PXN: usize = 1 << 53;
 const UXN: usize = 1 << 54;
 
-#[repr(align(4096))]
+#[repr(align(16384))]
 #[derive(Clone, Copy)]
-struct Table([usize; 512]);
+struct Table([usize; ENTRIES]);
 
 impl Table {
-    const EMPTY: Self = Self([0; 512]);
+    const EMPTY: Self = Self([0; ENTRIES]);
 
     fn descriptor(&self) -> usize {
         self as *const _ as usize | TABLE
@@ -30,26 +34,30 @@ impl Table {
 }
 
 static mut ROOT: Table = Table::EMPTY;
+// Level 2 covers the devices and RAM below 64 GiB in 32 MiB blocks.
 static mut LOW: Table = Table::EMPTY;
-static mut RAM: Table = Table::EMPTY;
-static mut IMAGE: [Table; 16] = [Table::EMPTY; 16];
+static mut IMAGE: [Table; 2] = [Table::EMPTY; 2];
 static mut USER_TABLE: Table = Table::EMPTY;
 
 extern "C" {
     static _start: u8;
     static __rw_start: u8;
     static __image_end: u8;
-    static mut __user_pages: [u8; BLOCK];
+    static mut __user_pages: [u8; USER_SIZE];
 }
 
 /// Run once on the bootstrap core, before any heap allocation or DMA.
-pub unsafe fn enable(ram_base: usize, devices: &[usize], dtb: usize) {
+pub unsafe fn enable(devices: &[usize], dtb: usize) {
+    let features: usize;
+    asm!("mrs {}, id_aa64mmfr0_el1", out(reg) features);
+    // TGran16 is zero on cores without 16 KiB pages, such as Cortex-A72.
+    if (features >> 20) & 15 == 0 {
+        halt()
+    }
     let root = &mut *addr_of_mut!(ROOT);
     let low = &mut *addr_of_mut!(LOW);
-    let ram = &mut *addr_of_mut!(RAM);
     let image = &mut *addr_of_mut!(IMAGE);
     root.0[0] = low.descriptor();
-    root.0[ram_base >> 30] = ram.descriptor();
     for &device in devices {
         // MAIR[1] is Device-nGnRnE. No user access to device registers.
         low.0[device / BLOCK] = device | (1 << 10) | (1 << 2) | PXN | UXN | VALID;
@@ -60,22 +68,28 @@ pub unsafe fn enable(ram_base: usize, devices: &[usize], dtb: usize) {
     let end = &raw const __image_end as usize;
     let rw = &raw const __rw_start as usize;
     for addr in (start..end).step_by(PAGE) {
-        let index = (addr - ram_base) / BLOCK;
-        ram.0[index] = image[index].descriptor();
+        let index = addr / BLOCK - start / BLOCK;
+        low.0[addr / BLOCK] = image[index].descriptor();
         let perm = if addr < rw { RO } else { PXN };
-        image[index].0[addr / PAGE % 512] = addr | NORMAL | UXN | perm | TABLE;
+        image[index].0[addr / PAGE % ENTRIES] = addr | NORMAL | UXN | perm | TABLE;
     }
     // QEMU places its DTB in RAM, away from the Image. It can span two blocks.
-    let offset = dtb - ram_base;
-    let first = offset / BLOCK;
-    for (i, slot) in ram.0[first..=offset.div_ceil(BLOCK)].iter_mut().enumerate() {
+    let first = dtb / BLOCK;
+    for (i, slot) in low.0[first..=first + 1].iter_mut().enumerate() {
         if *slot == 0 {
-            *slot = (ram_base + (first + i) * BLOCK) | NORMAL | RO | PXN | UXN | VALID;
+            *slot = ((first + i) * BLOCK) | NORMAL | RO | PXN | UXN | VALID;
         }
     }
 
-    // 4 KiB pages, WBWA, inner shareable, EPD1, 40-bit physical addresses.
-    let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2 << 32);
+    // 16 KiB pages, WBWA, inner shareable, EPD1. Without FEAT_LPA2 this
+    // granule is limited to 48-bit physical addresses.
+    let tcr = 17
+        | (1 << 8)
+        | (1 << 10)
+        | (3 << 12)
+        | (2 << 14)
+        | (1 << 23)
+        | (features & 15).min(5) << 32;
     asm!(
         "dsb sy", "msr mair_el1, {mair}", "msr tcr_el1, {tcr}",
         "msr ttbr0_el1, {base}", "isb", "tlbi vmalle1", "dsb sy", "isb",
@@ -95,8 +109,8 @@ pub unsafe fn map(start: usize, len: usize, write: bool, exec: bool) -> KResult<
     }
     let pages = &mut *addr_of_mut!(USER_TABLE);
     let base = addr_of_mut!(__user_pages) as usize;
-    let first = (start - USER_BASE) / PAGE;
-    let slots = &mut pages.0[first..(end - USER_BASE).div_ceil(PAGE)];
+    let first = start / PAGE;
+    let slots = &mut pages.0[first..end.div_ceil(PAGE)];
     if slots.iter().any(|&e| e != 0) {
         return Err(Errno::ENOEXEC);
     }
@@ -108,7 +122,7 @@ pub unsafe fn map(start: usize, len: usize, write: bool, exec: bool) -> KResult<
         perm |= UXN;
     }
     for (i, slot) in slots.iter_mut().enumerate() {
-        *slot = (base + (first + i) * PAGE) | perm;
+        *slot = (base + (first + i) * PAGE - USER_BASE) | perm;
     }
     Ok((base + start - USER_BASE) as *mut u8)
 }
@@ -121,7 +135,7 @@ pub fn buffer(start: usize, len: usize, write: bool) -> KResult<*mut u8> {
         return Err(Errno::EFAULT);
     }
     let pages = unsafe { &*core::ptr::addr_of!(USER_TABLE) };
-    for &entry in &pages.0[(start - USER_BASE) / PAGE..(end - USER_BASE).div_ceil(PAGE)] {
+    for &entry in &pages.0[start / PAGE..end.div_ceil(PAGE)] {
         if entry & USER == 0 || (write && entry & RO != 0) {
             return Err(Errno::EFAULT);
         }
@@ -135,7 +149,7 @@ pub unsafe fn enter(entry: usize) -> ! {
     asm!("mrs {}, ctr_el0", out(reg) ctr);
     let line = 4 << ((ctr >> 16) & 15);
     let base = addr_of_mut!(__user_pages) as usize;
-    for addr in (base..base + BLOCK).step_by(line) {
+    for addr in (base..base + USER_SIZE).step_by(line) {
         asm!("dc cvau, {}", in(reg) addr);
     }
     asm!("dsb ish", "ic iallu", "tlbi vmalle1", "dsb ish", "isb",

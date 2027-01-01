@@ -23,7 +23,8 @@ cargo kcheck --platform aarch64
 cargo krun --platform aarch64 --release
 ```
 
-QEMU runs a single Cortex-A72 with TCG and 512 MiB by default. On an Apple
+QEMU runs a single Neoverse N1 with TCG and 512 MiB by default. The kernel
+needs a CPU with 16 KiB pages, which rules out Cortex-A72. On an Apple
 Silicon Mac, add `--hvf` to run on the host CPU instead. The
 `--memory-gib` option changes the guest RAM. A successful boot includes
 these lines, with the address depending on the user binary.
@@ -88,7 +89,7 @@ while a guest is running. The x86 disk and firmware are separate.
    The ARM loader accepts a static AArch64 executable with disjoint pages
    and an executable entry. Its 2 MiB virtual window starts at 0x200000.
    It has a 128 KiB stack and an unmapped guard page. The kernel uses
-   4 KiB pages and rejects writable executable segments.
+   16 KiB pages and rejects writable executable segments.
 4. ERET starts PID 1. SVC dispatches a small subset of AArch64 Linux
    calls for serial I/O, one read-only file at a time, monotonic time,
    getpid and exit. The kernel checks the entire user range and write

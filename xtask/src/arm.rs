@@ -160,7 +160,7 @@ impl Options {
         let (accel, cpu) = if self.hvf {
             ("hvf", "host")
         } else {
-            ("tcg,thread=single", "cortex-a72")
+            ("tcg,thread=single", "neoverse-n1")
         };
         cmd.current_dir(&self.work).args([
             "-machine",
@@ -285,7 +285,7 @@ mod tests {
             .iter()
             .any(|a| a.starts_with("file=disk.raw,format=raw,readonly=on")));
         assert!(args.contains(&"virtio-blk-device,drive=fs"));
-        assert!(args.windows(2).any(|a| a == ["-cpu", "cortex-a72"]));
+        assert!(args.windows(2).any(|a| a == ["-cpu", "neoverse-n1"]));
         let opts = options("run", &["--platform", "aarch64", "--hvf"]).unwrap();
         let cmd = opts.arm_qemu(false);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();

@@ -8,7 +8,7 @@ SECTIONS {
         KEEP(*(.text.vectors))
         *(.text .text.*)
     }
-    .rodata : ALIGN(4096) { *(.rodata .rodata.*) }
+    .rodata : ALIGN(16384) { *(.rodata .rodata.*) }
     .dynsym : { *(.dynsym) }
     .dynstr : { *(.dynstr) }
     .gnu.hash : { *(.gnu.hash) }
@@ -18,20 +18,20 @@ SECTIONS {
         *(.rela.dyn)
         __rela_end = .;
     }
-    . = ALIGN(4096);
+    . = ALIGN(16384);
     __rw_start = .;
     .data : { *(.data .data.* .got .got.*) }
     .dynamic : { *(.dynamic) }
     .bss (NOLOAD) : ALIGN(16) {
         __bss_start = .;
         *(.bss .bss.* COMMON)
-        . = ALIGN(4096);
+        . = ALIGN(16384);
         __user_pages = .;
         . += 0x200000;
         __bss_end = .;
         . += 0x40000;
         __stack_top = .;
-        . = ALIGN(4096);
+        . = ALIGN(16384);
         __heap_start = .;
         . += 0x800000;
         __image_end = .;

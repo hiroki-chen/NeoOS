@@ -32,7 +32,7 @@ pub unsafe fn early_init(dtb: usize) {
     if !(RAM..=RAM + (1 << 30) - (2 << 20)).contains(&dtb) {
         halt()
     }
-    mm::enable(RAM, &[UART, VIRTIO], dtb);
+    mm::enable(&[UART, VIRTIO], dtb);
     // PL011, 24 MHz, 115200 8N1, polling. Keep FIFO mode at its reset
     // value so switching modes cannot discard a byte queued during boot.
     let write = |offset, value| ((UART + offset) as *mut u32).write_volatile(value);
