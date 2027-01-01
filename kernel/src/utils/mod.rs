@@ -35,6 +35,9 @@ pub static INODE_CHANGES: crate::sync::mutex::SpinLockNoInterrupt<()> =
 
 /// Updates the time of the inode.
 pub fn update_inode_time(inode: &Arc<dyn INode>, ty: InodeOpType) {
+    if crate::fs::mount::writable(&**inode).is_err() {
+        return;
+    }
     #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
     let apfs = inode
         .as_any_ref()

@@ -35,6 +35,9 @@ pub mod apfs;
 #[cfg(feature = "sfs")]
 pub mod sfs;
 
+/// The SFS images for AArch64 are read-only so far.
+pub(crate) const ROOT_WRITABLE: bool = cfg!(any(feature = "apfs_write", target_arch = "x86_64"));
+
 pub const AT_FDCWD: isize = -100;
 /// Shared for pseudo filesystems.
 pub static INODE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -81,7 +84,7 @@ lazy_static! {
             BLOCK_DRIVERS.read().iter().next().unwrap().clone(),
         ));
         let sfs = sfs::SimpleFileSystem::open(device).expect("failed to open SFS");
-        mount_root(sfs, "sfs", true)
+        mount_root(sfs, "sfs", ROOT_WRITABLE)
     };
 }
 
@@ -139,6 +142,11 @@ fn mount_root(fs: Arc<dyn FileSystem>, kind: &str, writable: bool) -> Arc<dyn IN
     mount("sys", "sysfs", "ro", proc::SYS_FS.clone());
     mount("dev", "devfs", "rw", devfs::DEV_FS.clone());
     mount("proc", "proc", "ro", proc::PROC_FS.clone());
+    if !writable {
+        let limit = crate::memory::physical_memory_bytes().0 / 4;
+        let fs = tmpfs::volume(limit, 0o1777).expect("create tmpfs");
+        mount("tmp", "tmpfs", "rw", fs);
+    }
     if let Ok(dev) = root.find(true, "dev") {
         dev.find(false, "pts")
             .expect("devpts mount point")

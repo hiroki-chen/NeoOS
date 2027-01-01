@@ -351,6 +351,10 @@ impl Tree {
 // metadata operations and shared mappings. Never expose a mutable APFS inode.
 struct ReadOnly(Arc<dyn INode>);
 pub fn writable(node: &dyn INode) -> KResult<()> {
+    #[cfg(feature = "sfs")]
+    if !super::ROOT_WRITABLE && node.downcast_ref::<super::sfs::INodeImpl>().is_some() {
+        return Err(Errno::EROFS);
+    }
     if node.downcast_ref::<ReadOnly>().is_some() {
         Err(Errno::EROFS)
     } else {
