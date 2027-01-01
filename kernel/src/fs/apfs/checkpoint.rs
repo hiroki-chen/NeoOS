@@ -53,7 +53,7 @@ const VOLUME: u64 = 0x402;
 pub(super) const ROOT_TREE: u64 = 0x403;
 const BLOCKS_PER_CHUNK: u64 = B as u64 * 8;
 const CHUNKS_PER_CIB: u64 = (B as u64 - 40) / 32;
-pub(crate) const MAX_CONTAINER: usize = 20 << 30;
+pub(crate) const MAX_CONTAINER: usize = 100 << 30;
 
 fn u16_at(p: &[u8], off: usize) -> u16 {
     u16::from_le_bytes(p[off..off + 2].try_into().unwrap())
@@ -1964,7 +1964,7 @@ mod tests {
     fn one_contiguous_run_per_write_and_no_reuse_of_live_blocks() {
         let layout = Layout::new((MAX_CONTAINER / B) as u64, 3).unwrap();
         let start = layout.data_start();
-        let size = 11usize << 30;
+        let size = MAX_CONTAINER / 2 + (1 << 30);
         let file = Arc::new(RwLock::new(FileData::new(size, vec![]).unwrap()));
         let mut free = FreeSpace(vec![start..layout.blocks]);
         let initial = Fork::plan(1, file.write().freeze(), &mut free).unwrap();
@@ -1974,7 +1974,7 @@ mod tests {
 
         // A 64 KiB patch in the middle of the large file must CoW only
         // sixteen blocks. Failure to fit must leave the original map intact.
-        let offset = 5usize << 30;
+        let offset = MAX_CONTAINER / 4;
         let len = 16 * B;
         file.write().map_range(offset, MAX_CONTAINER, len).unwrap();
         let first_free = start + initial.blocks;
@@ -1998,6 +1998,39 @@ mod tests {
             patch.extents[2].physical_block,
             start + ((offset + len) / B) as u64
         );
+    }
+
+    #[test]
+    fn hundred_gib_spaceman_tracks_the_final_block() {
+        let blocks = (100u64 << 30) / B as u64;
+        let layout = Layout::new(blocks, 2).unwrap();
+        assert_eq!(
+            (layout.chunks, layout.cibs, layout.pool_blocks),
+            (800, 7, 2421)
+        );
+        let mut image = Image::new(layout, FreeSpace(Vec::new()), 0x464, 16);
+        image.extents.insert(
+            meta::JFileExtentKey {
+                hdr: meta::JKey { obj_id_and_type: 1 },
+                logical_addr: 0,
+            },
+            meta::JFileExtentVal {
+                len_and_flags: B as u64,
+                phys_block_num: blocks - 1,
+                crypto_id: 0,
+            },
+        );
+        let mut sm = vec![0; B];
+        let space = image.spaceman(&mut sm, None, None).unwrap();
+        let reserved = CHECKPOINT_END + 16 + image.layout.pool_blocks + 4;
+        assert_eq!(space.free, blocks - reserved - 1);
+        let get = |addr| &image.metadata.iter().find(|(id, _)| *id == addr).unwrap().1;
+        let cib = get(u64_at(&sm, 384 + 6 * 8));
+        assert_eq!(u32_at(cib, 36), 44);
+        let last = 40 + 43 * 32;
+        assert_eq!(u64_at(cib, last + 8), blocks - BLOCKS_PER_CHUNK);
+        assert_eq!(u32_at(cib, last + 20) as u64, BLOCKS_PER_CHUNK - 1);
+        assert_eq!(get(u64_at(cib, last + 24))[B - 1], 0x80);
     }
 
     #[test]

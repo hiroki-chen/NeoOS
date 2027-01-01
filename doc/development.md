@@ -989,7 +989,7 @@ stores its target in the embedded `com.apple.fs.symlink` attribute.
 Targets can contain up to 3803 bytes plus the on-disk terminator.
 
 The native writer supports compatible Linux `mkapfs` single-volume
-containers from 400 MiB through 20 GiB, starting from an empty volume or a
+containers from 400 MiB through 100 GiB, starting from an empty volume or a
 previous NeoOS checkpoint. The first checkpoint after mount validates
 the rings, direct chunk-info blocks and allocation bitmaps against the
 published catalog. Small checkpoints share two reserved
@@ -1020,7 +1020,7 @@ new in-memory index takes effect only after durable publication. A remount
 reconstructs it from disk.
 
 With metadata in the reserved regions, a 400 MiB container has about
-318 MiB for file data and a 20 GiB container has about 19.92 GiB.
+318 MiB for file data and a 100 GiB container has about 99.91 GiB.
 The boot archive and 1 GiB journal occupy additional disk space. Increasing
 the QCOW2 size alone moves the expected log location and leaves the
 container unchanged. Sparse files count at full size. If the changed blocks
