@@ -39,6 +39,19 @@ boot:
     msr     S3_5_C1_C0_0, x4    // SCTLR_EL12
 2:  msr     cnthctl_el2, x2
     msr     cntvoff_el2, xzr
+    // Let EL1 use the GIC system registers where the CPU has them.
+    mrs     x2, id_aa64pfr0_el1
+    ubfx    x2, x2, #24, #4
+    cbz     x2, 3f
+    mrs     x2, S3_4_C12_C9_5   // ICC_SRE_EL2
+    orr     x2, x2, #1          // SRE
+    orr     x2, x2, #8          // Enable
+    msr     S3_4_C12_C9_5, x2
+    isb
+    mrs     x2, S3_4_C12_C9_5
+    tbz     x2, #0, 3f
+    msr     S3_4_C12_C11_0, xzr // ICH_HCR_EL2
+3:
     adr     x2, el1
     msr     elr_el2, x2
     mov     x2, #0x3c5      // masked EL1h
@@ -150,15 +163,16 @@ relocate:
 .section .text.vectors, "ax"
 .balign 2048
 vectors:
-.rept 16
+.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
     .balign 128
+    sub     sp, sp, #176
+    stp     x0, x1, [sp, #0]
+    mov     x0, #\n
     b       exception
 .endr
 .balign 128
 exception:
     // Rust preserves x19-x29. The soft-float target never touches SIMD.
-    sub     sp, sp, #176
-    stp     x0, x1, [sp, #0]
     stp     x2, x3, [sp, #16]
     stp     x4, x5, [sp, #32]
     stp     x6, x7, [sp, #48]
@@ -168,12 +182,12 @@ exception:
     stp     x14, x15, [sp, #112]
     stp     x16, x17, [sp, #128]
     stp     x18, x30, [sp, #144]
-    mrs     x0, esr_el1
-    mrs     x1, elr_el1
-    mrs     x2, far_el1
-    mrs     x3, spsr_el1
-    stp     x1, x3, [sp, #160]
-    mov     x4, sp
+    mrs     x1, esr_el1
+    mrs     x2, elr_el1
+    mrs     x3, far_el1
+    mrs     x4, spsr_el1
+    stp     x2, x4, [sp, #160]
+    mov     x5, sp
     bl      arm_exception
     ldp     x1, x3, [sp, #160]
     msr     elr_el1, x1

@@ -3,8 +3,9 @@
 The first target is QEMU's [Arm virt board](https://www.qemu.org/docs/master/system/arm/virt.html).
 It boots the NeoOS kernel, mounts a read-only SFS volume and enters a static
 [PID 1](../userspace/arm-init/main.rs) at EL0. The prompt runs a few built-in
-commands. There is one CPU and one address space for user code. Interrupts
-stay masked and both UART and disk I/O use polling. Scheduling, full Linux
+commands. There is one CPU and one address space for user code. A 100 Hz
+timer is the only interrupt source, and both UART and disk I/O use polling.
+Scheduling, full Linux
 compatibility, the x86 login environment, APFS and networking remain future work.
 
 ## Build and run
@@ -52,7 +53,8 @@ cargo kdebug --platform aarch64 --release --disk smoke.raw
 ```
 
 The test checks PID 1, console input, a second read of `/motd`, a clock
-sample, invalid syscall buffers, an unknown syscall and clean shutdown.
+sample, invalid syscall buffers, an unknown syscall, `nanosleep`, timer
+interrupts during user code and clean shutdown.
 It fails after 90 seconds if the emulator hangs.
 
 The page table builder also has host tests, including RAM above 1 TiB.
@@ -106,8 +108,15 @@ while a guest is running. The x86 disk and firmware are separate.
    16 KiB pages and rejects writable executable segments.
 4. ERET starts PID 1. SVC dispatches a small subset of AArch64 Linux
    calls for serial I/O, one read-only file at a time, monotonic time,
-   getpid and exit. The kernel checks the entire user range and write
+   `nanosleep`, getpid and exit. The kernel checks the entire user range and write
    permissions before copying data. Exiting PID 1 powers off the VM.
+
+Interrupts are enabled in EL0 and while the kernel idles, and masked during
+the rest of a syscall. The [dispatcher](../kernel/src/arch/aarch64/irq.rs)
+talks to a `Controller` trait with an enable, claim and complete operation.
+The [GICv3 driver](../kernel/src/platform/gic.rs) implements it for the virt
+board. An Apple AIC driver can implement the same trait, including for the
+timers that Apple cores deliver as FIQs.
 
 ## Apple Silicon
 
@@ -138,5 +147,6 @@ keeps the loader's value and selects the matching system register layout
 before it drops to EL1.
 
 The code contains no M5 Pro register addresses. M5 Pro hardware has not
-been tested. Page granule and memory reservations, interrupt controller,
-storage and a path to EL0 still need hardware validation and implementation.
+been tested. The interrupt controller, timer, storage and a path to EL0 are
+still missing there. The page tables and memory reservations need validation
+on hardware.

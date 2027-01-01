@@ -1,6 +1,6 @@
 //! Early single-process execution. Only a statically linked ELF and a small
 //! subset of the AArch64 Linux syscall ABI are available at this stage.
-use super::{mm, print, uptime};
+use super::{irq, mm, print, timer, uptime};
 use crate::{
     elf_headers::{read_exact, read_headers},
     error::{fserror_to_kerror, Errno, KResult},
@@ -133,6 +133,23 @@ pub fn syscall(regs: &[usize; 20]) -> KResult<usize> {
         93 | 94 => {
             print(format_args!("init exited with status {a}\n"));
             platform::poweroff()
+        }
+        101 => {
+            // nanosleep(request, remaining). Nothing can interrupt it yet.
+            let ptr = mm::buffer(a, 16, false)?;
+            let [secs, nanos] = unsafe { ptr.cast::<[u64; 2]>().read_unaligned() };
+            if secs > i64::MAX as u64 || nanos >= 1_000_000_000 {
+                return Err(Errno::EINVAL);
+            }
+            let (now, hz) = (timer::counter(), timer::frequency());
+            let end = (nanos * hz)
+                .div_ceil(1_000_000_000)
+                .saturating_add(secs.saturating_mul(hz))
+                .saturating_add(now);
+            while timer::counter() < end {
+                irq::wait();
+            }
+            Ok(0)
         }
         113 if a == 1 => {
             let (secs, nanos) = uptime();

@@ -251,6 +251,9 @@ impl Options {
             || !text.contains("cat FILE")
             || text.matches("Welcome to NeoOS on AArch64!").count() != 2
             || !text.contains("EL0 syscall checks passed")
+            || !text.contains("EL0 timer checks passed")
+            || !text.contains(" timer ticks, ")
+            || text.contains(", 0 from EL0")
             || !text.lines().any(|line| {
                 line.strip_suffix(" s")
                     .is_some_and(|s| s.parse::<f64>().is_ok())

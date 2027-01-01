@@ -66,6 +66,38 @@ fn cat(path: &[u8]) {
     }
 }
 
+/// Monotonic time in nanoseconds.
+fn now() -> u64 {
+    let mut ts = [0u64; 2];
+    assert_eq!(unsafe { syscall(113, 1, ts.as_mut_ptr() as usize, 0) }, 0);
+    ts[0] * 1_000_000_000 + ts[1]
+}
+
+/// Sleep in the kernel, then spin here long enough to be interrupted. Ticks
+/// must not disturb any register of the loop.
+fn check_timer() {
+    const SPAN: u64 = 50_000_000;
+    let start = now();
+    let request = [0, SPAN];
+    unsafe {
+        assert_eq!(syscall(101, request.as_ptr() as usize, 0, 0), 0);
+        let bad = [0, 1_000_000_000u64];
+        assert_eq!(syscall(101, bad.as_ptr() as usize, 0, 0), -22);
+        assert_eq!(syscall(101, 0, 0, 0), -14);
+    }
+    let middle = now();
+    assert!(middle - start >= SPAN);
+    while now() - middle < SPAN {
+        let left: u64;
+        let sum: u64;
+        unsafe {
+            asm!("2:", "add {sum}, {sum}, {n}", "subs {n}, {n}, #1", "b.ne 2b",
+                n = inout(reg) 100_000u64 => left, sum = inout(reg) 0u64 => sum);
+        }
+        assert!(left == 0 && sum == 5_000_050_000);
+    }
+}
+
 fn run(line: &[u8]) {
     match line {
         b"" => {}
@@ -84,11 +116,12 @@ fn run(line: &[u8]) {
                 assert_eq!(syscall(usize::MAX, 0, 0, 0), -38);
             }
             output(b"EL0 syscall checks passed\n");
+            check_timer();
+            output(b"EL0 timer checks passed\n");
         }
         b"uptime" => {
-            let mut ts = [0u64; 2];
-            assert_eq!(unsafe { syscall(113, 1, ts.as_mut_ptr() as usize, 0) }, 0);
-            let _ = writeln!(Console, "{}.{:03} s", ts[0], ts[1] / 1_000_000);
+            let millis = now() / 1_000_000;
+            let _ = writeln!(Console, "{}.{:03} s", millis / 1000, millis % 1000);
         }
         _ if line.starts_with(b"cat ") => cat(&line[4..]),
         _ if line.starts_with(b"echo ") => {

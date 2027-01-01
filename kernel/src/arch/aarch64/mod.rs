@@ -37,11 +37,7 @@ pub(crate) fn halt() -> ! {
 }
 
 pub(crate) fn uptime() -> (u64, u64) {
-    let (count, hz): (u64, u64);
-    unsafe {
-        asm!("isb", "mrs {0}, cntvct_el0", "mrs {1}, cntfrq_el0",
-             out(reg) count, out(reg) hz, options(nomem, nostack));
-    }
+    let (count, hz) = (timer::counter(), timer::frequency());
     (count / hz, count % hz * 1_000_000_000 / hz)
 }
 
@@ -79,18 +75,25 @@ unsafe extern "C" fn arm_start(dtb: usize, initial_el: usize, tables: usize) -> 
 
 #[no_mangle]
 unsafe extern "C" fn arm_exception(
+    vector: usize,
     esr: u64,
     pc: u64,
     far: u64,
     status: u64,
     regs: &mut [usize; 20],
 ) {
-    #[cfg(not(feature = "apple"))]
-    if esr >> 26 == 0x15 && status & 0xf == 0 {
-        regs[0] = init::syscall(regs).unwrap_or_else(|e| (-(e as isize)) as usize);
-        return;
+    // Entries 4 to 7 come from EL1 and 8 to 11 from 64-bit EL0. ESR_EL1 is
+    // only current for synchronous exceptions.
+    let from_user = vector / 4 == 2;
+    match (vector / 4, vector % 4) {
+        #[cfg(not(feature = "apple"))]
+        (2, 0) if esr >> 26 == 0x15 => {
+            regs[0] = init::syscall(regs).unwrap_or_else(|e| (-(e as isize)) as usize);
+        }
+        (1 | 2, 1) => irq::dispatch(irq::Line::Irq, from_user),
+        (1 | 2, 2) => irq::dispatch(irq::Line::Fiq, from_user),
+        _ => panic!("exception {vector} ESR={esr:#x} PC={pc:#x} FAR={far:#x} SPSR={status:#x}"),
     }
-    panic!("exception ESR={esr:#x} PC={pc:#x} FAR={far:#x} SPSR={status:#x}");
 }
 
 #[panic_handler]
@@ -101,5 +104,8 @@ fn panic(info: &PanicInfo) -> ! {
 
 #[cfg(not(feature = "apple"))]
 pub(crate) mod init;
+pub(crate) mod irq;
 pub(crate) mod mm;
+pub(crate) mod mmio;
 mod table;
+pub(crate) mod timer;

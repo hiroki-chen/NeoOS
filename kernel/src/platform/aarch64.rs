@@ -1,5 +1,6 @@
 //! QEMU virt, one CPU, coherent VirtIO-MMIO, no IOMMU.
-use crate::arch::{halt, init, mm, print};
+use super::gic;
+use crate::arch::{halt, init, irq, mm, mmio, print, timer};
 use crate::sfs::SimpleFileSystem;
 use alloc::{
     alloc::{alloc_zeroed, dealloc, Layout},
@@ -46,18 +47,18 @@ pub fn init_console(tree: &Fdt) {
         (0x2c, 0x60),
         (0x30, 0x301),
     ] {
-        unsafe { ((base + offset) as *mut u32).write_volatile(value) }
+        unsafe { mmio::write(base + offset, value) }
     }
     UART.store(base, Ordering::Relaxed);
 }
 
-fn uart(offset: usize) -> *mut u32 {
-    (UART.load(Ordering::Relaxed) + offset) as *mut u32
+fn uart(offset: usize) -> usize {
+    UART.load(Ordering::Relaxed) + offset
 }
 
-// PL011 UARTFR.TXFF and .RXFE. The boot console is polled throughout.
+// PL011 UARTFR.TXFF and .RXFE. The boot console has no interrupts.
 fn flags() -> u32 {
-    unsafe { uart(0x18).read_volatile() }
+    unsafe { mmio::read(uart(0x18)) }
 }
 
 pub fn put(byte: u8) {
@@ -67,18 +68,22 @@ pub fn put(byte: u8) {
     while flags() & (1 << 5) != 0 {
         core::hint::spin_loop();
     }
-    unsafe { uart(0).write_volatile(byte as u32) }
+    unsafe { mmio::write(uart(0), byte as u32) }
 }
 
+/// Check for input on every timer tick and idle in between.
 pub fn get() -> u8 {
     while flags() & (1 << 4) != 0 {
-        core::hint::spin_loop();
+        irq::wait();
     }
-    unsafe { uart(0).read_volatile() as u8 }
+    unsafe { mmio::read(uart(0)) as u8 }
 }
 
 pub fn poweroff() -> ! {
-    print(format_args!("NeoOS: poweroff\n"));
+    let (all, user) = timer::ticks();
+    print(format_args!(
+        "NeoOS: {all} timer ticks, {user} from EL0\nNeoOS: poweroff\n"
+    ));
     unsafe {
         if SMC.load(Ordering::Relaxed) {
             asm!("smc #0", in("x0") 0x84000008u64, clobber_abi("C"));
@@ -194,6 +199,7 @@ pub fn boot(tree: &Fdt) -> ! {
         .find_node("/psci")
         .and_then(|n| n.property("method")?.as_str());
     SMC.store(method == Some("smc"), Ordering::Relaxed);
+    irq::init(gic::probe(tree).expect("missing GICv3"));
     let fs = SimpleFileSystem::open(Arc::new(disk(tree))).expect("mount SFS");
     print(format_args!(
         "NeoOS: SFS mounted read-only, starting /init\n"

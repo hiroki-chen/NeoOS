@@ -285,7 +285,7 @@ pub unsafe fn enter(entry: usize) -> ! {
         asm!("dc cvau, {}", in(reg) addr);
     }
     asm!("dsb ish", "ic iallu", "dsb ish", "isb",
-        "msr sp_el0, {sp}", "msr elr_el1, {entry}", "mov x0, #0x3c0", "msr spsr_el1, x0",
+        "msr sp_el0, {sp}", "msr elr_el1, {entry}", "mov x0, #0x300", "msr spsr_el1, x0", // IRQ and FIQ enabled
         // No kernel pointers or uninitialized register contents in PID 1.
         ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
         "mov x\\n, xzr", ".endr", "eret", sp = in(reg) USER_END, entry = in(reg) entry, options(noreturn));
