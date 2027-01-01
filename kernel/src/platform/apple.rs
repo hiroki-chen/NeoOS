@@ -1,9 +1,7 @@
 //! Firmware-assisted bring-up. Expects a Linux FDT prepared by the loader.
 //! Output goes to the boot framebuffer and, when /chosen/stdout-path names
-//! one, an already configured debug UART. Registers and pixels are accessed
-//! at their physical addresses with the MMU off, so RAM behaves as device
-//! memory. Use aligned plain accesses only and no atomic read-modify-write.
-use crate::arch::{halt, print};
+//! one, an already configured debug UART.
+use crate::arch::{halt, mm, print};
 use core::{
     arch::asm,
     ptr::addr_of_mut,
@@ -16,8 +14,6 @@ pub const NAME: &str = "Apple Silicon";
 static UART: AtomicUsize = AtomicUsize::new(0);
 // Only the boot CPU runs and interrupts stay masked.
 static mut SCREEN: Option<Screen> = None;
-
-pub unsafe fn early_init(_dtb: usize) {}
 
 /// Text on a 32-bit linear framebuffer. All ones is white and zero is black
 /// in both pixel formats, so they need no separate conversion.
@@ -46,8 +42,9 @@ impl Screen {
             return None;
         }
         let region = node.reg()?.next()?;
-        let screen = Self {
-            base: region.starting_address as usize,
+        let addr = region.starting_address as usize;
+        let mut screen = Self {
+            base: 0,
             width: number("width")?,
             height: number("height")?,
             stride: number("stride")?,
@@ -56,14 +53,18 @@ impl Screen {
             column: 0,
             row: 0,
         };
-        let valid = screen.base != 0
-            && screen.base % 4 == 0
+        let valid = addr != 0
+            && addr % 4 == 0
             && screen.stride % 4 == 0
             && screen.width.checked_mul(4)? <= screen.stride
             && screen.stride.checked_mul(screen.height)? <= region.size?
             && screen.columns() != 0
             && screen.rows() > 1;
-        valid.then_some(screen)
+        if !valid {
+            return None;
+        }
+        screen.base = mm::map_framebuffer(addr, region.size?)?;
+        Some(screen)
     }
 
     fn columns(&self) -> usize {
@@ -132,7 +133,10 @@ fn find_uart(tree: &Fdt) -> Option<usize> {
     }
     let region = node.reg()?.next()?;
     let base = region.starting_address as usize;
-    (base != 0 && base % 4 == 0 && region.size? >= 0x24).then_some(base)
+    if base == 0 || base % 4 != 0 || region.size? < 0x24 {
+        return None;
+    }
+    mm::map_device(base, region.size?)
 }
 
 /// Either console is enough. A missing one must not hide the other.
@@ -171,7 +175,6 @@ pub fn boot(tree: &Fdt) -> ! {
         asm!("mrs {}, midr_el1", "mrs {}, id_aa64mmfr0_el1",
              out(reg) midr, out(reg) mmfr0, options(nomem, nostack));
     }
-    // The later page table and interrupt work depends on these values.
     print(format_args!(
         "{}\nMIDR_EL1 {midr:#x}, ID_AA64MMFR0_EL1 {mmfr0:#x}\nApple early console ready\n",
         tree.root().model()

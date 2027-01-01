@@ -1,4 +1,7 @@
 // arm64 Image header. The bootloader supplies the physical FDT pointer in x0.
+.equ OFFSET, 0xffff800000000000     // mm::OFFSET
+.equ TCR0, 17 | 1 << 8 | 1 << 10 | 3 << 12 | 2 << 14
+.equ TCR1, 17 << 16 | 1 << 24 | 1 << 26 | 3 << 28 | 1 << 30
 .section .text.boot, "ax"
 .global _start
 _start:
@@ -44,9 +47,62 @@ boot:
 
 el1:
     msr     spsel, #1
+    lsr     x20, x1, #2     // initial exception level
+    mov     x19, x0         // physical FDT address
     adrp    x2, __stack_top
-    add     x2, x2, :lo12:__stack_top
     mov     sp, x2
+    adrp    x2, vectors
+    add     x2, x2, :lo12:vectors
+    msr     vbar_el1, x2
+    isb
+    mov     x29, xzr
+
+    // The image runs at its physical address until the MMU is on. Rust code
+    // needs relocated pointers even for that first step.
+    adrp    x6, _start
+    tst     x6, #0x3fff     // sections are mapped in 16 KiB pages
+    b.ne    park
+    mov     x4, x6
+    bl      relocate
+    mov     x0, x19
+    bl      arm_early       // build the page tables
+    cbz     x0, park
+    mov     x21, x0
+
+    // MAIR: write-back, Device-nGnRnE and uncached normal memory.
+    // TCR: 47-bit halves, 16 KiB pages, WBWA inner shareable walks. Without
+    // FEAT_LPA2 this granule is limited to 48-bit physical addresses.
+    ldr     x2, =0x4400ff
+    msr     mair_el1, x2
+    mrs     x3, id_aa64mmfr0_el1
+    and     x3, x3, #15
+    mov     x2, #5
+    cmp     x3, x2
+    csel    x3, x3, x2, lo
+    ldr     x2, =(TCR0 | TCR1)
+    orr     x2, x2, x3, lsl #32
+    msr     tcr_el1, x2
+    // Both halves start from the same tables. The low 47 bits of a direct
+    // map address are the physical address, so TTBR0 is an identity map.
+    adrp    x3, __page_tables
+    msr     ttbr0_el1, x3
+    msr     ttbr1_el1, x3
+    isb
+    tlbi    vmalle1
+    ic      iallu
+    dsb     nsh
+    isb
+    mrs     x2, sctlr_el1
+    mov     x3, #0x1005     // I, C and M
+    orr     x2, x2, x3
+    msr     sctlr_el1, x2
+    isb
+
+    // Point everything at the direct map, then continue there.
+    mov     x5, #OFFSET
+    adrp    x6, _start
+    add     x4, x6, x5
+    bl      relocate
     adrp    x2, __bss_start
     add     x2, x2, :lo12:__bss_start
     adrp    x3, __bss_end
@@ -55,32 +111,41 @@ el1:
     b.hs    2f
     stp     xzr, xzr, [x2], #16
     b       1b
-
-    // Apply relative pointers in this static PIE before calling Rust.
-2:  adr     x4, _start
-    adrp    x2, __rela_start
-    add     x2, x2, :lo12:__rela_start
-    adrp    x3, __rela_end
-    add     x3, x3, :lo12:__rela_end
-3:  cmp     x2, x3
-    b.hs    4f
-    ldp     x5, x6, [x2], #16
-    cmp     x6, #1027       // R_AARCH64_RELATIVE
-    b.ne    park
-    ldr     x7, [x2], #8
-    add     x7, x7, x4
-    str     x7, [x4, x5]
-    b       3b
-
-4:  adr     x2, vectors
+2:  adr     x2, 3f
+    add     x2, x2, x5
+    br      x2
+3:  adrp    x2, vectors
+    add     x2, x2, :lo12:vectors
     msr     vbar_el1, x2
     isb
+    adrp    x2, __stack_top
+    mov     sp, x2
     mov     x29, xzr
-    lsr     x1, x1, #2
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x21
     bl      arm_start
 park:
     wfe
     b       park
+
+// Apply the relative relocations of this static PIE to the image at x6 as
+// if it had been loaded at x4. The addends make this repeatable.
+relocate:
+    adrp    x2, __rela_start
+    add     x2, x2, :lo12:__rela_start
+    adrp    x3, __rela_end
+    add     x3, x3, :lo12:__rela_end
+1:  cmp     x2, x3
+    b.hs    2f
+    ldp     x7, x8, [x2], #16
+    cmp     x8, #1027       // R_AARCH64_RELATIVE
+    b.ne    park
+    ldr     x8, [x2], #8
+    add     x8, x8, x4
+    str     x8, [x6, x7]
+    b       1b
+2:  ret
 
 .section .text.vectors, "ax"
 .balign 2048

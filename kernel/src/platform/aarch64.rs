@@ -8,7 +8,7 @@ use alloc::{
 use core::{
     arch::asm,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use fdt::Fdt;
 use rcore_fs::{
@@ -23,52 +23,58 @@ use virtio_drivers::{
 };
 
 pub const NAME: &str = "aarch64 (QEMU virt)";
-const RAM: usize = 0x4000_0000;
-const UART: usize = 0x0900_0000;
-const VIRTIO: usize = 0x0a00_0000;
+// Kernel address of the PL011, or zero before init_console().
+static UART: AtomicUsize = AtomicUsize::new(0);
 static SMC: AtomicBool = AtomicBool::new(false);
 
-pub unsafe fn early_init(dtb: usize) {
-    if !(RAM..=RAM + (1 << 30) - (2 << 20)).contains(&dtb) {
-        halt()
-    }
-    mm::enable(&[UART, VIRTIO], dtb);
-    // PL011, 24 MHz, 115200 8N1, polling. Keep FIFO mode at its reset
-    // value so switching modes cannot discard a byte queued during boot.
-    let write = |offset, value| ((UART + offset) as *mut u32).write_volatile(value);
-    write(0x30, 0);
-    write(0x38, 0);
-    write(0x44, 0x7ff);
-    write(0x24, 13);
-    write(0x28, 1);
-    write(0x2c, 0x60);
-    write(0x30, 0x301);
-}
-
 pub fn init_console(tree: &Fdt) {
-    let uart = tree
+    let region = tree
         .find_compatible(&["arm,pl011"])
         .and_then(|n| n.reg()?.next());
-    assert_eq!(uart.map(|r| r.starting_address as usize), Some(UART));
+    let Some(base) = region.and_then(|r| mm::map_device(r.starting_address as usize, r.size?))
+    else {
+        halt()
+    };
+    // PL011, 24 MHz, 115200 8N1, polling. Keep FIFO mode at its reset
+    // value so switching modes cannot discard a byte queued during boot.
+    for (offset, value) in [
+        (0x30, 0),
+        (0x38, 0),
+        (0x44, 0x7ff),
+        (0x24, 13),
+        (0x28, 1),
+        (0x2c, 0x60),
+        (0x30, 0x301),
+    ] {
+        unsafe { ((base + offset) as *mut u32).write_volatile(value) }
+    }
+    UART.store(base, Ordering::Relaxed);
+}
+
+fn uart(offset: usize) -> *mut u32 {
+    (UART.load(Ordering::Relaxed) + offset) as *mut u32
 }
 
 // PL011 UARTFR.TXFF and .RXFE. The boot console is polled throughout.
 fn flags() -> u32 {
-    unsafe { ((UART + 0x18) as *const u32).read_volatile() }
+    unsafe { uart(0x18).read_volatile() }
 }
 
 pub fn put(byte: u8) {
+    if UART.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     while flags() & (1 << 5) != 0 {
         core::hint::spin_loop();
     }
-    unsafe { (UART as *mut u32).write_volatile(byte as u32) }
+    unsafe { uart(0).write_volatile(byte as u32) }
 }
 
 pub fn get() -> u8 {
     while flags() & (1 << 4) != 0 {
         core::hint::spin_loop();
     }
-    unsafe { (UART as *const u32).read_volatile() as u8 }
+    unsafe { uart(0).read_volatile() as u8 }
 }
 
 pub fn poweroff() -> ! {
@@ -89,13 +95,13 @@ fn layout(pages: usize) -> Layout {
     Layout::from_size_align(pages.checked_mul(PAGE_SIZE).unwrap(), PAGE_SIZE).unwrap()
 }
 
-// SAFETY: Every queue, request and bounce buffer lives in identity-mapped
-// cache-coherent kernel memory. No user VA is submitted to the device.
+// SAFETY: Every queue, request and bounce buffer lives in the cache-coherent
+// direct map. No user VA is submitted to the device.
 unsafe impl Hal for Dma {
     fn dma_alloc(pages: usize, _: BufferDirection) -> (PhysAddr, NonNull<u8>) {
         let ptr = unsafe { alloc_zeroed(layout(pages)) };
         (
-            ptr as usize,
+            mm::virt_to_phys(ptr as usize),
             NonNull::new(ptr).expect("DMA allocation failed"),
         )
     }
@@ -110,7 +116,7 @@ unsafe impl Hal for Dma {
     }
 
     unsafe fn share(buf: NonNull<[u8]>, _: BufferDirection) -> PhysAddr {
-        buf.as_ptr() as *mut u8 as usize
+        mm::virt_to_phys(buf.as_ptr() as *mut u8 as usize)
     }
 
     unsafe fn unshare(_: PhysAddr, _: NonNull<[u8]>, _: BufferDirection) {}
@@ -162,10 +168,10 @@ fn disk(tree: &Fdt) -> Disk {
             .expect("missing virtio reg");
         let addr = reg.starting_address as usize;
         let size = reg.size.unwrap();
-        assert!(
-            addr >= VIRTIO && addr % 4 == 0 && size <= 0x200 && addr <= VIRTIO + 0x20_0000 - size
-        );
-        let header = NonNull::new(addr as *mut _).unwrap();
+        assert!(addr % 4 == 0);
+        // Several register banks share a page.
+        let base = mm::map_device(addr, size).expect("cannot map virtio registers");
+        let header = NonNull::new(base as *mut _).unwrap();
         // Each register bank is owned exclusively by this probe.
         let Ok(transport) = (unsafe { MmioTransport::new(header, size) }) else {
             continue;

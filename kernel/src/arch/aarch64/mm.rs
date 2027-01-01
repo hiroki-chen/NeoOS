@@ -1,103 +1,227 @@
-//! EL1 identity map and one isolated 2 MiB EL0 address space. Apple IOMMUs
-//! use 16 KiB pages, so the CPU does too. A 47-bit TTBR0 walk starts at
-//! level 1. TTBR1 walks are disabled.
-use super::halt;
+//! Kernel and user address spaces. TTBR1 holds a direct map: physical address
+//! P appears at OFFSET + P, including the kernel image itself. Only RAM listed
+//! in the device tree and requested device registers are mapped. TTBR0 holds
+//! one isolated 2 MiB EL0 window.
+use super::{
+    print,
+    table::{self, Existing, Pool},
+};
 use crate::error::{Errno, KResult};
-use core::{arch::asm, ptr::addr_of_mut};
+use alloc::vec::Vec;
+use core::{arch::asm, ops::Range, ptr::addr_of_mut, slice};
+use fdt::Fdt;
+use spin::Mutex;
+use table::{memory_type, AF, INNER, PXN, RO, USER, UXN};
 
-pub const PAGE: usize = 16384;
-const ENTRIES: usize = PAGE / 8;
-const BLOCK: usize = ENTRIES * PAGE;
+pub use table::PAGE;
+/// Start of the TTBR1 range with 47-bit addresses. Keep in sync with boot.S.
+pub const OFFSET: usize = 0xffff_8000_0000_0000;
 const USER_SIZE: usize = 2 << 20;
 pub const USER_BASE: usize = 2 << 20;
 pub const USER_END: usize = USER_BASE + USER_SIZE;
 pub const STACK: usize = USER_END - (128 << 10);
+const MAX_DTB: usize = 2 << 20;
 
-const VALID: usize = 1;
-const TABLE: usize = 3;
-const NORMAL: usize = (1 << 10) | (3 << 8); // AF, inner shareable, MAIR[0]
-const USER: usize = 1 << 6;
-const RO: usize = 1 << 7;
-const PXN: usize = 1 << 53;
-const UXN: usize = 1 << 54;
-
-#[repr(align(16384))]
-#[derive(Clone, Copy)]
-struct Table([usize; ENTRIES]);
-
-impl Table {
-    const EMPTY: Self = Self([0; ENTRIES]);
-
-    fn descriptor(&self) -> usize {
-        self as *const _ as usize | TABLE
-    }
-}
-
-static mut ROOT: Table = Table::EMPTY;
-// Level 2 covers the devices and RAM below 64 GiB in 32 MiB blocks.
-static mut LOW: Table = Table::EMPTY;
-static mut IMAGE: [Table; 2] = [Table::EMPTY; 2];
-static mut USER_TABLE: Table = Table::EMPTY;
+// Indices into MAIR_EL1, which boot.S programs.
+const NORMAL: usize = AF | INNER;
+const DEVICE: usize = AF | memory_type(1) | PXN | UXN; // nGnRnE
+const UNCACHED: usize = AF | INNER | memory_type(2) | PXN | UXN;
+const DATA: usize = NORMAL | PXN | UXN;
 
 extern "C" {
     static _start: u8;
+    static __text_end: u8;
     static __rw_start: u8;
     static __image_end: u8;
+    static __page_tables: u8;
+    static __page_tables_end: u8;
     static mut __user_pages: [u8; USER_SIZE];
 }
 
-/// Run once on the bootstrap core, before any heap allocation or DMA.
-pub unsafe fn enable(devices: &[usize], dtb: usize) {
+struct Spaces {
+    pool: Pool,
+    kernel: usize,
+    user: usize,
+}
+
+static SPACES: Mutex<Spaces> = Mutex::new(Spaces {
+    pool: Pool::new(0, 0, 0),
+    kernel: 0,
+    user: 0,
+});
+
+pub fn phys_to_virt(addr: usize) -> usize {
+    assert!(addr < table::LIMIT);
+    addr + OFFSET
+}
+
+/// Only valid for addresses in the direct map.
+pub fn virt_to_phys(addr: usize) -> usize {
+    addr.checked_sub(OFFSET).expect("not a kernel address")
+}
+
+fn pages(start: usize, len: usize) -> Option<Range<usize>> {
+    Some(start / PAGE * PAGE..start.checked_add(len)?.checked_next_multiple_of(PAGE)?)
+}
+
+/// Validate the device tree header and return the size of the blob.
+unsafe fn dtb_size(dtb: *const u32) -> Option<usize> {
+    if dtb.is_null() || !(dtb as usize).is_multiple_of(8) || u32::from_be(dtb.read()) != 0xd00dfeed
+    {
+        return None;
+    }
+    let size = u32::from_be(dtb.add(1).read()) as usize;
+    (40..=MAX_DTB).contains(&size).then_some(size)
+}
+
+pub unsafe fn device_tree(dtb: usize) -> &'static [u8] {
+    let ptr = phys_to_virt(dtb) as *const u32;
+    slice::from_raw_parts(ptr.cast(), dtb_size(ptr).expect("invalid FDT"))
+}
+
+/// Build the kernel tables at physical addresses with the MMU off. Returns
+/// the first unused table, or zero. There is no console to report errors yet.
+#[no_mangle]
+unsafe extern "C" fn arm_early(dtb: usize) -> usize {
+    build(dtb).unwrap_or(0)
+}
+
+unsafe fn build(dtb: usize) -> Option<usize> {
     let features: usize;
-    asm!("mrs {}, id_aa64mmfr0_el1", out(reg) features);
+    asm!("mrs {}, id_aa64mmfr0_el1", out(reg) features, options(nomem, nostack));
     // TGran16 is zero on cores without 16 KiB pages, such as Cortex-A72.
     if (features >> 20) & 15 == 0 {
-        halt()
+        return None;
     }
-    let root = &mut *addr_of_mut!(ROOT);
-    let low = &mut *addr_of_mut!(LOW);
-    let image = &mut *addr_of_mut!(IMAGE);
-    root.0[0] = low.descriptor();
-    for &device in devices {
-        // MAIR[1] is Device-nGnRnE. No user access to device registers.
-        low.0[device / BLOCK] = device | (1 << 10) | (1 << 2) | PXN | UXN | VALID;
+    let [start, text, rw, end, tables, tables_end] = [
+        &raw const _start,
+        &raw const __text_end,
+        &raw const __rw_start,
+        &raw const __image_end,
+        &raw const __page_tables,
+        &raw const __page_tables_end,
+    ]
+    .map(|p| p as usize);
+    let mut pool = Pool::new(tables, tables_end, 0);
+    let root = pool.allocate().ok()?;
+    debug_assert_eq!(root, tables);
+    for (range, attributes) in [
+        (start..text, NORMAL | RO | UXN),
+        (text..rw, DATA | RO),
+        (rw..end, DATA),
+    ] {
+        let Range { start, end } = range;
+        pool.map(
+            root,
+            start,
+            start,
+            end - start,
+            attributes,
+            Existing::Reject,
+        )
+        .ok()?;
     }
-    low.0[USER_BASE / BLOCK] = (*addr_of_mut!(USER_TABLE)).descriptor();
+    let blob = pages(dtb, dtb_size(dtb as *const u32)?)?;
+    pool.map(
+        root,
+        blob.start,
+        blob.start,
+        blob.len(),
+        DATA | RO,
+        Existing::Keep,
+    )
+    .ok()?;
+    // These writes bypassed the caches. Drop any lines loaded speculatively.
+    let ctr: usize;
+    asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
+    for line in (tables..pool.next()).step_by(4 << ((ctr >> 16) & 15)) {
+        asm!("dc ivac, {}", in(reg) line, options(nostack));
+    }
+    asm!("dsb sy", options(nostack));
+    Some(pool.next())
+}
 
-    let start = &raw const _start as usize;
-    let end = &raw const __image_end as usize;
-    let rw = &raw const __rw_start as usize;
-    for addr in (start..end).step_by(PAGE) {
-        let index = addr / BLOCK - start / BLOCK;
-        low.0[addr / BLOCK] = image[index].descriptor();
-        let perm = if addr < rw { RO } else { PXN };
-        image[index].0[addr / PAGE % ENTRIES] = addr | NORMAL | UXN | perm | TABLE;
-    }
-    // QEMU places its DTB in RAM, away from the Image. It can span two blocks.
-    let first = dtb / BLOCK;
-    for (i, slot) in low.0[first..=first + 1].iter_mut().enumerate() {
-        if *slot == 0 {
-            *slot = ((first + i) * BLOCK) | NORMAL | RO | PXN | UXN | VALID;
+/// Take over the tables built by arm_early() and replace the identity map in
+/// TTBR0 with an empty user address space.
+pub unsafe fn init(next: usize) {
+    let mut spaces = SPACES.lock();
+    let end = virt_to_phys(&raw const __page_tables_end as usize);
+    spaces.pool = Pool::new(next, end, OFFSET);
+    spaces.kernel = virt_to_phys(&raw const __page_tables as usize);
+    spaces.user = spaces.pool.allocate().expect("no page table memory");
+    asm!("dsb ishst", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb nsh", "isb",
+        in(reg) spaces.user, options(nostack));
+}
+
+/// Make new entries visible to the table walker. No TLB maintenance is needed
+/// because entries never change once they are valid.
+fn publish() {
+    unsafe { asm!("dsb ishst", "isb", options(nostack)) }
+}
+
+fn map_kernel(
+    range: Range<usize>,
+    attributes: usize,
+    existing: Existing,
+) -> Result<(), table::Error> {
+    let mut spaces = SPACES.lock();
+    let root = spaces.kernel;
+    // SAFETY: init() installed the root and the pool. The callers choose
+    // attributes that suit the physical range.
+    let result = unsafe {
+        spaces.pool.map(
+            root,
+            range.start,
+            range.start,
+            range.len(),
+            attributes,
+            existing,
+        )
+    };
+    publish();
+    result
+}
+
+/// Map device registers and return their kernel address.
+pub fn map_device(addr: usize, len: usize) -> Option<usize> {
+    map_kernel(pages(addr, len)?, DEVICE, Existing::Same).ok()?;
+    Some(phys_to_virt(addr))
+}
+
+/// Map a framebuffer so that writes can be merged but not cached. Refuse
+/// memory that is already mapped, because mixed attributes are not coherent.
+pub fn map_framebuffer(addr: usize, len: usize) -> Option<usize> {
+    map_kernel(pages(addr, len)?, UNCACHED, Existing::Reject).ok()?;
+    Some(phys_to_virt(addr))
+}
+
+/// Add all usable RAM to the direct map. Firmware can protect the ranges
+/// marked no-map, where even a speculative read is fatal.
+pub fn map_ram(tree: &Fdt) {
+    let mut holes: Vec<Range<usize>> = tree
+        .find_node("/reserved-memory")
+        .into_iter()
+        .flat_map(|node| node.children())
+        .filter(|node| node.property("no-map").is_some())
+        .filter_map(|node| node.reg())
+        .flatten()
+        .map(|r| pages(r.starting_address as usize, r.size.unwrap_or(0)).expect("bad no-map range"))
+        .collect();
+    holes.sort_by_key(|hole| hole.start);
+    for region in tree.memory().regions() {
+        let base = region.starting_address as usize;
+        let size = region.size.unwrap_or(0);
+        print(format_args!("RAM {base:#x} + {} MiB\n", size >> 20));
+        let end = base.checked_add(size).expect("bad RAM range") / PAGE * PAGE;
+        let mut start = base.next_multiple_of(PAGE);
+        for hole in holes.iter().chain([&(end..end)]) {
+            let stop = hole.start.min(end);
+            if start < stop {
+                map_kernel(start..stop, DATA, Existing::Keep).expect("cannot map RAM");
+            }
+            start = start.max(hole.end);
         }
     }
-
-    // 16 KiB pages, WBWA, inner shareable, EPD1. Without FEAT_LPA2 this
-    // granule is limited to 48-bit physical addresses.
-    let tcr = 17
-        | (1 << 8)
-        | (1 << 10)
-        | (3 << 12)
-        | (2 << 14)
-        | (1 << 23)
-        | (features & 15).min(5) << 32;
-    asm!(
-        "dsb sy", "msr mair_el1, {mair}", "msr tcr_el1, {tcr}",
-        "msr ttbr0_el1, {base}", "isb", "tlbi vmalle1", "dsb sy", "isb",
-        "mrs x9, sctlr_el1", "orr x9, x9, #1", "orr x9, x9, #4", "orr x9, x9, #0x1000",
-        "msr sctlr_el1, x9", "isb",
-        mair = in(reg) 0xffu64, tcr = in(reg) tcr, base = in(reg) root as *mut Table,
-        out("x9") _, options(nostack)
-    );
 }
 
 /// Reserve previously unused pages and return the kernel alias for loading.
@@ -107,23 +231,30 @@ pub unsafe fn map(start: usize, len: usize, write: bool, exec: bool) -> KResult<
     if start < USER_BASE || end > USER_END || len == 0 || write && exec {
         return Err(Errno::ENOEXEC);
     }
-    let pages = &mut *addr_of_mut!(USER_TABLE);
-    let base = addr_of_mut!(__user_pages) as usize;
-    let first = start / PAGE;
-    let slots = &mut pages.0[first..end.div_ceil(PAGE)];
-    if slots.iter().any(|&e| e != 0) {
-        return Err(Errno::ENOEXEC);
-    }
-    let mut perm = NORMAL | USER | PXN | TABLE;
+    let mut attributes = NORMAL | USER | PXN;
     if !write {
-        perm |= RO;
+        attributes |= RO;
     }
     if !exec {
-        perm |= UXN;
+        attributes |= UXN;
     }
-    for (i, slot) in slots.iter_mut().enumerate() {
-        *slot = (base + (first + i) * PAGE - USER_BASE) | perm;
-    }
+    let base = addr_of_mut!(__user_pages) as usize;
+    let range = pages(start, len).ok_or(Errno::ENOEXEC)?;
+    let backing = virt_to_phys(base) + range.start - USER_BASE;
+    let mut spaces = SPACES.lock();
+    let root = spaces.user;
+    spaces
+        .pool
+        .map(
+            root,
+            range.start,
+            backing,
+            range.len(),
+            attributes,
+            Existing::Reject,
+        )
+        .map_err(|_| Errno::ENOEXEC)?;
+    publish();
     Ok((base + start - USER_BASE) as *mut u8)
 }
 
@@ -134,10 +265,11 @@ pub fn buffer(start: usize, len: usize, write: bool) -> KResult<*mut u8> {
     if start < USER_BASE || end > USER_END {
         return Err(Errno::EFAULT);
     }
-    let pages = unsafe { &*core::ptr::addr_of!(USER_TABLE) };
-    for &entry in &pages.0[start / PAGE..end.div_ceil(PAGE)] {
-        if entry & USER == 0 || (write && entry & RO != 0) {
-            return Err(Errno::EFAULT);
+    let spaces = SPACES.lock();
+    for page in (start / PAGE * PAGE..end).step_by(PAGE) {
+        match unsafe { spaces.pool.translate(spaces.user, page) } {
+            Some((_, bits)) if bits & USER != 0 && !(write && bits & RO != 0) => (),
+            _ => return Err(Errno::EFAULT),
         }
     }
     Ok((addr_of_mut!(__user_pages) as usize + start - USER_BASE) as *mut u8)
@@ -152,7 +284,7 @@ pub unsafe fn enter(entry: usize) -> ! {
     for addr in (base..base + USER_SIZE).step_by(line) {
         asm!("dc cvau, {}", in(reg) addr);
     }
-    asm!("dsb ish", "ic iallu", "tlbi vmalle1", "dsb ish", "isb",
+    asm!("dsb ish", "ic iallu", "dsb ish", "isb",
         "msr sp_el0, {sp}", "msr elr_el1, {entry}", "mov x0, #0x3c0", "msr spsr_el1, x0",
         // No kernel pointers or uninitialized register contents in PID 1.
         ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",

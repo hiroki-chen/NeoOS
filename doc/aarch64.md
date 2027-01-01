@@ -55,6 +55,12 @@ The test checks PID 1, console input, a second read of `/motd`, a clock
 sample, invalid syscall buffers, an unknown syscall and clean shutdown.
 It fails after 90 seconds if the emulator hangs.
 
+The page table builder also has host tests, including RAM above 1 TiB.
+
+```sh
+rustc --edition=2021 --test tools/arm_tables.rs -o arm-tables && ./arm-tables
+```
+
 ### Output and disk lifetime
 
 `--work-dir DIR` sets the parent of the platform directories. The default
@@ -78,12 +84,20 @@ while a guest is running. The x86 disk and firmware are separate.
 1. Rust LLD produces a position-independent kernel. LLVM objcopy emits an
    uncompressed [arm64 Image](https://docs.kernel.org/arch/arm64/booting.html).
    QEMU loads it at RAM base + 0x80000 and passes the FDT address in x0.
-   [boot.S](../kernel/src/arch/aarch64/boot.S) accepts EL1 or EL2, selects
-   EL1h, clears BSS, applies relative relocations and installs VBAR_EL1.
-2. The [virt platform](../kernel/src/platform/aarch64.rs) maps the kernel,
-   device windows and FDT, starts PL011 and enables the heap. The FDT supplies
-   RAM information, the PSCI conduit and VirtIO-MMIO register banks. The
-   driver uses identity-mapped coherent DMA without an IOMMU.
+   [boot.S](../kernel/src/arch/aarch64/boot.S) accepts EL1 or EL2 and selects
+   EL1h. It applies the relocations for the load address, calls
+   [arm_early](../kernel/src/arch/aarch64/mm.rs) to build the page tables and
+   turns on the MMU. It then relocates the image a second time for its high
+   address, clears BSS and continues there.
+2. The kernel uses 16 KiB pages and 47-bit addresses. TTBR1 maps physical
+   address P at 0xffff800000000000 + P, including the image. Text is read-only
+   and executable, other pages are never executable. The FDT supplies the RAM
+   ranges, and `no-map` reservations stay unmapped. Nothing depends on the
+   physical address of RAM. TTBR0 only holds user mappings.
+   The [virt platform](../kernel/src/platform/aarch64.rs) takes the PL011, the
+   PSCI conduit and the VirtIO-MMIO register banks from the FDT as well and
+   maps their registers on demand. The driver uses coherent DMA to the direct
+   map without an IOMMU.
 3. NeoOS opens [SFS](../kernel/src/fs/sfs/mod.rs) and reads the ELF64
    headers through a [shared parser](../kernel/src/elf/headers.rs).
    The ARM loader accepts a static AArch64 executable with disjoint pages

@@ -46,25 +46,19 @@ pub(crate) fn uptime() -> (u64, u64) {
 }
 
 extern "C" {
+    static _start: u8;
     static __heap_start: u8;
     static __image_end: u8;
 }
 
 #[no_mangle]
-unsafe extern "C" fn arm_start(dtb: *const u8, initial_el: usize) -> ! {
-    platform::early_init(dtb as usize);
-    // Keep the MMU-off Apple path allocation-free.
-    #[cfg(not(feature = "apple"))]
-    {
-        let heap = &raw const __heap_start as usize;
-        HEAP.lock()
-            .init(heap, &raw const __image_end as usize - heap);
-    }
-    // The loader must provide a complete, stable, aligned DTB in RAM.
-    assert!(!dtb.is_null() && (dtb as usize).is_multiple_of(8));
-    let size = u32::from_be(dtb.cast::<u32>().add(1).read()) as usize;
-    assert!((40..=2 * 1024 * 1024).contains(&size));
-    let tree = Fdt::new(core::slice::from_raw_parts(dtb, size)).expect("invalid FDT");
+unsafe extern "C" fn arm_start(dtb: usize, initial_el: usize, tables: usize) -> ! {
+    mm::init(tables);
+    let heap = &raw const __heap_start as usize;
+    HEAP.lock()
+        .init(heap, &raw const __image_end as usize - heap);
+    // The loader must keep the DTB in RAM. arm_early() checked its header.
+    let tree = Fdt::new(mm::device_tree(dtb)).expect("invalid FDT");
     platform::init_console(&tree);
     print(format_args!(
         "{}\nNeoOS {} / {} / EL{} -> EL1\n",
@@ -73,13 +67,13 @@ unsafe extern "C" fn arm_start(dtb: *const u8, initial_el: usize) -> ! {
         platform::NAME,
         initial_el
     ));
-    for range in tree.memory().regions() {
-        print(format_args!(
-            "RAM {:#x} + {} MiB\n",
-            range.starting_address as usize,
-            range.size.unwrap_or(0) >> 20
-        ));
-    }
+    let image = &raw const _start as usize;
+    print(format_args!(
+        "Kernel at {image:#x}, physical {:#x}, {} KiB pages\n",
+        mm::virt_to_phys(image),
+        mm::PAGE >> 10
+    ));
+    mm::map_ram(&tree);
     platform::boot(&tree)
 }
 
@@ -107,5 +101,5 @@ fn panic(info: &PanicInfo) -> ! {
 
 #[cfg(not(feature = "apple"))]
 pub(crate) mod init;
-#[cfg(not(feature = "apple"))]
 pub(crate) mod mm;
+mod table;
