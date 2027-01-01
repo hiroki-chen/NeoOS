@@ -7,14 +7,22 @@ use super::{
 use crate::{
     arch::interrupt::timer::tick_microsecond,
     error::{Errno, KResult},
+    fs::epoll::EdgeSource,
     process::poller::Poller,
     sync::mutex::SpinLock as Mutex,
-    sys::{PollEvents, SocketOptions},
+    sys::{poll_mask, PollEvents, SocketOptions},
 };
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 use core::{
     any::Any,
     net::{Ipv4Addr, SocketAddr},
+    task::Waker,
     time::Duration,
 };
 
@@ -75,7 +83,9 @@ fn address(ep: IpEndpoint) -> SocketAddr {
     SocketAddr::from(([ip[0], ip[1], ip[2], ip[3]], ep.port))
 }
 
-fn listener(addr: SocketAddr, net: Network) -> KResult<Socket<'static>> {
+// Calls that already wait on other listeners of the backlog do not
+// register with a new one. Install the waker right away.
+fn listener(addr: SocketAddr, net: Network, waker: &Waker) -> KResult<Socket<'static>> {
     let mut s = socket(LISTEN_RX_BYTES)?;
     if net == Network::Loopback {
         s.set_ack_delay(None);
@@ -84,6 +94,7 @@ fn listener(addr: SocketAddr, net: Network) -> KResult<Socket<'static>> {
     s.set_timeout(Some(smoltcp::time::Duration::from_secs(
         HANDSHAKE_TIMEOUT.as_secs(),
     )));
+    s.register_recv_waker(waker);
     Ok(s)
 }
 
@@ -103,6 +114,8 @@ struct Inner {
     recv: Direction,
     send: Direction,
     phase: Phase,
+    // Completed connection attempts, including failed ones.
+    connects: u64,
     local: Option<SocketAddr>,
     peer: Option<SocketAddr>,
     owns_port: bool,
@@ -164,6 +177,7 @@ impl Inner {
                 self.local = s.local_endpoint().map(address);
                 self.peer = s.remote_endpoint().map(address);
                 self.phase = Phase::Connected(h);
+                self.connects += 1;
                 return Ok(h);
             }
             State::SynSent | State::SynReceived if tick_microsecond() < end => {
@@ -173,6 +187,7 @@ impl Inner {
             _ => Errno::ECONNREFUSED,
         };
         set.remove(h);
+        self.connects += 1;
         self.phase = Phase::Failed(err);
         self.error = Some(err);
         Err(err)
@@ -190,7 +205,10 @@ impl Inner {
                     s.set_timeout(None);
                     ready.get_or_insert(idx);
                 }
-                State::Closed => *s = listener(self.local.ok_or(Errno::EINVAL)?, h.net)?,
+                State::Closed => {
+                    let local = self.local.ok_or(Errno::EINVAL)?;
+                    *s = listener(local, h.net, &self.recv.waker)?;
+                }
                 _ => {}
             }
         }
@@ -222,6 +240,96 @@ impl Inner {
                 s.register_send_waker(send);
             }
         }
+    }
+
+    fn status(&mut self, set: &mut SocketSets) -> KResult<PollStatus> {
+        let mut status = PollStatus::default();
+        if matches!(self.phase, Phase::Listening(_)) {
+            status.read = self.ready(set)?.is_some();
+            return Ok(status);
+        }
+        match self.connected(set) {
+            Ok(h) => {
+                let s = set.get::<Socket>(h);
+                status.read = self.read_closed || s.can_recv() || !s.may_recv();
+                status.write = !self.write_closed && s.can_send();
+            }
+            Err(Errno::EAGAIN) => {}
+            Err(_) => {
+                status.error = self.error.is_some();
+                status.read = true;
+                status.write = true;
+            }
+        }
+        Ok(status)
+    }
+
+    fn read_shutdown(&self, set: &SocketSets) -> bool {
+        let Phase::Connected(h) = self.phase else {
+            return false;
+        };
+        self.read_closed
+            || matches!(
+                set.get::<Socket>(h).state(),
+                State::CloseWait
+                    | State::Closing
+                    | State::LastAck
+                    | State::TimeWait
+                    | State::Closed
+            )
+    }
+
+    fn hangup(&self, set: &SocketSets) -> bool {
+        match self.phase {
+            Phase::Connected(h) => {
+                let s = set.get::<Socket>(h);
+                !s.may_send() && !s.may_recv()
+            }
+            Phase::Failed(_) | Phase::New => true,
+            _ => false,
+        }
+    }
+}
+
+impl EdgeSource for Mutex<Inner> {
+    fn edge(&self, mask: u16) -> (u16, u64) {
+        let mut inner = self.lock();
+        let ns = inner.ns.clone();
+        let mut set = ns.sets().lock();
+        // This may replace closed listeners, or finish a connection.
+        let status = inner.status(&mut set);
+        let handles = match &inner.phase {
+            Phase::Listening(handles) => handles.as_slice(),
+            Phase::Connecting(h, _) | Phase::Connected(h) => core::slice::from_ref(h),
+            Phase::New | Phase::Failed(_) => &[],
+        };
+        for &h in handles {
+            set.get_mut::<Socket>(h)
+                .register_recv_waker(&inner.recv.waker);
+        }
+        let mut ready = match status {
+            Ok(status) => poll_mask(mask, status, inner.hangup(&set)),
+            Err(_) => PollEvents::ERR.bits(),
+        };
+        if mask & PollEvents::RDHUP.bits() != 0 && inner.read_shutdown(&set) {
+            ready |= PollEvents::RDHUP.bits();
+        }
+        let mut sequence = inner.connects;
+        if mask & PollEvents::IN.bits() != 0 {
+            sequence += inner.recv.events();
+        }
+        if mask & PollEvents::OUT.bits() != 0 {
+            let writable = ready & PollEvents::OUT.bits() != 0;
+            sequence += inner.send.freed(writable);
+        }
+        (ready, sequence)
+    }
+
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        let mut inner = self.lock();
+        let ns = inner.ns.clone();
+        let mut set = ns.sets().lock();
+        inner.subscribe(&mut set, events, poller);
     }
 }
 
@@ -296,11 +404,12 @@ impl TcpStream {
         let mut set = self.ns.sets().lock();
         let idx = inner.ready(&mut set)?.ok_or(Errno::EAGAIN)?;
         let local = inner.local.ok_or(Errno::EINVAL)?;
+        let inner = &mut *inner;
         let Phase::Listening(handles) = &mut inner.phase else {
             return Err(Errno::EINVAL);
         };
         let h = handles[idx];
-        handles[idx] = set.add(h.net, listener(local, h.net)?);
+        handles[idx] = set.add(h.net, listener(local, h.net, &inner.recv.waker)?);
         let s = set.get::<Socket>(h);
         let (local, peer) = (
             s.local_endpoint().map(address),
@@ -330,65 +439,19 @@ impl TcpStream {
 
 impl SocketTrait for TcpStream {
     fn poll(&self) -> KResult<PollStatus> {
-        let mut inner = self.inner.lock();
-        let mut set = self.ns.sets().lock();
-        let mut status = PollStatus {
-            read: false,
-            write: false,
-            error: false,
-        };
-        if matches!(inner.phase, Phase::Listening(_)) {
-            status.read = inner.ready(&mut set)?.is_some();
-        } else {
-            match inner.connected(&mut set) {
-                Ok(h) => {
-                    let s = set.get::<Socket>(h);
-                    status.read = inner.read_closed || s.can_recv() || !s.may_recv();
-                    status.write = !inner.write_closed && s.can_send();
-                }
-                Err(Errno::EAGAIN) => {}
-                Err(_) => {
-                    status.error = inner.error.is_some();
-                    status.read = true;
-                    status.write = true;
-                }
-            }
-        }
-        Ok(status)
+        self.inner.lock().status(&mut self.ns.sets().lock())
     }
 
     fn subscribe(&self, events: u16, poller: &Poller) {
-        let mut inner = self.inner.lock();
-        inner.subscribe(&mut self.ns.sets().lock(), events, poller);
+        self.inner.subscribe(events, poller);
     }
 
     fn read_shutdown(&self) -> bool {
-        let inner = self.inner.lock();
-        let Phase::Connected(h) = inner.phase else {
-            return false;
-        };
-        inner.read_closed
-            || matches!(
-                self.ns.sets().lock().get::<Socket>(h).state(),
-                State::CloseWait
-                    | State::Closing
-                    | State::LastAck
-                    | State::TimeWait
-                    | State::Closed
-            )
+        self.inner.lock().read_shutdown(&self.ns.sets().lock())
     }
 
     fn hangup(&self) -> bool {
-        let inner = self.inner.lock();
-        match inner.phase {
-            Phase::Connected(h) => {
-                let set = self.ns.sets().lock();
-                let s = set.get::<Socket>(h);
-                !s.may_send() && !s.may_recv()
-            }
-            Phase::Failed(_) | Phase::New => true,
-            _ => false,
-        }
+        self.inner.lock().hangup(&self.ns.sets().lock())
     }
 
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
@@ -428,6 +491,9 @@ impl SocketTrait for TcpStream {
             }
             if s.can_send() {
                 let n = s.send_slice(buf).map_err(|_| Errno::EPIPE)?;
+                if !s.can_send() {
+                    s.register_send_waker(inner.send.fill());
+                }
                 if n != 0 {
                     super::request_poll();
                 }
@@ -438,6 +504,7 @@ impl SocketTrait for TcpStream {
             // peer still has receive space. Retry once, never spin on a full
             // receive window. Polling acquires the interface before the set.
             if polled || h.net != Network::Loopback {
+                s.register_send_waker(inner.send.fill());
                 return Err(Errno::EAGAIN);
             }
             drop(set);
@@ -457,6 +524,7 @@ impl SocketTrait for TcpStream {
         if matches!(inner.phase, Phase::New) {
             inner.phase = Phase::Listening(Vec::new());
         }
+        let inner = &mut *inner;
         let Phase::Listening(handles) = &mut inner.phase else {
             return Err(Errno::EINVAL);
         };
@@ -467,7 +535,7 @@ impl SocketTrait for TcpStream {
         {
             let count = handles.iter().filter(|h| h.net == net).count();
             for _ in count..backlog.clamp(1, MAX_BACKLOG) {
-                handles.push(set.add(net, listener(local, net)?));
+                handles.push(set.add(net, listener(local, net, &inner.recv.waker)?));
             }
         }
         // Calls already waiting have to register with the new listeners.
@@ -612,6 +680,9 @@ impl SocketTrait for TcpStream {
     }
     fn description(&self) -> crate::fs::epoll::Description {
         alloc::sync::Arc::downgrade(&self.inner) as crate::fs::epoll::Description
+    }
+    fn edge_source(&self) -> Option<Weak<dyn EdgeSource>> {
+        Some(Arc::downgrade(&self.inner) as Weak<dyn EdgeSource>)
     }
     fn as_any_ref(&self) -> &dyn Any {
         self

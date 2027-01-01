@@ -1,6 +1,11 @@
 //! Datagram state belongs to the open socket, not to a particular fd. In
 //! particular sendto() and recvfrom() operate on temporary descriptor clones.
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 use core::{
     any::Any,
     net::{Ipv4Addr, SocketAddr},
@@ -17,14 +22,15 @@ use smoltcp::{
 
 use crate::{
     error::{Errno, KResult},
+    fs::epoll::EdgeSource,
     process::poller::Poller,
     sync::mutex::SpinLock as Mutex,
-    sys::{PollEvents, SocketOptions},
+    sys::{poll_mask, PollEvents, SocketOptions},
 };
 
 use super::{
-    convert_addr, Direction, NetNamespace, Network, Shutdown, Socket as SocketTrait, SocketType,
-    SocketWrapper, RECVBUF_LEN, SENDBUF_LEN,
+    convert_addr, Direction, NetNamespace, Network, Shutdown, Socket as SocketTrait, SocketSets,
+    SocketType, SocketWrapper, RECVBUF_LEN, SENDBUF_LEN,
 };
 
 const UDP_META_LEN: usize = 32;
@@ -110,6 +116,58 @@ impl Inner {
         }
         false
     }
+
+    fn status(&self, set: &mut SocketSets) -> PollStatus {
+        let mut status = PollStatus::default();
+        for socket in &self.sockets {
+            if self
+                .peer
+                .or(self.local)
+                .is_some_and(|addr| !socket.0.net.matches(addr))
+            {
+                continue;
+            }
+            let s = set.get_mut::<Socket>(socket.0);
+            status.read |= self.readable(s);
+            status.write |= s.can_send();
+        }
+        status
+    }
+}
+
+impl EdgeSource for Mutex<Inner> {
+    fn edge(&self, mask: u16) -> (u16, u64) {
+        let mut inner = self.lock();
+        let ns = inner.ns.clone();
+        let mut set = ns.sets().lock();
+        for socket in &inner.sockets {
+            set.get_mut::<Socket>(socket.0)
+                .register_recv_waker(&inner.recv.waker);
+        }
+        let status = inner.status(&mut set);
+        let mut sequence = 0;
+        if mask & PollEvents::IN.bits() != 0 {
+            sequence = inner.recv.events();
+        }
+        if mask & PollEvents::OUT.bits() != 0 {
+            sequence += inner.send.freed(status.write);
+        }
+        (poll_mask(mask, status, false), sequence)
+    }
+
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        let inner = self.lock();
+        let recv = inner.recv.subscribe(poller);
+        let send = (events & PollEvents::OUT.bits() != 0).then(|| inner.send.subscribe(poller));
+        let mut set = inner.ns.sets().lock();
+        for socket in &inner.sockets {
+            let s = set.get_mut::<Socket>(socket.0);
+            s.register_recv_waker(recv);
+            if let Some(send) = send {
+                s.register_send_waker(send);
+            }
+        }
+    }
 }
 
 fn address(ep: IpEndpoint) -> SocketAddr {
@@ -161,34 +219,11 @@ impl SocketTrait for UdpStream {
     fn poll(&self) -> KResult<PollStatus> {
         let inner = self.inner.lock();
         let mut set = inner.ns.sets().lock();
-        let mut status = PollStatus::default();
-        for socket in &inner.sockets {
-            if inner
-                .peer
-                .or(inner.local)
-                .is_some_and(|addr| !socket.0.net.matches(addr))
-            {
-                continue;
-            }
-            let s = set.get_mut::<Socket>(socket.0);
-            status.read |= inner.readable(s);
-            status.write |= s.can_send();
-        }
-        Ok(status)
+        Ok(inner.status(&mut set))
     }
 
     fn subscribe(&self, events: u16, poller: &Poller) {
-        let inner = self.inner.lock();
-        let recv = inner.recv.subscribe(poller);
-        let send = (events & PollEvents::OUT.bits() != 0).then(|| inner.send.subscribe(poller));
-        let mut set = inner.ns.sets().lock();
-        for socket in &inner.sockets {
-            let s = set.get_mut::<Socket>(socket.0);
-            s.register_recv_waker(recv);
-            if let Some(send) = send {
-                s.register_send_waker(send);
-            }
-        }
+        self.inner.subscribe(events, poller);
     }
 
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
@@ -215,15 +250,17 @@ impl SocketTrait for UdpStream {
         }
         let net = Network::route((*to.ip()).into());
         inner.autobind(net)?;
-        inner
-            .ns
-            .sets()
-            .lock()
-            .get_mut::<Socket>(inner.sockets[net as usize].0)
+        let inner = &mut *inner;
+        let mut set = inner.ns.sets().lock();
+        let socket = set.get_mut::<Socket>(inner.sockets[net as usize].0);
+        socket
             .send_slice(buf, IpEndpoint::new(convert_addr(&to), to.port()))
             .map_err(|err| match err {
                 SendError::Unaddressable => Errno::EADDRNOTAVAIL,
-                SendError::BufferFull => Errno::EAGAIN,
+                SendError::BufferFull => {
+                    socket.register_send_waker(inner.send.fill());
+                    Errno::EAGAIN
+                }
             })?;
         super::request_poll();
         Ok(buf.len())
@@ -327,6 +364,9 @@ impl SocketTrait for UdpStream {
 
     fn description(&self) -> crate::fs::epoll::Description {
         alloc::sync::Arc::downgrade(&self.inner) as crate::fs::epoll::Description
+    }
+    fn edge_source(&self) -> Option<Weak<dyn EdgeSource>> {
+        Some(Arc::downgrade(&self.inner) as Weak<dyn EdgeSource>)
     }
     fn as_any_ref(&self) -> &dyn Any {
         self

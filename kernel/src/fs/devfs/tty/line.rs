@@ -22,7 +22,7 @@ struct State {
 pub(super) struct Line(Mutex<State>);
 
 /// The results of poll for both sides, and the edges epoll reports.
-type Readiness = ([bool; 6], u64, u64);
+type Readiness = ([bool; 6], [u64; 3]);
 
 fn readiness(input: &Input) -> Readiness {
     let (slave, master) = (input.terminal_status(), input.master_status());
@@ -34,7 +34,8 @@ fn readiness(input: &Input) -> Readiness {
         master.write,
         input.slaves_closed(),
     ];
-    (bits, input.input_events, input.space_events)
+    let events = [input.input_events, input.space_events, input.output_events];
+    (bits, events)
 }
 
 pub(super) struct Guard<'a> {

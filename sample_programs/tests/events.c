@@ -1,19 +1,23 @@
 // Event multiplexing, pending signal masks and per-process POSIX timers.
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/sendfile.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -280,6 +284,147 @@ static void close_interval(void) {
     CHECK(!fcntl(fd, F_GETFD) && !close(fd));
 }
 
+// Make a nonblocking endpoint fd[0] and its peer fd[1].
+static void endpoints(int kind, int fd[2]) {
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(addr);
+    if (kind == 2) {
+        struct termios raw;
+        fd[0] = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+        CHECK(fd[0] >= 0 && !grantpt(fd[0]) && !unlockpt(fd[0]));
+        fd[1] = open(ptsname(fd[0]), O_RDWR | O_NOCTTY);
+        CHECK(fd[1] >= 0 && !tcgetattr(fd[1], &raw));
+        cfmakeraw(&raw);
+        CHECK(!tcsetattr(fd[1], TCSANOW, &raw));
+        return;
+    }
+    int s = socket(AF_INET, kind ? SOCK_DGRAM : SOCK_STREAM, 0);
+    CHECK(s >= 0 && !bind(s, (void *)&addr, size) && !getsockname(s, (void *)&addr, &size));
+    CHECK(kind || !listen(s, 1));
+    fd[1] = socket(AF_INET, kind ? SOCK_DGRAM : SOCK_STREAM, 0);
+    CHECK(fd[1] >= 0 && !connect(fd[1], (void *)&addr, size));
+    fd[0] = kind ? s : accept(s, NULL, NULL);
+    CHECK(fd[0] >= 0 && !fcntl(fd[0], F_SETFL, O_NONBLOCK));
+    CHECK(kind || !close(s));
+}
+
+struct waiter {
+    int ep, wake[2];
+};
+
+// Report each edge to another thread, which does the I/O meanwhile.
+static void *wait_edges(void *arg) {
+    struct waiter *w = arg;
+    struct epoll_event got;
+    for (;;) {
+        int n = epoll_wait(w->ep, &got, 1, 2000);
+        CHECK(n >= 0);
+        if (!n || got.data.u32 == 1)
+            return NULL;
+        CHECK(write(w->wake[1], "e", 1) == 1);
+    }
+}
+
+// A short read from a stream also shows that it is empty.
+static void drain_edges(int fd, int wake, int acks, int stream) {
+    char buf[64];
+    while (read(wake, buf, 1) == 1) {
+        ssize_t n;
+        do {
+            n = read(fd, buf, sizeof(buf));
+            CHECK(n > 0 || (n == -1 && errno == EAGAIN));
+            CHECK(n < 0 || write(acks, buf, n) == n);
+        } while (n == sizeof(buf) || (n > 0 && !stream));
+    }
+    exit(0);
+}
+
+// The second write of a round races with the drain of the first and with
+// a call that is already waiting. Drain in a child that shares the
+// descriptor, because the kernel never runs two system calls of the same
+// process at once.
+static void split_edges(void) {
+    enum { ROUNDS = 1000 };
+    for (int kind = 0; kind < 3; ++kind) {
+        int fd[2], acks[2], stop = eventfd(0, 0);
+        struct waiter w = {.ep = epoll_create1(0)};
+        endpoints(kind, fd);
+        CHECK(stop >= 0 && w.ep >= 0 && !pipe(acks) && !pipe(w.wake));
+        struct epoll_event ev = {.events = EPOLLIN | EPOLLET}, quit = {.events = EPOLLIN, .data.u32 = 1};
+        CHECK(!epoll_ctl(w.ep, EPOLL_CTL_ADD, fd[0], &ev));
+        CHECK(!epoll_ctl(w.ep, EPOLL_CTL_ADD, stop, &quit));
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            close(w.wake[1]);
+            drain_edges(fd[0], w.wake[0], acks[1], kind != 1);
+        }
+        pthread_t waiting;
+        CHECK(!pthread_create(&waiting, NULL, wait_edges, &w));
+        for (int round = 0; round < ROUNDS; ++round) {
+            char buf[2];
+            CHECK(write(fd[1], "x", 1) == 1);
+            int64_t second = monotonic_ns() + round * 7919 % 1500 * 1000;
+            while (monotonic_ns() < second);
+            CHECK(write(fd[1], "x", 1) == 1);
+            for (int seen = 0; seen < 2;) {
+                struct pollfd ack = {acks[0], POLLIN, 0};
+                if (poll(&ack, 1, 1000) != 1) {
+                    fprintf(stderr, "events: lost an edge on kind %d in round %d\n", kind, round);
+                    kill(child, SIGKILL);
+                    exit(1);
+                }
+                ssize_t n = read(acks[0], buf, sizeof(buf));
+                CHECK(n > 0);
+                seen += n;
+            }
+        }
+        CHECK(!eventfd_write(stop, 1) && !pthread_join(waiting, NULL));
+        int status;
+        CHECK(!close(w.wake[1]) && waitpid(child, &status, 0) == child && !status);
+        close(w.wake[0]); close(acks[0]); close(acks[1]);
+        close(fd[0]); close(fd[1]); close(stop); close(w.ep);
+    }
+
+    // sendfile fills the socket while another thread waits for space.
+    int fd[2], file = open("/tmp/events.sendfile", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    struct waiter w = {.ep = epoll_create1(0)};
+    struct epoll_event ev = {.events = EPOLLOUT | EPOLLET}, got;
+    char block[4096] = {0};
+    endpoints(0, fd);
+    CHECK(file >= 0 && !unlink("/tmp/events.sendfile") && !ftruncate(file, 1 << 20));
+    CHECK(w.ep >= 0 && !pipe(w.wake) && !epoll_ctl(w.ep, EPOLL_CTL_ADD, fd[0], &ev));
+    CHECK(epoll_wait(w.ep, &got, 1, 1000) == 1 && got.events == EPOLLOUT);
+    pthread_t waiting;
+    CHECK(!pthread_create(&waiting, NULL, wait_edges, &w));
+    CHECK(!usleep(20000));
+    size_t sent = 0;
+    for (;;) {
+        off_t offset = 0;
+        ssize_t n = sendfile(fd[0], file, &offset, 65536);
+        if (n < 0) {
+            CHECK(errno == EAGAIN);
+            struct pollfd space = {fd[0], POLLOUT, 0};
+            if (!poll(&space, 1, 50))
+                break;
+            continue;
+        }
+        sent += n;
+    }
+    struct pollfd edge = {w.wake[0], POLLIN, 0};
+    while (poll(&edge, 1, 0) == 1)
+        CHECK(read(w.wake[0], block, 1) == 1);
+    for (size_t n = 0; n < sent;) {
+        ssize_t got = read(fd[1], block, sizeof(block));
+        CHECK(got > 0);
+        n += got;
+    }
+    CHECK(poll(&edge, 1, 1000) == 1);
+    CHECK(!pthread_join(waiting, NULL));
+    close(w.wake[0]); close(w.wake[1]); close(w.ep); close(file);
+    close(fd[0]); close(fd[1]);
+}
+
 int main(void) {
     child_monitor();
     close_interval();
@@ -287,6 +432,7 @@ int main(void) {
     stream_edges();
     deadlines();
     eventfd_edges();
+    split_edges();
     timers();
     puts("epoll and POSIX timers PASSED");
     return 0;

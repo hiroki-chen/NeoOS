@@ -1,6 +1,6 @@
 //! Linux epoll interest lists. Keep only weak references: a watch must not
 //! prevent the last close of a pipe, socket or another epoll instance.
-use super::{eventfd::EventFd, file::FileObject, pipe::PipeEnd};
+use super::{devfs::tty::Pty, eventfd::EventFd, file::FileObject, pipe::PipeEnd};
 use crate::{
     error::{Errno, KResult},
     process::{
@@ -45,7 +45,7 @@ fn identity(target: &Description) -> usize {
 
 /// Sample readiness and the sequence of peer notifications together. A
 /// drain and refill can both finish before after_io observes the queue.
-pub(crate) trait EdgeSource: Send + Sync {
+pub trait EdgeSource: Send + Sync {
     fn edge(&self, mask: u16) -> (u16, u64);
     /// Wake the poller on any change to the results of `edge`.
     fn subscribe(&self, events: u16, poller: &Poller);
@@ -61,18 +61,17 @@ fn edge_source(file: &FileObject) -> Option<Weak<dyn EdgeSource>> {
                 return Some(Arc::downgrade(tty) as Weak<dyn EdgeSource>);
             }
             let inode: Arc<dyn Any + Send + Sync> = f.inode.clone();
-            match inode.downcast::<EventFd>() {
-                Ok(counter) => Some(Arc::downgrade(&counter) as Weak<dyn EdgeSource>),
-                Err(inode) => {
-                    Some(Arc::downgrade(&inode.downcast::<PipeEnd>().ok()?) as Weak<dyn EdgeSource>)
-                }
-            }
+            let inode = match inode.downcast::<EventFd>() {
+                Ok(counter) => return Some(Arc::downgrade(&counter) as Weak<dyn EdgeSource>),
+                Err(inode) => inode,
+            };
+            let inode = match inode.downcast::<Pty>() {
+                Ok(master) => return Some(Arc::downgrade(&master) as Weak<dyn EdgeSource>),
+                Err(inode) => inode,
+            };
+            Some(Arc::downgrade(&inode.downcast::<PipeEnd>().ok()?) as Weak<dyn EdgeSource>)
         }
-        FileObject::Socket(s) => Some(
-            s.as_any_ref()
-                .downcast_ref::<crate::net::unix::UnixSocket>()?
-                .edge_source(),
-        ),
+        FileObject::Socket(s) => s.edge_source(),
         FileObject::Epoll(_) => None,
     }
 }

@@ -440,6 +440,28 @@ fn network_sockets_wake_for_connections_data_and_shutdown() {
         end.finish(Ok((0, Some(address))));
     }
 
+    // Two waiting calls share a backlog of one. Accepting the first
+    // connection must leave the second call registered with its successor.
+    let waiting = Call::sleep(poll_socket(&server, IN));
+    let mut first = TcpStream::new(Default::default());
+    assert_eq!(first.connect(address), Err(Errno::EINPROGRESS));
+    deliver();
+    assert!(waiting.woken());
+    let mut accepted = None;
+    let late = Call::sleep(wait(None, |poller| {
+        // Another call accepts right after this one has registered.
+        server.subscribe(IN, poller?);
+        if accepted.is_none() {
+            accepted = server.accept().ok();
+        }
+        server.poll().unwrap().read.then_some(())
+    }));
+    let mut second = TcpStream::new(Default::default());
+    assert_eq!(second.connect(address), Err(Errno::EINPROGRESS));
+    deliver();
+    late.finish(Some(()));
+    drop((waiting, first, second));
+
     let mut inbox = UdpStream::new(Default::default());
     inbox.bind(([0, 0, 0, 0], 8124).into()).unwrap();
     let input = Call::sleep(poll_socket(&inbox, IN));
@@ -452,5 +474,162 @@ fn network_sockets_wake_for_connections_data_and_shutdown() {
     deliver();
     input.finish(Some(IN));
     blocked.finish(Ok(5));
+    NETWORK_DRIVERS.replace(Vec::new());
+}
+
+/// An edge-triggered watch, like those of epoll.
+struct Watch {
+    source: Arc<dyn EdgeSource>,
+    mask: u16,
+    last: Option<(u16, u64)>,
+}
+
+impl Watch {
+    fn new(socket: &dyn Socket, mask: u16) -> Self {
+        Self {
+            source: socket.edge_source().unwrap().upgrade().unwrap(),
+            mask,
+            last: None,
+        }
+    }
+
+    fn event(&mut self) -> u16 {
+        let (ready, sequence) = self.source.edge(self.mask);
+        let seen = |(bits, seq)| seq == sequence && ready & !bits == 0;
+        if ready == 0 || self.last.is_some_and(seen) {
+            return 0;
+        }
+        self.last = Some((ready, sequence));
+        ready
+    }
+}
+
+#[test]
+fn network_sockets_count_edges_between_samples() {
+    use crate::{drivers::NETWORK_DRIVERS, net::SOCKET_SET};
+    let _guard = crate::NETWORK.lock().unwrap();
+    let (mut dev, driver) = crate::loopback();
+    let mut time = 0;
+    let mut deliver = || {
+        let mut iface = driver.0.lock().unwrap();
+        let mut sets = SOCKET_SET.lock();
+        let set = sets.stack(crate::net::Network::Ethernet);
+        for _ in 0..64 {
+            iface.poll(smoltcp::time::Instant::from_millis(time), &mut dev, set);
+            time += 1;
+        }
+    };
+    let address = ([192, 168, 179, 233], 8125).into();
+    let mut server = TcpStream::new(Default::default());
+    server.bind(([0, 0, 0, 0], 8125).into()).unwrap();
+    server.listen(2).unwrap();
+    let mut incoming = Watch::new(&server, IN);
+    assert_eq!(incoming.event(), 0);
+
+    // Watch a socket before it connects, then again once it has.
+    let mut client = TcpStream::new(Default::default());
+    let mut connected = Watch::new(&client, OUT);
+    assert_eq!(connected.event(), OUT | HUP);
+    assert_eq!(client.connect(address), Err(Errno::EINPROGRESS));
+    assert_eq!(connected.event(), 0);
+    deliver();
+    assert_eq!((connected.event(), connected.event()), (OUT, 0));
+    assert_eq!((incoming.event(), incoming.event()), (IN, 0));
+    // Another connection is an event even if the first is still queued,
+    // and even on a listener that replaced an accepted one.
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let mut other = TcpStream::new(Default::default());
+        assert_eq!(other.connect(address), Err(Errno::EINPROGRESS));
+        deliver();
+        assert_eq!((incoming.event(), incoming.event()), (IN, 0));
+        children.push((other, server.accept().unwrap()));
+        assert_eq!(incoming.event(), 0);
+    }
+    let child = server
+        .accept()
+        .into_iter()
+        .chain(children.drain(..).map(|(_, child)| child))
+        .find(|child| child.peer_addr() == client.addr())
+        .unwrap();
+
+    // Each arrival counts. A read does not, whether it drains the socket
+    // or not, and the next arrival can precede the next sample.
+    let mut input = Watch::new(&*child, IN | OUT);
+    assert_eq!(input.event(), OUT);
+    let mut buf = [0; 8];
+    for _ in 0..2 {
+        for len in [1, 2] {
+            client.write(b"xy", None).unwrap();
+            deliver();
+            assert_eq!((input.event(), input.event()), (IN | OUT, 0));
+            assert_eq!(child.read(&mut buf[..len]).unwrap().0, len);
+            assert_eq!(input.event(), 0);
+        }
+        assert_eq!(child.read(&mut buf).unwrap().0, 1);
+        client.write(b"z", None).unwrap();
+        deliver();
+        assert_eq!((input.event(), input.event()), (IN | OUT, 0));
+        assert_eq!(child.read(&mut buf).unwrap().0, 1);
+        assert_eq!(child.read(&mut buf), Err(Errno::EAGAIN));
+        assert_eq!(input.event(), 0);
+    }
+
+    // An acknowledgement alone is no event. Space after a full buffer is,
+    // even if nobody looked while the buffer was full.
+    let mut output = Watch::new(&client, OUT);
+    assert_eq!(output.event(), OUT);
+    client.write(b"x", None).unwrap();
+    deliver();
+    assert_eq!(output.event(), 0);
+    for look in [false, true] {
+        let mut sent = child.read(&mut buf).map_or(0, |_| 0);
+        while let Ok(n) = client.write(&[7; 4096], None) {
+            sent += n;
+            deliver();
+        }
+        if look {
+            assert_eq!(output.event(), 0);
+        }
+        while sent > 0 {
+            sent -= child.read(&mut [0; 65536]).unwrap().0;
+            deliver();
+        }
+        assert_eq!((output.event(), output.event()), (OUT, 0));
+    }
+
+    client.shutdown(Shutdown::Write).unwrap();
+    deliver();
+    let end = input.event();
+    assert_eq!((end & IN, input.event()), (IN, 0));
+
+    let mut inbox = UdpStream::new(Default::default());
+    inbox.bind(([0, 0, 0, 0], 8126).into()).unwrap();
+    let mut input = Watch::new(&inbox, IN);
+    assert_eq!(input.event(), 0);
+    let sender = UdpStream::new(Default::default());
+    let to = Some(([192, 168, 179, 233], 8126).into());
+    for _ in 0..2 {
+        sender.write(b"a", to).unwrap();
+        deliver();
+        assert_eq!((input.event(), input.event()), (IN, 0));
+        // Drain and refill before the next sample.
+        assert_eq!(inbox.read(&mut buf).unwrap().0, 1);
+        assert_eq!(inbox.read(&mut buf), Err(Errno::EAGAIN));
+        sender.write(b"b", to).unwrap();
+        deliver();
+        assert_eq!((input.event(), input.event()), (IN, 0));
+        assert_eq!(inbox.read(&mut buf).unwrap().0, 1);
+        assert_eq!(input.event(), 0);
+    }
+    // The payload buffer fills up before the list of packets.
+    let mut output = Watch::new(&sender, OUT);
+    assert_eq!(output.event(), OUT);
+    for _ in 0..2 {
+        while sender.write(&[7; 1000], to).is_ok() {}
+        assert_eq!(output.event(), 0);
+        deliver();
+        assert_eq!((output.event(), output.event()), (OUT, 0));
+    }
     NETWORK_DRIVERS.replace(Vec::new());
 }

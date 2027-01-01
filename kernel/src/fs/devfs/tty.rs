@@ -221,6 +221,10 @@ struct Input {
     // poll never sees the queue empty between successive arrivals.
     input_events: u64,
     space_events: u64,
+    // The same for the master, which reads `output` and the packet status.
+    output_events: u64,
+    master_space_events: u64,
+    master_full: bool,
     editing: Vec<u8>,
     quoted: bool,
     echo: Vec<u8>,
@@ -268,6 +272,7 @@ impl Input {
         if self.packet_mode && before != after {
             // TIOCPKT_STOP and TIOCPKT_START supersede one another.
             self.packet_status = (self.packet_status & !12) | if after { 4 } else { 8 };
+            self.output_events += 1;
         }
     }
 
@@ -284,6 +289,7 @@ impl Input {
                 } else {
                     32
                 };
+            self.output_events += 1;
         }
         let old_canon = self.modes().contains(LocalModes::ICANON);
         self.termios = next;

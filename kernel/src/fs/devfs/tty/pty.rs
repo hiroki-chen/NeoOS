@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     fs::{
         devfs::{DeviceFilesystem, DEVPTS_ID},
+        epoll::EdgeSource,
         file::{File, FileObject, FileType as Kind},
     },
     process::{thread::Thread, Process},
@@ -200,6 +201,7 @@ impl Drop for Pty {
                 let mut state = tty.input.lock();
                 state.slaves -= 1;
                 if state.slaves == 0 {
+                    state.output_events += 1;
                     state.flush();
                     state.set_flow(false, true, false);
                 }
@@ -411,6 +413,7 @@ impl TtyInode {
                                 return Err(Errno::EAGAIN);
                             }
                             state.output.push_back(byte);
+                            state.output_events += 1;
                         } else {
                             drop(state);
                             write_serial(0, &[byte]);
@@ -477,6 +480,7 @@ impl TtyInode {
                     state.flush();
                     if state.packet_mode {
                         state.packet_status |= 1;
+                        state.output_events += 1;
                     }
                 }
                 if arg != u64::from(master) {
@@ -486,6 +490,7 @@ impl TtyInode {
                     state.output.clear();
                     if state.packet_mode {
                         state.packet_status |= 2;
+                        state.output_events += 1;
                     }
                 }
                 return Ok(0);
@@ -602,6 +607,11 @@ impl Pty {
                     }
                     written += 1;
                 }
+                if !master {
+                    state.output_events += u64::from(written != 0);
+                } else if !state.master_status().write {
+                    state.master_full = true;
+                }
             }
             if master {
                 tty.deliver();
@@ -620,6 +630,7 @@ impl Pty {
 impl Input {
     fn master_input(&mut self, ch: u8) {
         self.receive(ch);
+        self.output_events += u64::from(!self.echo.is_empty());
         self.output
             .extend(self.echo.drain(..).take(MAX_INPUT - self.output.len()));
     }
@@ -627,6 +638,36 @@ impl Input {
     pub(super) fn room_for_input(&self) -> bool {
         self.bytes.len() + self.records.len() < MAX_INPUT
             && (!self.modes().contains(LocalModes::ECHO) || self.output.len() + 2 <= MAX_INPUT)
+    }
+}
+
+/// The master side. epoll watches the line itself for a slave.
+impl EdgeSource for Pty {
+    fn edge(&self, mask: u16) -> (u16, u64) {
+        let (tty, master) = self.endpoint();
+        if !master {
+            return tty.edge(mask);
+        }
+        let mut state = tty.input.lock();
+        let status = state.master_status();
+        let writable = status.write;
+        let ready = poll_mask(mask, status, state.slaves_closed());
+        let mut sequence = 0;
+        if mask & PollEvents::IN.bits() != 0 {
+            sequence = state.output_events;
+        }
+        if mask & PollEvents::OUT.bits() != 0 {
+            if writable && state.master_full {
+                state.master_full = false;
+                state.master_space_events += 1;
+            }
+            sequence += state.master_space_events;
+        }
+        (ready, sequence)
+    }
+
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        self.endpoint().0.input.subscribe(events, poller);
     }
 }
 

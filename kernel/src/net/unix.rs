@@ -264,10 +264,6 @@ fn credentials() -> KResult<[u32; 3]> {
 }
 
 impl UnixSocket {
-    pub(crate) fn edge_source(&self) -> Weak<dyn EdgeSource> {
-        Arc::downgrade(&self.end) as Weak<dyn EdgeSource>
-    }
-
     pub fn peer_credentials(&self) -> [u32; 3] {
         self.end
             .state
@@ -717,6 +713,9 @@ impl Socket for UnixSocket {
     }
     fn description(&self) -> crate::fs::epoll::Description {
         alloc::sync::Arc::downgrade(&self.end) as crate::fs::epoll::Description
+    }
+    fn edge_source(&self) -> Option<Weak<dyn EdgeSource>> {
+        Some(Arc::downgrade(&self.end) as Weak<dyn EdgeSource>)
     }
     fn as_any_ref(&self) -> &dyn Any {
         self

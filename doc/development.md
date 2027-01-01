@@ -654,9 +654,19 @@ every 10 ms timer tick, so a timeout can still end up to one tick late.
 
 Raw and netlink sockets and other device files do not announce changes. A
 call that watches one of them checks again after each device interrupt or
-timer tick. This also applies to edge-triggered epoll watches on TCP, UDP
-and PTY masters, which the next read or write can rearm. A new type of
-descriptor starts with this fallback until it implements `subscribe`.
+timer tick. This also applies to edge-triggered epoll watches on signalfd
+and nested epoll sets, whose events can be consumed by calls that do not
+rearm the watch. A new type of descriptor starts with this fallback until
+it implements `subscribe`.
+
+Other objects implement `EdgeSource`. They count arrivals and return the
+count together with their readiness, under one lock. An edge-triggered
+watch reports an event if the count has changed since its last report. Do
+not derive this from readiness after the I/O call. New data can arrive
+between the read that drained the object and the check, and the watch would
+then wait for an event that it has already missed. Network sockets use the
+smoltcp wakers as the counter. Space counts only after a write has filled
+the buffer, so acknowledgements alone do not report `EPOLLOUT`.
 
 The following test measures the median latency from an event to the return
 of each call, and the CPU time used by 200 idle pollers. It fails if a

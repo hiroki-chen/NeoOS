@@ -1,6 +1,12 @@
 //! The network stacks including socket.
 
-use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, task::Wake, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::BTreeSet,
+    sync::{Arc, Weak},
+    task::Wake,
+    vec::Vec,
+};
 use lazy_static::lazy_static;
 use num_enum::TryFromPrimitive;
 use rcore_fs::vfs::PollStatus;
@@ -13,7 +19,7 @@ use smoltcp::{
 use core::{
     any::Any,
     net::{SocketAddr, SocketAddrV4},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     task::Waker,
     time::Duration,
 };
@@ -22,6 +28,7 @@ use crate::{
     arch::interrupt::timer::monotonic,
     drivers::NETWORK_DRIVERS,
     error::{Errno, KResult},
+    fs::epoll::EdgeSource,
     process::poller::{wait, Poller, Pollers},
     sync::mutex::SpinLock as Mutex,
     sys::{PollEvents, SocketOptions},
@@ -202,11 +209,15 @@ pub(crate) async fn retry_on<T>(
 
 // smoltcp keeps a single waker per socket and direction. Fan it out to all
 // waiting calls, including those of other processes sharing a description.
-struct Waiting(Mutex<Pollers>);
+struct Waiting {
+    pollers: Mutex<Pollers>,
+    events: AtomicU64,
+}
 
 impl Wake for Waiting {
     fn wake(self: Arc<Self>) {
-        let woken = self.0.lock().take(PollEvents::HUP);
+        self.events.fetch_add(1, Ordering::Release);
+        let woken = self.pollers.lock().take(PollEvents::HUP);
         drop(woken);
     }
 }
@@ -214,21 +225,57 @@ impl Wake for Waiting {
 struct Direction {
     waiting: Arc<Waiting>,
     waker: Waker,
+    // The event count when a write ran out of space, until epoll has
+    // reported new space.
+    full: Option<u64>,
+    freed: u64,
 }
 
 impl Default for Direction {
     fn default() -> Self {
-        let waiting = Arc::new(Waiting(Mutex::new(Pollers::new())));
+        let waiting = Arc::new(Waiting {
+            pollers: Mutex::new(Pollers::new()),
+            events: AtomicU64::new(0),
+        });
         let waker = waiting.clone().into();
-        Self { waiting, waker }
+        Self {
+            waiting,
+            waker,
+            full: None,
+            freed: 0,
+        }
     }
 }
 
 impl Direction {
     /// Register the returned waker with smoltcp under the socket-set lock.
     fn subscribe(&self, poller: &Poller) -> &Waker {
-        self.waiting.0.lock().add(poller, 0);
+        self.waiting.pollers.lock().add(poller, 0);
         &self.waker
+    }
+
+    /// A sequence number for edge-triggered epoll. smoltcp uses a waker
+    /// only once. Register it before sampling the socket, under the same
+    /// socket-set lock, so that the next event changes the number.
+    fn events(&self) -> u64 {
+        self.waiting.events.load(Ordering::Acquire)
+    }
+
+    /// A write used up the space. Register the returned waker with smoltcp
+    /// before releasing the socket-set lock.
+    fn fill(&mut self) -> &Waker {
+        self.full = Some(self.events());
+        &self.waker
+    }
+
+    /// Count the times that space returned after `fill`. An edge-triggered
+    /// watch must not report OUT for every acknowledgement.
+    fn freed(&mut self, writable: bool) -> u64 {
+        if writable && self.full.is_some_and(|full| full != self.events()) {
+            self.full = None;
+            self.freed += 1;
+        }
+        self.freed
     }
 }
 
@@ -286,6 +333,10 @@ impl Drop for SocketWrapper {
 pub trait Socket: Send + Sync {
     /// Shared open description, used to distinguish dup from descriptor reuse.
     fn description(&self) -> crate::fs::epoll::Description;
+    /// The event count for edge-triggered epoll, if the socket keeps one.
+    fn edge_source(&self) -> Option<Weak<dyn EdgeSource>> {
+        None
+    }
     /// Input bytes ready for read, or bytes awaiting transmission.
     fn queued(&self, _output: bool) -> KResult<usize> {
         Err(Errno::ENOTTY)
