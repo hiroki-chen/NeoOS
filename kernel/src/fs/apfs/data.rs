@@ -256,6 +256,33 @@ impl FileData {
         self.pages.clear();
     }
 
+    /// Only full, unmodified blocks can be mapped directly. The ordinary
+    /// read path assembles partial extents, holes, overlays and zero tails.
+    pub(super) fn clean_block(&self, pos: usize) -> Option<usize> {
+        let end = pos.checked_add(BLOCK_SIZE)?;
+        if !pos.is_multiple_of(BLOCK_SIZE)
+            || end > self.base_len.min(self.size)
+            || self.pages.contains_key(&(pos / BLOCK_SIZE))
+            || self
+                .ranges
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, r)| r.end > pos)
+        {
+            return None;
+        }
+        let i = self.extents.partition_point(|e| e.logical + e.len <= pos);
+        let e = self.extents.get(i)?;
+        if e.physical_block == 0 || pos < e.logical || e.logical + e.len < end {
+            return None;
+        }
+        let offset = usize::try_from(e.physical_block)
+            .ok()?
+            .checked_mul(BLOCK_SIZE)?
+            .checked_add(pos - e.logical)?;
+        offset.is_multiple_of(BLOCK_SIZE).then_some(offset)
+    }
+
     fn read_base(
         &self,
         mut pos: usize,

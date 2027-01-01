@@ -73,6 +73,11 @@ fn data_error(error: DataError) -> FsError {
 pub const JOURNAL_SIZE: usize = 1 << 30;
 
 pub trait Device: Send + Sync {
+    #[cfg(target_os = "none")]
+    fn cached_page(&self, _offset: usize) -> Option<Arc<crate::drivers::block::CachedPage>> {
+        None
+    }
+
     fn supports_checkpoints(&self) -> bool {
         false
     }
@@ -891,6 +896,18 @@ impl AppleFileSystemInode {
             volumn,
             apfs,
         }))
+    }
+
+    /// Pin both the filesystem generation and the file contents until
+    /// the cache returns an immutable snapshot of the physical block.
+    #[cfg(target_os = "none")]
+    pub(crate) fn cached_page(
+        &self,
+        offset: usize,
+    ) -> Option<Arc<crate::drivers::block::CachedPage>> {
+        let _transaction = self.apfs.transaction.read();
+        let data = self.data.as_ref()?.read();
+        self.apfs.device.cached_page(data.clean_block(offset)?)
     }
 
     fn read_device(&self, offset: usize, buf: &mut [u8]) -> Result<(), DataError> {

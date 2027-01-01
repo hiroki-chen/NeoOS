@@ -893,8 +893,18 @@ and the real-time bogo ops/s column with a run using `--hdd-opts wr-rnd`.
 To measure durable write IOPS, keep the files linked and count completed
 write and sync pairs separately.
 
-The APFS block driver caches up to 16 MiB of disk reads in 4 KiB pages
-with up to 64 KiB of read-ahead. At boot, the AHCI driver reserves one
+The APFS block driver uses a four-way read cache of 4 KiB pages. Its
+budget is 1/32 of RAM plus 1/8 of the portion above 4 GiB. The driver
+rounds up to 16 MiB increments and clamps the result to 16 MiB through
+1 GiB. An 8 GiB machine can cache 768 MiB of compiler code and other
+file data. Only the set index is allocated at boot. The driver allocates
+frames on demand.
+It batches sequential reads and reads around faults in mapped files in
+windows up to 64 KiB. A speculative page moves to the front of its set
+only when requested. Mappings can keep evicted frames alive beyond the
+cache budget.
+
+At boot, the AHCI driver reserves one
 contiguous DMA buffer of up to 1 MiB and falls back to smaller sizes
 down to 64 KiB on fragmented memory. If a second buffer of the same
 size is available and both the controller and disk support NCQ with

@@ -27,6 +27,24 @@ fn file() -> FileData {
 }
 
 #[test]
+fn only_full_unchanged_base_pages_are_shareable() {
+    let mut f = file();
+    assert_eq!(f.clean_block(0), Some(10 * BLOCK_SIZE));
+    assert_eq!(f.clean_block(BLOCK_SIZE), Some(3 * BLOCK_SIZE));
+    assert_eq!(f.clean_block(1), None);
+    assert_eq!(f.clean_block(2 * BLOCK_SIZE), None);
+    f.write_at(9, b"A", disk).unwrap();
+    assert_eq!(f.clean_block(0), None);
+    f.map_range(BLOCK_SIZE + 127, 4 * BLOCK_SIZE, 1).unwrap();
+    assert_eq!(f.clean_block(BLOCK_SIZE), None);
+    let mut f = file();
+    f.resize(BLOCK_SIZE + 1);
+    f.resize(3 * BLOCK_SIZE);
+    assert_eq!(f.clean_block(BLOCK_SIZE), None);
+    assert_eq!(f.clean_block(0), Some(10 * BLOCK_SIZE));
+}
+
+#[test]
 fn only_the_named_live_fork_charges_space() {
     let usage = Arc::new(LinkedBlocks::default());
     let mut f = file();

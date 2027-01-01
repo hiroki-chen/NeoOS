@@ -10,12 +10,13 @@ use crate::{
     sync::mutex::SpinLock as Mutex,
 };
 
-#[cfg(feature = "apfs")]
 use super::isomorphic_drivers::block::ahci::BLOCK_SIZE;
 #[cfg(feature = "apfs")]
 use crate::fs::apfs::Device;
 #[cfg(feature = "apfs")]
 mod cache;
+#[cfg(feature = "apfs")]
+pub use cache::CachedPage;
 #[cfg(feature = "apfs")]
 const _: () = assert!(cache::READ_AHEAD <= AHCI::<AhciProvider>::MIN_TRANSFER);
 
@@ -229,6 +230,17 @@ impl BlockDevice for BlockDriverWrapper {
 
 #[cfg(feature = "apfs")]
 impl Device for BlockDriverWrapper {
+    fn cached_page(&self, offset: usize) -> Option<Arc<CachedPage>> {
+        // Never map the journal or a partial final page into userspace.
+        let end = self.checkpoint_limit;
+        if !offset.is_multiple_of(cache::PAGE) || offset.checked_add(cache::PAGE)? > end {
+            return None;
+        }
+        self.cache.lock().mapped_page(offset, end, |base, data| {
+            self.driver.read_block(base / BLOCK_SIZE, data)
+        })
+    }
+
     fn supports_checkpoints(&self) -> bool {
         self.checkpoint_limit > 0
     }
