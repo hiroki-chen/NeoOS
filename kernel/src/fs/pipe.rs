@@ -229,22 +229,7 @@ impl PipeEnd {
         mut dst: Option<&mut [u8]>,
     ) -> KResult<usize> {
         self.transfer(false, nonblocking, |state| {
-            if state.data.is_empty() && state.write_ends != 0 {
-                return Err(Errno::EAGAIN);
-            }
-            let n = state.data.len().min(len);
-            if let Some(tmp) = dst.as_deref_mut() {
-                let (front, back) = state.data.as_slices();
-                let split = n.min(front.len());
-                tmp[..split].copy_from_slice(&front[..split]);
-                tmp[split..n].copy_from_slice(&back[..n - split]);
-            }
-            let was_writable = state.writable();
-            state.data.drain(..n);
-            if !was_writable && state.writable() {
-                state.space_events = state.space_events.wrapping_add(1);
-            }
-            Ok(n)
+            state.consume(len, dst.as_deref_mut())
         })
         .await
     }
@@ -266,20 +251,35 @@ impl PipeEnd {
             large = buf[..buf.len().min(CAPACITY)].to_vec();
             large.as_slice()
         };
-        self.transfer(true, nonblocking, |state| {
-            if state.read_ends == 0 {
-                return Err(Errno::EPIPE);
+        self.transfer(true, nonblocking, |state| state.write(bytes))
+            .await
+    }
+
+    /// Complete one ready transfer without allocating or queuing the caller.
+    /// The buffer is kernel memory. Wake at most one peer after unlocking
+    /// the descriptor table. An unsuccessful attempt has no side effects.
+    pub(crate) fn try_ready(&self, write: bool, buf: &mut [u8]) -> Option<(usize, Option<Waker>)> {
+        if self.backing.is_some() || self.writer != write || buf.is_empty() || buf.len() > PIPE_BUF
+        {
+            return None;
+        }
+        let mut state = self.state.try_lock()?;
+        if !state.waiters(!write).others.is_empty() {
+            return None;
+        }
+        let n = if write {
+            if state.data.capacity() - state.data.len() < buf.len() {
+                return None;
             }
-            let n = bytes.len().min(CAPACITY - state.data.len());
-            if n == 0 || (bytes.len() <= PIPE_BUF && n < bytes.len()) {
-                return Err(Errno::EAGAIN);
+            state.write(buf).ok()?
+        } else {
+            if state.data.is_empty() {
+                return None;
             }
-            state.data.try_reserve(n).map_err(|_| Errno::ENOMEM)?;
-            state.data.extend(&bytes[..n]);
-            state.writes = state.writes.wrapping_add(1);
-            Ok(n)
-        })
-        .await
+            state.consume(buf.len(), Some(buf)).ok()?
+        };
+        let peer = state.waiters(!write).first.take().map(|(_, w)| w);
+        Some((n, peer))
     }
 
     async fn transfer(
@@ -323,6 +323,41 @@ impl PipeEnd {
 }
 
 impl State {
+    // Pipes publish edge notifications through these sequence counters.
+    // The active and blocking paths must update them identically.
+    fn consume(&mut self, len: usize, dst: Option<&mut [u8]>) -> KResult<usize> {
+        if self.data.is_empty() && self.write_ends != 0 {
+            return Err(Errno::EAGAIN);
+        }
+        let n = self.data.len().min(len);
+        if let Some(tmp) = dst {
+            let (front, back) = self.data.as_slices();
+            let split = n.min(front.len());
+            tmp[..split].copy_from_slice(&front[..split]);
+            tmp[split..n].copy_from_slice(&back[..n - split]);
+        }
+        let was_writable = self.writable();
+        self.data.drain(..n);
+        if !was_writable && self.writable() {
+            self.space_events = self.space_events.wrapping_add(1);
+        }
+        Ok(n)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> KResult<usize> {
+        if self.read_ends == 0 {
+            return Err(Errno::EPIPE);
+        }
+        let n = bytes.len().min(CAPACITY - self.data.len());
+        if n == 0 || (bytes.len() <= PIPE_BUF && n < bytes.len()) {
+            return Err(Errno::EAGAIN);
+        }
+        self.data.try_reserve(n).map_err(|_| Errno::ENOMEM)?;
+        self.data.extend(&bytes[..n]);
+        self.writes = self.writes.wrapping_add(1);
+        Ok(n)
+    }
+
     fn writable(&self) -> bool {
         CAPACITY - self.data.len() >= PIPE_BUF
     }

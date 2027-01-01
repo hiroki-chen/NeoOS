@@ -10,7 +10,7 @@ use alloc::{
     sync::Arc,
 };
 use bitflags::bitflags;
-use rcore_fs::vfs::{INode, MMapArea, Metadata, PollStatus, Result};
+use rcore_fs::vfs::{INode, Metadata, PollStatus, Result};
 use spin::RwLock;
 
 use crate::{
@@ -213,15 +213,21 @@ impl File {
             .contains(FileOpenOption::NON_BLOCKING)
     }
 
-    /// Validate the file before MAP_FIXED removes any existing pages.
-    pub fn mmap_area(&self, area: &MMapArea) -> KResult<Arena> {
+    /// Finish all file operations before taking the VM lock. The caller
+    /// chooses a free address and installs this mapping in a single edit.
+    pub fn prepare_mmap(
+        &self,
+        length: u64,
+        offset: u64,
+        prot: crate::sys::Prot,
+        flags: u64,
+    ) -> KResult<impl FnOnce(u64) -> Arena> {
         if self.ty.is_stream() {
             return Err(Errno::ENODEV);
         }
         let options = self.file_option.read().open_option;
-        let prot = crate::sys::Prot::from_bits_truncate(area.prot as u64);
         if !options.contains(FileOpenOption::READ)
-            || (area.flags as u64 & crate::sys::MAP_SHARED != 0
+            || (flags & crate::sys::MAP_SHARED != 0
                 && prot.contains(crate::sys::Prot::PROT_WRITE)
                 && !options.contains(FileOpenOption::WRITE))
             || self.inode.metadata().map_err(fserror_to_kerror)?.type_
@@ -230,26 +236,31 @@ impl File {
             return Err(Errno::EACCES);
         }
 
-        let mode = if area.flags as u64 & crate::sys::MAP_SHARED == 0 {
+        let mode = if flags & crate::sys::MAP_SHARED == 0 {
             FileMapMode::Private
         } else if options.contains(FileOpenOption::WRITE) {
             FileMapMode::SharedWritable
         } else {
             FileMapMode::SharedReadOnly
         };
-        Ok(Arena {
-            range: area.start_vaddr as u64..area.end_vaddr as u64,
-            flags: prot.into(),
-            backing: Backing::File(Box::new(FileArenaCallback {
-                file: self.inode.clone(),
-                mode,
-                mem_start: area.start_vaddr as _,
-                file_start: area.offset as _,
-                file_end: (area.offset + (area.end_vaddr - area.start_vaddr)) as _,
-                frame_allocator: KernelFrameAllocator,
-            })),
-            ty: ArenaType::Heap,
-            name: self.path.to_string().into(),
+        let name = self.path.to_string().into();
+        let mut backing = Box::new(FileArenaCallback {
+            file: self.inode.clone(),
+            mode,
+            mem_start: 0,
+            file_start: offset,
+            file_end: offset.checked_add(length).ok_or(Errno::EOVERFLOW)?,
+            frame_allocator: KernelFrameAllocator,
+        });
+        Ok(move |addr| {
+            backing.mem_start = addr;
+            Arena {
+                range: addr..addr + length,
+                flags: prot.into(),
+                backing: Backing::File(backing),
+                ty: ArenaType::Heap,
+                name,
+            }
         })
     }
 
@@ -742,7 +753,8 @@ impl FileObject {
 /// Duplicates the file descriptor and assigns a new fd to the new file.
 pub fn do_dup(thread: &Arc<Thread>, oldfd: u64, newfd: u64, flags: Option<u64>) -> KResult<usize> {
     let mut proc = thread.parent.lock();
-    let source = proc.get_fd_ref(oldfd)?;
+    let files = thread.files.read();
+    let source = files.get(&oldfd).ok_or(Errno::EBADF)?;
     if oldfd == newfd {
         return Ok(oldfd as _);
     }
@@ -750,9 +762,8 @@ pub fn do_dup(thread: &Arc<Thread>, oldfd: u64, newfd: u64, flags: Option<u64>) 
         return Err(Errno::EBADF);
     }
     let file_clone = source.dup(flags.unwrap_or_default())?;
-    if proc.fd_exists(newfd) {
-        proc.remove_file(newfd)?;
-    }
+    // Publish dup2 as one replacement, never a transient missing slot.
+    drop(files);
     proc.install_fd(newfd, file_clone);
 
     Ok(newfd as _)

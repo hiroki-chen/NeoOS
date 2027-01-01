@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "VMA line %d (%s), errno %d\n", \
@@ -58,7 +59,85 @@ static int fill(unsigned char *p, int fd) {
     return 0;
 }
 
+// Rejoin previously split VMAs. An old untouched interval on either side
+// must never cover a page populated in another piece after the split.
+static int reuse(void) {
+    unsigned char *base = mmap(NULL, 9 * P, PROT_NONE, ANON, -1, 0);
+    CHECK(base != MAP_FAILED);
+    unsigned char *p = base + P;
+    CHECK(!mprotect(p, 7 * P, RW));
+    CHECK(!mprotect(p + 2 * P, 3 * P, PROT_READ));
+    CHECK(!mprotect(p + 3 * P, P, RW));
+    p[3 * P] = 0x5a;
+    CHECK(!mprotect(p, 7 * P, RW));
+    CHECK(mapping(p, 7, "rw-p", 0));
+
+    // Drop and restore untouched edges, leaving the dirty center alone.
+    CHECK(!munmap(p, 2 * P) && !munmap(p + 5 * P, 2 * P));
+    CHECK(mmap(p, 2 * P, RW, ANON, -1, 0) == p);
+    CHECK(mmap(p + 5 * P, 2 * P, RW, ANON, -1, 0) == p + 5 * P);
+    CHECK(!mprotect(p + 3 * P, P, PROT_NONE));
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        if (mprotect(p, 7 * P, RW) || p[3 * P] != 0x5a) _exit(1);
+        if (madvise(p, 7 * P, MADV_DONTNEED) || p[3 * P]) _exit(2);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    CHECK(!mprotect(p, 7 * P, RW) && p[3 * P] == 0x5a);
+    CHECK(!munmap(p, 7 * P));
+    CHECK(mmap(p, 7 * P, RW, ANON, -1, 0) == p);
+    for (int i = 0; i < 7; ++i) CHECK(!p[i * P]);
+    CHECK(!munmap(base, 9 * P));
+    return 0;
+}
+
+// Cross the pending range limit, then fork without touching the last
+// mappings. The child and parent must each see the complete snapshot.
+static int lazy_private(void) {
+    unsigned char *p[19];
+    for (int i = 0; i < 3; ++i) {
+        unsigned char *q = mmap(NULL, P, RW, ANON, -1, 0);
+        CHECK(q != MAP_FAILED && !munmap(q, P));
+    }
+    for (int i = 0; i < 19; ++i) {
+        p[i] = mmap(NULL, 2 * P + 1, RW, ANON, -1, 0);
+        CHECK(p[i] != MAP_FAILED);
+        for (int j = 0; j < i; ++j) CHECK(p[i] != p[j]);
+    }
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        for (int i = 0; i < 19; ++i) {
+            if (p[i][3 * P - 1]) _exit(1);
+            p[i][3 * P - 1] = i + 1;
+        }
+        for (int i = 0; i < 19; ++i)
+            if (p[i][3 * P - 1] != i + 1) _exit(2);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    for (int i = 0; i < 19; ++i) {
+        CHECK(!p[i][3 * P - 1] && !munmap(p[i], 2 * P + 1));
+    }
+
+    unsigned char *q = mmap(NULL, 3 * P, RW, ANON, -1, 0);
+    CHECK(q != MAP_FAILED && !munmap(q + P, P));
+    CHECK(mmap(q + P, P, PROT_NONE, ANON | MAP_FIXED_NOREPLACE, -1, 0) == q + P);
+    CHECK(mapping(q + P, 1, "---p", 0));
+    CHECK(!mprotect(q + P, P, RW));
+    q[0] = 1;
+    q[2 * P] = 2;
+    CHECK(!q[P] && !munmap(q, 3 * P));
+    return 0;
+}
+
 int main(void) {
+    CHECK(!lazy_private());
+    CHECK(!reuse());
     unsigned char *base = mmap(NULL, 7 * P, PROT_NONE, ANON, -1, 0);
     CHECK(base != MAP_FAILED);
     unsigned char *p = base + P;

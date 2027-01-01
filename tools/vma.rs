@@ -37,6 +37,35 @@ fn insert(areas: &mut Areas, range: Range<u64>, flags: ArenaFlags) {
 }
 
 #[test]
+fn untouched_joins_never_cover_a_faulted_page() {
+    // A split can leave either hint extending beyond its current piece.
+    // Try all subranges, including empty hints and disjoint fragments.
+    for a in 0..=8 {
+        for b in a..=8 {
+            for c in 0..=8 {
+                for d in c..=8 {
+                    let left = a..b;
+                    let right = c..d;
+                    let joined = areas::join_untouched(&left, &(1..4), &right, &(4..7));
+                    let valid = |x| {
+                        (1..4).contains(&x) && left.contains(&x)
+                            || (4..7).contains(&x) && right.contains(&x)
+                    };
+                    assert!(joined.clone().all(valid));
+                    let mut longest = 0;
+                    let mut run = 0;
+                    for page in 1..7 {
+                        run = if valid(page) { run + 1 } else { 0 };
+                        longest = longest.max(run);
+                    }
+                    assert_eq!(joined.end - joined.start, longest);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn two_neighbors_only() {
     let mut areas = Areas::default();
     for i in 0..4096 {
@@ -50,6 +79,8 @@ fn two_neighbors_only() {
         assert_eq!(CHECKS.get(), 2);
     }
     assert_eq!(areas.find(base).unwrap().range, base..base + 5);
+    assert_eq!(areas.find_mut(base + 4).unwrap().range, base..base + 5);
+    assert!(areas.find_mut(base + 5).is_none());
     CHECKS.set(0);
     areas.protect(base + 1..base + 3, 2);
     assert_eq!(CHECKS.get(), 2);

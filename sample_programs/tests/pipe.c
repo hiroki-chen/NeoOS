@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -33,6 +34,38 @@ static volatile sig_atomic_t interrupted;
 
 static void interrupt_write(int sig) {
   interrupted = sig;
+}
+
+static int short_io(void) {
+  int p[2];
+  CHECK(!pipe2(p, O_NONBLOCK));
+  unsigned char *buf = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(buf != MAP_FAILED);
+  // Grow the ring once. The first read faults in the destination.
+  CHECK(write(p[1], "abc", 3) == 3);
+  CHECK(read(p[0], buf, 3) == 3 && !memcmp(buf, "abc", 3));
+  for (int n = 1; n <= 33; ++n) {
+    memset(buf, n, n);
+    CHECK(write(p[1], buf, n) == n);
+    CHECK(read(p[0], buf + 64, 32) == (n < 32 ? n : 32));
+    if (n > 32) CHECK(read(p[0], buf + 96, 1) == 1);
+    CHECK(!memcmp(buf, buf + 64, n));
+  }
+  CHECK(!mprotect(buf + 4096, 4096, PROT_NONE));
+  CHECK(write(p[1], buf + 4095, 2) == -1 && errno == EFAULT);
+  CHECK(read(p[0], buf, 1) == -1 && errno == EAGAIN);
+  CHECK(write(p[1], "xy", 2) == 2);
+  CHECK(read(p[0], buf + 4095, 2) == -1 && errno == EFAULT);
+  CHECK(!mprotect(buf + 4096, 4096, PROT_READ | PROT_WRITE));
+  CHECK(read(p[0], buf + 4095, 2) == 2 && !memcmp(buf + 4095, "xy", 2));
+  CHECK(!mprotect(buf, 4096, PROT_READ));
+  CHECK(write(p[1], buf + 4095, 2) == 2);
+  CHECK(read(p[0], buf, 2) == -1 && errno == EFAULT);
+  CHECK(read(p[0], buf + 4096, 2) == 2 && !memcmp(buf + 4096, "xy", 2));
+  CHECK(!munmap(buf, 8192));
+  CHECK(!close(p[0]) && !close(p[1]));
+  return 0;
 }
 
 // GNU grep uses this path after matching a line in a pipe with stdout
@@ -111,6 +144,7 @@ int main(int argc, char **argv) {
     CHECK(read(atoi(argv[2]), &byte, 1) == 1 && byte == '!');
     return 0;
   }
+  CHECK(short_io() == 0);
   CHECK(splice_null() == 0);
   CHECK(spawn_test(argv[0]) == 0);
   int p[2], count, status;

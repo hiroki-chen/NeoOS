@@ -127,6 +127,9 @@ impl Options {
         if env::var("NEOOS_TURN_STATS").as_deref() == Ok("1") {
             features.push("turn_stats");
         }
+        if env::var("NEOOS_SERIAL_SYSCALLS").as_deref() == Ok("1") {
+            features.push("serial_syscalls");
+        }
         if !MAC {
             if !self.tcg {
                 features.push("x2apic");

@@ -15,6 +15,8 @@ pub mod mutex;
 #[path = "../../kernel/src/fs/pipe.rs"]
 mod pipe;
 use fs::epoll;
+#[path = "../../kernel/src/process/fd.rs"]
+mod fd;
 mod fs;
 mod pipe_tests;
 #[path = "../../kernel/src/sync/rcu.rs"]
@@ -166,6 +168,7 @@ mod e1000 {
 }
 
 mod arch {
+    pub const PAGE_SIZE: usize = 4096;
     pub mod cpu {
         pub const MAX_CPU_NUM: usize = 2;
         thread_local! {pub static CPU: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}

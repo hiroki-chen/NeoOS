@@ -86,13 +86,16 @@ pub(super) async fn select(
         let mut ready = 0;
         {
             let process = thread.parent.lock();
+            let files = thread.files.read();
             for (i, &[read, write, except]) in sets.iter().enumerate() {
                 let mut active = read | write | except;
                 while active != 0 {
                     let bit = active.trailing_zeros();
                     let mask = 1u64 << bit;
                     active &= !mask;
-                    let file = process.get_fd_ref((i * 64 + bit as usize) as u64)?;
+                    let file = files
+                        .get(&((i * 64 + bit as usize) as u64))
+                        .ok_or(Errno::EBADF)?;
                     let events = PollEvents::from_bits_truncate(readiness(
                         &process,
                         file,

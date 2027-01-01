@@ -8,6 +8,7 @@
 mod areas;
 pub mod callback;
 pub(crate) mod fault;
+pub mod space;
 pub(crate) mod writeback;
 
 use alloc::{
@@ -247,7 +248,8 @@ impl Arena {
     }
 
     fn append(&mut self, right: &Self) {
-        self.backing.append(&right.backing);
+        self.backing
+            .append(&self.range, &right.backing, &right.range);
         self.range.end = right.range.end;
     }
 
@@ -290,6 +292,9 @@ impl Arena {
         mut range: Range<u64>,
         mut visit: impl FnMut(&mut dyn PageTableBehaviors, x86_64::VirtAddr),
     ) {
+        if self.backing.untouched_private(&range) {
+            return;
+        }
         let sparse = self.backing.callback().sparse();
         while !range.is_empty() {
             let span = if sparse {
@@ -530,12 +535,12 @@ where
         }
 
         for area in self.arena.overlapping(range.clone()) {
-            if area.flags == flags {
+            let start = area.range.start.max(range.start);
+            let end = area.range.end.min(range.end);
+            if area.flags == flags || area.backing.untouched_private(&(start..end)) {
                 continue;
             }
             let sparse = area.backing.callback().sparse();
-            let start = area.range.start.max(range.start);
-            let end = area.range.end.min(range.end);
             for addr in (start..end).step_by(PAGE_SIZE) {
                 let entry = match self.page_table.get_entry(x86_64::VirtAddr::new(addr)) {
                     // Future faults will pick up the new arena flags.
@@ -552,6 +557,21 @@ where
         }
         self.arena.protect(range, flags);
         Ok(())
+    }
+
+    /// Remove an untouched range within a private anonymous VMA.
+    /// The VM lock serializes this check and removal with the first
+    /// fault. No translation, inherited frame or cached fault run can exist.
+    pub(crate) fn remove_untouched(&mut self, range: Range<u64>) -> bool {
+        let Some(area) = self.arena.find(range.start) else {
+            return false;
+        };
+        if range.end > area.range.end || !area.backing.untouched_private(&range) {
+            return false;
+        }
+        debug_assert!(self.inherited.range(range.clone()).next().is_none());
+        self.arena.remove(range, |_, _| {});
+        true
     }
 
     pub fn remove_addr(&mut self, addr: u64, len: usize) -> KResult<()> {
@@ -586,7 +606,7 @@ where
             let end = area.range.end.min(range.end);
             hole |= cursor != start;
             cursor = end;
-            if !discard {
+            if !discard || area.backing.untouched_private(&(start..end)) {
                 continue;
             }
             let callback = area.backing.callback();
@@ -625,7 +645,7 @@ where
     }
 
     /// Validate a contiguous sequence of accessible pages, starting at addr.
-    fn check_user_slice<T>(&self, addr: u64, count: usize, write: bool) -> KResult<()> {
+    pub(crate) fn check_user_slice<T>(&self, addr: u64, count: usize, write: bool) -> KResult<()> {
         let bytes = count
             .checked_mul(core::mem::size_of::<T>())
             .ok_or(Errno::EFAULT)?;

@@ -167,20 +167,28 @@ fn futex_op(op: u32, bits: u32) -> KResult<(u32, u32)> {
     Ok((cmd, mask))
 }
 
-/// Local to one continuous interval in Execution::user. Leaving the
-/// active set discards the validated word before a mapping can change.
-#[derive(Default)]
-pub(crate) struct FastSyscalls<'a> {
+/// No user references or reservation handles survive a trip through the ticket queue.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastSnapshot {
     epoch: u64,
     pid: u64,
     ppid: u64,
     pgid: u64,
     sid: u64,
+    reuse_anon: bool,
+}
+
+/// Dropped inside Execution::user, before acknowledging a remote flush.
+#[derive(Default)]
+pub(crate) struct FastSyscalls<'a> {
+    snapshot: FastSnapshot,
+    reservation: Option<Arc<crate::mm::space::Reservation>>,
+    io: crate::process::fd::IoCache,
     word: Option<&'a core::sync::atomic::AtomicU32>,
     clock: Option<Ptr<crate::sys::Timespec>>,
 }
 
-impl<'a> FastSyscalls<'a> {
+impl FastSnapshot {
     /// Take the snapshot under the process lock already held at user
     /// entry. Adoption, setpgid and setsid invalidate it under that same
     /// lock. Isolated PID namespaces still need the normal ID translation.
@@ -198,10 +206,39 @@ impl<'a> FastSyscalls<'a> {
             ppid: process.parent.0,
             pgid: process.process_group_id,
             sid: process.session.id,
-            ..Self::default()
+            reuse_anon: false,
         }
     }
 
+    fn valid(&self, thread: &Thread) -> bool {
+        !cfg!(feature = "serial_syscalls")
+            && self.pid != 0
+            && self.epoch == thread.execution.syscall_epoch()
+    }
+
+    pub(crate) fn active<'a>(self) -> FastSyscalls<'a> {
+        FastSyscalls {
+            snapshot: self,
+            ..Default::default()
+        }
+    }
+
+    /// Already back under the regular FIFO ticket. Keep address selection
+    /// and removal serialized with any syscall using validated user memory.
+    pub(crate) fn try_vm(&mut self, thread: &Thread, ctx: &Context) -> Option<u64> {
+        let nr = ctx.get_syscall_number();
+        if !matches!(nr, super::SYS_MMAP | super::SYS_MUNMAP) || !self.valid(thread) {
+            return None;
+        }
+        let result = super::mem::try_vm(thread, nr, ctx.get_syscall_params())?;
+        // Only pay for a reservation after observing an untouched unmap.
+        // A first touch followed by a normal unmap never enters this mode.
+        self.reuse_anon = nr == super::SYS_MUNMAP;
+        Some(result)
+    }
+}
+
+impl<'a> FastSyscalls<'a> {
     /// Do not block or change the syscall arguments on a miss. Signals,
     /// stopped processes and waits that must sleep require normal dispatch.
     pub(crate) fn try_call(
@@ -213,17 +250,30 @@ impl<'a> FastSyscalls<'a> {
         use core::sync::atomic::Ordering;
 
         super::syscall_hook();
-        if self.pid == 0 || self.epoch != thread.execution.syscall_epoch() {
+        if !self.snapshot.valid(thread) {
             return None;
         }
         let [addr, op, value, timeout, _, bits] = ctx.get_syscall_params();
         match ctx.get_syscall_number() {
-            super::SYS_GETPID => Some(self.pid),
+            super::SYS_GETPID => Some(self.snapshot.pid),
             super::SYS_GETTID => Some(thread.id()),
-            super::SYS_GETPPID => Some(self.ppid),
-            super::SYS_GETPGRP => Some(self.pgid),
-            super::SYS_GETPGID if addr == 0 => Some(self.pgid),
-            super::SYS_GETSID if addr == 0 => Some(self.sid),
+            super::SYS_GETPPID => Some(self.snapshot.ppid),
+            super::SYS_GETPGRP => Some(self.snapshot.pgid),
+            super::SYS_GETPGID if addr == 0 => Some(self.snapshot.pgid),
+            super::SYS_GETSID if addr == 0 => Some(self.snapshot.sid),
+            nr @ (super::SYS_MMAP | super::SYS_MUNMAP) => super::mem::try_active_vm(
+                thread,
+                self.snapshot.reuse_anon,
+                &mut self.reservation,
+                nr,
+                ctx.get_syscall_params(),
+            ),
+            nr @ (super::SYS_READ | super::SYS_WRITE) => {
+                // The buffer may overlap a previously validated futex word.
+                self.word = None;
+                let write = nr == super::SYS_WRITE;
+                super::fs::try_ready_io(thread, &mut self.io, write, addr, op, value as usize)
+            }
             // The three high-resolution monotonic clocks share one source.
             super::SYS_CLOCK_GETTIME if matches!(addr, 1 | 4 | 7) => {
                 // The output might alias a previously validated futex.
@@ -868,7 +918,7 @@ pub fn sys_execve(
         .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u64>().ok());
     let (mut inode, mut executable) = if let Some(fd) = exec_fd {
-        let FileObject::File(file) = proc.get_fd_ref(fd)? else {
+        let FileObject::File(file) = thread.files.pin(fd)? else {
             return Err(Errno::EACCES);
         };
         (file.inode(), String::from(file.path.as_ref()))
@@ -896,7 +946,7 @@ pub fn sys_execve(
         }
         if depth == 0
             && exec_fd.is_some_and(
-                |fd| matches!(proc.get_fd_ref(fd), Ok(FileObject::File(f)) if f.fd_cloexec),
+                |fd| matches!(thread.files.pin(fd), Ok(FileObject::File(f)) if f.fd_cloexec),
             )
         {
             return Err(Errno::ENOENT);
@@ -986,7 +1036,8 @@ pub fn sys_execve(
     proc.exec_path = executable;
     crate::fs::proc::PROC_FS.refresh(&proc);
     let should_close = proc
-        .opened_files
+        .files
+        .read()
         .iter()
         .filter(|&(&fd, file)| {
             (auth && fd >= 3)

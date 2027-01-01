@@ -292,11 +292,11 @@ fn scan(set: &Set, p: &Process, out: &mut Vec<EpollEvent>, max: usize, depth: us
                 }
             } else {
                 let matches = |file: &&FileObject| identity(&description(file)) == key.1;
-                let Some(file) = p
-                    .get_fd_ref(key.0)
-                    .ok()
+                let files = p.files.read();
+                let Some(file) = files
+                    .get(&key.0)
                     .filter(matches)
-                    .or_else(|| p.opened_files.values().find(matches))
+                    .or_else(|| files.values().find(matches))
                 else {
                     continue;
                 };
@@ -338,7 +338,8 @@ pub fn after_io(thread: &Thread, fd: u64) {
         return;
     }
     let p = thread.parent.lock();
-    let Ok(file) = p.get_fd_ref(fd) else {
+    let files = thread.files.read();
+    let Some(file) = files.get(&fd) else {
         return;
     };
     if matches!(file, FileObject::Epoll(_)) {

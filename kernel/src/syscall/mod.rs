@@ -708,7 +708,7 @@ async fn do_handle_syscall(
         SYS_STATX => sys_statx(thread, syscall_registers),
         SYS_GETCWD => sys_getcwd(thread, ctx, syscall_registers),
 
-        SYS_MMAP => sys_mmap(thread, ctx, syscall_registers),
+        SYS_MMAP => sys_mmap(thread, syscall_registers),
         SYS_MUNMAP => sys_munmap(thread, ctx, syscall_registers),
         SYS_MSYNC => sys_msync(thread, syscall_registers),
         SYS_MPROTECT => sys_mprotect(thread, ctx, syscall_registers),

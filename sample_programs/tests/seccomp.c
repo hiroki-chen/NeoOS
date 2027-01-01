@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -85,6 +86,48 @@ int main(int argc, char **argv) {
     }
     int status;
     CHECK(waitpid(child, &status, 0) == child && !status);
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+        void *p = mmap(NULL, 4096, PROT_READ, flags, -1, 0);
+        CHECK(p != MAP_FAILED);
+        struct insn deny_vm[] = {
+            {0x20, 0, 0, 0},
+            {0x15, 1, 0, SYS_mmap},
+            {0x15, 0, 1, SYS_munmap},
+            {0x06, 0, 0, ERROR(EPERM)},
+            {0x06, 0, 0, ALLOW},
+        };
+        CHECK(!install(deny_vm, sizeof deny_vm / sizeof *deny_vm));
+        DENIED(syscall(SYS_mmap, NULL, 4096, PROT_READ, flags, -1, 0), EPERM);
+        DENIED(munmap(p, 4096), EPERM);
+        CHECK(*(volatile unsigned char *)p == 0);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    int pair[2];
+    CHECK(!pipe(pair) && write(pair[1], "a", 1) == 1);
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        struct insn deny_io[] = {
+            {0x20, 0, 0, 0},
+            {0x15, 1, 0, SYS_read},
+            {0x15, 0, 1, SYS_write},
+            {0x06, 0, 0, ERROR(EPERM)},
+            {0x06, 0, 0, ALLOW},
+        };
+        CHECK(!install(deny_io, sizeof deny_io / sizeof *deny_io));
+        char byte = 'b';
+        DENIED(read(pair[0], &byte, 1), EPERM);
+        DENIED(write(pair[1], &byte, 1), EPERM);
+        _exit(0);
+    }
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    char bytes[2];
+    CHECK(!close(pair[1]) && read(pair[0], bytes, 2) == 1 && bytes[0] == 'a');
+    CHECK(!close(pair[0]));
     child = fork();
     CHECK(child >= 0);
     if (!child) {

@@ -28,8 +28,8 @@ const SOL_SOCKET: u64 = 1;
 const SO_TYPE: u64 = 3;
 
 fn socket(thread: &Arc<Thread>, fd: u64) -> KResult<Box<dyn Socket>> {
-    match thread.parent.lock().get_fd_ref(fd)? {
-        FileObject::Socket(s) => Ok(s.clone()),
+    match thread.files.pin(fd)? {
+        FileObject::Socket(s) => Ok(s),
         _ => Err(Errno::ENOTSOCK),
     }
 }
@@ -339,14 +339,15 @@ pub fn sys_bind(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult
             .map(|_| 0);
     }
     let addr = address(thread, r[1], r[2])?;
-    let mut proc = thread.parent.lock();
     if (1..1024).contains(&addr.port()) && !thread.capable(cap::NET_BIND_SERVICE) {
         return Err(Errno::EACCES);
     }
-    let FileObject::Socket(s) = proc.get_fd(r[0])? else {
-        return Err(Errno::ENOTSOCK);
-    };
-    s.bind(addr).map(|_| 0)
+    thread.files.update(r[0], |file| {
+        let FileObject::Socket(s) = file else {
+            return Err(Errno::ENOTSOCK);
+        };
+        s.bind(addr).map(|_| 0)
+    })
 }
 
 pub fn sys_listen(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
@@ -411,23 +412,24 @@ pub fn sys_setsockopt(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> K
     }
     let bytes = thread.vm().lock().get_slice::<u8>(r[3], r[4] as usize)?;
     let value = bytes.to_vec();
-    let mut proc = thread.parent.lock();
-    let FileObject::Socket(s) = proc.get_fd(r[0])? else {
-        return Err(Errno::ENOTSOCK);
-    };
-    if (r[1], r[2]) == (0, 2) {
-        // IPPROTO_IP, IP_TTL
-        if let Some(raw) = s.as_any_mut().downcast_mut::<RawSocket>() {
-            return raw.set_ttl(&value).map(|_| 0);
+    thread.files.update(r[0], |file| {
+        let FileObject::Socket(s) = file else {
+            return Err(Errno::ENOTSOCK);
+        };
+        if (r[1], r[2]) == (0, 2) {
+            // IPPROTO_IP, IP_TTL
+            if let Some(raw) = s.as_any_mut().downcast_mut::<RawSocket>() {
+                return raw.set_ttl(&value).map(|_| 0);
+            }
         }
-    }
-    if (r[1], r[2]) == (SOL_SOCKET, SO_TYPE) {
-        return Err(Errno::ENOPROTOOPT);
-    }
-    if s.ty() == crate::net::SocketType::Unix && r[1] != SOL_SOCKET {
-        return Err(Errno::ENOPROTOOPT);
-    }
-    s.setsockopt(SocketOptions::from(r[2]), value).map(|_| 0)
+        if (r[1], r[2]) == (SOL_SOCKET, SO_TYPE) {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        if s.ty() == crate::net::SocketType::Unix && r[1] != SOL_SOCKET {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        s.setsockopt(SocketOptions::from(r[2]), value).map(|_| 0)
+    })
 }
 
 pub fn sys_getsockopt(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
@@ -570,9 +572,9 @@ fn send_rights(thread: &Thread, ptr: u64, len: u64) -> KResult<Rights> {
         return Err(Errno::EINVAL);
     }
     let mut files = Vec::new();
-    let process = thread.parent.lock();
+    let table = thread.files.read();
     for id in ids {
-        let file = process.get_fd_ref(id as u64)?;
+        let file = table.get(&(id as u64)).ok_or(Errno::EBADF)?;
         // Do not create descriptor cycles until Unix socket GC is available.
         if matches!(file,FileObject::Socket(s) if s.ty()==crate::net::SocketType::Unix) {
             return Err(Errno::EOPNOTSUPP);

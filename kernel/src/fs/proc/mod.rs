@@ -209,7 +209,7 @@ impl ProcFileSystem {
         if let Some(p) = process.upgrade() {
             let mut p = p.lock();
             p.fd_dir = Arc::downgrade(&fds);
-            for (&fd, file) in &p.opened_files {
+            for (&fd, file) in p.files.read().iter() {
                 fds.set_fd(fd, file);
             }
         }

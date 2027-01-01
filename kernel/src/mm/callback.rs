@@ -15,8 +15,7 @@ use crate::{
 
 use super::ArenaFlags;
 
-/// Most anonymous mappings only need the optional shared page owner.
-/// Store it inline so splitting a private mapping needs no callback allocation.
+/// Store anonymous metadata inline so splits need no callback allocation.
 /// Keep the larger file metadata out of the VMA tree nodes.
 #[derive(Clone, Debug)]
 pub enum Backing {
@@ -50,11 +49,22 @@ impl Backing {
         }
     }
 
-    pub(super) fn append(&mut self, right: &Self) {
-        if let (Self::File(a), Self::File(b)) = (self, right) {
+    pub(super) fn append(&mut self, left_area: &Range<u64>, right: &Self, right_area: &Range<u64>) {
+        match (self, right) {
+            (Self::Anonymous(a), Self::Anonymous(b)) => {
+                a.untouched =
+                    super::areas::join_untouched(&a.untouched, left_area, &b.untouched, right_area);
+            }
             // Preserve the left origin for lazy faults and extend the read limit.
-            a.file_end = b.file_end;
+            (Self::File(a), Self::File(b)) => a.file_end = b.file_end,
+            _ => {}
         }
+    }
+
+    /// The caller has already clipped the request to this VMA.
+    pub(super) fn untouched_private(&self, range: &Range<u64>) -> bool {
+        matches!(self, Self::Anonymous(a) if a.shared.is_none()
+            && a.untouched.start <= range.start && range.end <= a.untouched.end)
     }
 
     pub(super) fn callback(&self) -> &dyn ArenaCallback {
@@ -126,6 +136,8 @@ pub struct FileArenaCallback {
 pub struct UserArenaCallback<A> {
     frame_allocator: A,
     pub(super) shared: Option<Arc<SharedAnon>>,
+    // Valid only inside the containing VMA. Empty means unknown.
+    pub(super) untouched: Range<u64>,
 }
 
 /// One object per MAP_SHARED | MAP_ANONYMOUS mapping. Fork preserves the
@@ -242,10 +254,11 @@ impl<A> UserArenaCallback<A>
 where
     A: FrameAlloc,
 {
-    pub fn new(frame_allocator: A) -> Self {
+    pub fn new(frame_allocator: A, untouched: Range<u64>) -> Self {
         Self {
             frame_allocator,
             shared: None,
+            untouched,
         }
     }
 }
@@ -254,6 +267,7 @@ impl UserArenaCallback<KernelFrameAllocator> {
     pub fn shared(range: Range<u64>) -> Self {
         Self {
             frame_allocator: KernelFrameAllocator,
+            untouched: 0..0,
             shared: Some(Arc::new(SharedAnon {
                 pages: Mutex::new(SharedPages {
                     frames: BTreeMap::new(),

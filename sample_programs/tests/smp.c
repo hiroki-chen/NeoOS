@@ -344,6 +344,174 @@ static void remap(int rounds) {
     CHECK(!munmap(p, PAGE));
 }
 
+// The old endpoints stay alive via other descriptors. A successful
+// weak upgrade alone cannot tell whether dup2 replaced the cached fd.
+static void *pipe_peer(void *arg) {
+    int *fd = arg;
+    char byte = 'a';
+    for (int i = 0; i < 32; ++i) {
+        CHECK(write(fd[1], &byte, 1) == 1);
+        CHECK(read(fd[0], &byte, 1) == 1 && byte == 'a');
+    }
+    atomic_store(&ready, 1);
+    wait_for(&go, 1);
+    byte = 'b';
+    CHECK(write(fd[1], &byte, 1) == 1);
+    CHECK(read(fd[0], &byte, 1) == 1 && byte == 'x');
+    atomic_store(&ready, 2);
+    wait_for(&go, 2);
+    CHECK(read(fd[0], &byte, 1) == -1 && errno == EBADF);
+    CHECK(write(fd[1], &byte, 1) == -1 && errno == EBADF);
+    return NULL;
+}
+
+static void pipe_replacement(void) {
+    int old[2], next[2], fd[2];
+    CHECK(!pipe2(old, O_NONBLOCK) && !pipe2(next, O_NONBLOCK));
+    CHECK(write(next[1], "x", 1) == 1);
+    for (int i = 0; i < 2; ++i) CHECK((fd[i] = dup(old[i])) >= 0);
+    atomic_store(&ready, 0);
+    atomic_store(&go, 0);
+    pthread_t worker;
+    CHECK(!pthread_create(&worker, NULL, pipe_peer, fd));
+    wait_for(&ready, 1);
+    for (int i = 0; i < 2; ++i) CHECK(dup2(next[i], fd[i]) == fd[i]);
+    atomic_store(&go, 1);
+    wait_for(&ready, 2);
+    CHECK(!close(fd[0]) && !close(fd[1]));
+    atomic_store(&go, 2);
+    CHECK(!pthread_join(worker, NULL));
+    char byte;
+    CHECK(read(old[0], &byte, 1) == -1 && errno == EAGAIN);
+    CHECK(read(next[0], &byte, 1) == 1 && byte == 'b');
+    for (int i = 0; i < 2; ++i) CHECK(!close(old[i]) && !close(next[i]));
+}
+
+// Keep all results live until every worker has finished. Anonymous
+// inserts race slow file validation for the very same address hint.
+enum { MAPS = 32 };
+static unsigned char *placements[N][MAPS];
+static int mapped_fd;
+
+static void *place_mappings(void *arg) {
+    uintptr_t id = (uintptr_t)arg;
+    atomic_fetch_add(&ready, 1);
+    wait_for(&go, 1);
+    for (int i = 0; i < MAPS; ++i) {
+        int from_file = id == 0;
+        unsigned char *p = mmap((void *)(uintptr_t)0x80000000, PAGE, RW,
+                                from_file ? MAP_PRIVATE : ANON,
+                                from_file ? mapped_fd : -1, 0);
+        CHECK(p != MAP_FAILED);
+        placements[id][i] = p;
+    }
+    return NULL;
+}
+
+static void concurrent_mappings(void) {
+    pthread_t workers[N];
+    mapped_fd = open("/busybox", O_RDONLY);
+    CHECK(mapped_fd >= 0);
+    atomic_store(&ready, 0);
+    atomic_store(&go, 0);
+    for (uintptr_t i = 0; i < N; ++i)
+        CHECK(!pthread_create(&workers[i], NULL, place_mappings, (void *)i));
+    wait_for(&ready, N);
+    atomic_store(&go, 1);
+    for (int i = 0; i < N; ++i) CHECK(!pthread_join(workers[i], NULL));
+    CHECK(!close(mapped_fd));
+    for (int i = 0; i < N * MAPS; ++i) {
+        unsigned char *p = placements[i / MAPS][i % MAPS];
+        for (int j = 0; j < i; ++j)
+            CHECK(p != placements[j / MAPS][j % MAPS]);
+        if (i < MAPS) CHECK(!memcmp(p, expected, 16));
+        else CHECK(!*p);
+        *p = i + 1;
+    }
+    for (int i = 0; i < N * MAPS; ++i) {
+        unsigned char *p = placements[i / MAPS][i % MAPS];
+        CHECK(*p == i + 1 && !munmap(p, PAGE));
+    }
+}
+
+// Race reuse of a just-released range against another CPU claiming it.
+// Either allocation can win. Both must remain visible and disjoint.
+enum { CLAIMS = 256 };
+static unsigned char *candidate, *claimed;
+
+static void *claim_address(void *unused) {
+    (void)unused;
+    for (int i = 1; i <= CLAIMS; ++i) {
+        wait_for(&go, i);
+        claimed = mmap(candidate, PAGE, RW, ANON | MAP_FIXED_NOREPLACE, -1, 0);
+        CHECK(claimed == candidate || (claimed == MAP_FAILED && errno == EEXIST));
+        if (claimed != MAP_FAILED) *claimed = 0xa5;
+        atomic_store(&ready, i);
+    }
+    return NULL;
+}
+
+static void reuse_race(void) {
+    pthread_t worker;
+    atomic_store(&ready, 0);
+    atomic_store(&go, 0);
+    CHECK(!pthread_create(&worker, NULL, claim_address, NULL));
+    for (int i = 1; i <= CLAIMS; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            candidate = mmap(NULL, PAGE, RW, ANON, -1, 0);
+            CHECK(candidate != MAP_FAILED && !munmap(candidate, PAGE));
+        }
+        atomic_store(&go, i);
+        unsigned char *p = mmap(NULL, PAGE, RW, ANON, -1, 0);
+        CHECK(p != MAP_FAILED);
+        wait_for(&ready, i);
+        CHECK((claimed == MAP_FAILED) == (p == candidate));
+        CHECK(!*p);
+        *p = 0x5a;
+        if (claimed != MAP_FAILED) {
+            CHECK(*claimed == 0xa5 && !munmap(claimed, PAGE));
+        }
+        CHECK(*p == 0x5a && !munmap(p, PAGE));
+    }
+    CHECK(!pthread_join(worker, NULL));
+}
+
+static void *fault_neighbor(void *unused) {
+    (void)unused;
+    atomic_store(&ready, 1);
+    wait_for(&go, 1);
+    for (int i = 0; i < PAGES; ++i) {
+        CHECK(!base[i * PAGE]);
+        base[i * PAGE] = 73;
+    }
+    return NULL;
+}
+
+// Repeatedly split and merge the end of a mapping while another CPU
+// faults in its first part. The two ranges never share an address.
+static void untouched_tail(void) {
+    size_t len = PAGES * PAGE;
+    unsigned char *p = mmap(NULL, 2 * len, RW, ANON, -1, 0);
+    CHECK(p != MAP_FAILED);
+    base = p;
+    atomic_store(&go, 0);
+    atomic_store(&ready, 0);
+    pthread_t worker;
+    CHECK(!pthread_create(&worker, NULL, fault_neighbor, NULL));
+    wait_for(&ready, 1);
+    atomic_store(&go, 1);
+    for (int i = 0; i < 128; ++i) {
+        CHECK(!munmap(p + len, len));
+        CHECK(mmap(p + len, len, RW, ANON, -1, 0) == p + len);
+    }
+    CHECK(!pthread_join(worker, NULL));
+    for (int i = 0; i < PAGES; ++i) CHECK(p[i * PAGE] == 73);
+    CHECK(!munmap(p, 2 * len));
+    CHECK(mmap(p, 2 * len, RW, ANON, -1, 0) == p);
+    for (int i = 0; i < PAGES; ++i) CHECK(!p[i * PAGE]);
+    CHECK(!munmap(p, 2 * len));
+}
+
 static void *writer(void *unused) {
     (void)unused;
     base[0] = 1;
@@ -391,6 +559,10 @@ int main(int argc, char **argv) {
     interrupt_wait();
     clock_protection();
     remap(24);
+    pipe_replacement();
+    concurrent_mappings();
+    reuse_race();
+    untouched_tail();
     protect();
     puts("smp test PASSED");
     return 0;

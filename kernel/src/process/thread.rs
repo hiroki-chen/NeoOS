@@ -44,6 +44,7 @@ use crate::{
     memory::{KernelFrameAllocator, USER_STACK_SIZE, USER_STACK_START},
     mm::{
         callback::{Backing, SystemArenaCallback, UserArenaCallback},
+        space::VmSpace,
         Arena, ArenaFlags, ArenaType, FutureWithPageTable, MemoryManager,
     },
     process::ld::{ExecArgs, AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID},
@@ -108,7 +109,7 @@ pub enum ThreadState {
     ZOMBIE,
 }
 
-pub type AddressSpace = Arc<Mutex<MemoryManager<KernelPageTable>>>;
+pub type AddressSpace = Arc<VmSpace>;
 
 struct VmBinding {
     space: AddressSpace,
@@ -121,6 +122,7 @@ pub struct Thread {
     id: AtomicU64,
     /// The parent process.
     pub parent: Arc<Mutex<Process>>,
+    pub(crate) files: Arc<super::fd::FdTable>,
     /// The inner thread context.
     pub inner: Arc<Mutex<ThreadInner>>,
     /// The page fault handler cannot acquire the process lock. Keep a
@@ -192,7 +194,7 @@ impl Thread {
         let binding = self.vm.read();
         if binding.borrowed || process.threads.len() > 1 {
             drop(binding);
-            Arc::new(Mutex::new(MemoryManager::new(false)))
+            Arc::new(VmSpace::new(MemoryManager::new(false)))
         } else {
             binding.space.clone()
         }
@@ -293,10 +295,11 @@ impl Thread {
 
         // Leave the unused portion of the stack demand-zero. Only the
         // initial argument pages need physical frames before user entry.
+        let stack = USER_STACK_START as u64..mapped_start as u64;
         vm.add(Arena {
-            range: USER_STACK_START as u64..mapped_start as u64,
+            range: stack.clone(),
             flags: flags.clone(),
-            backing: Backing::Anonymous(UserArenaCallback::new(KernelFrameAllocator)),
+            backing: Backing::Anonymous(UserArenaCallback::new(KernelFrameAllocator, stack)),
             ty: ArenaType::Stack,
             name: "[stack]".into(),
         });
@@ -354,6 +357,7 @@ impl Thread {
             pid_ns: self.pid_ns.clone(),
             id: id.into(),
             parent: self.parent.clone(),
+            files: self.files.clone(),
             inner: Arc::new(Mutex::new(ThreadInner {
                 sigmask,
                 caps,
@@ -412,9 +416,10 @@ impl Thread {
         let vm = if borrow {
             lock.vm.clone()
         } else {
-            Arc::new(Mutex::new(lock.vm.lock().clone()))
+            Arc::new(VmSpace::new(lock.vm.lock().clone()))
         };
         let execution = Arc::new(Execution::default());
+        let files = Arc::new(self.files.fork());
         let forked_process = Arc::new(Mutex::new(Process {
             process_id: id,
             execution: execution.clone(),
@@ -437,7 +442,7 @@ impl Thread {
             cwd: lock.cwd.clone(),
             umask: lock.umask,
             limits: lock.limits,
-            opened_files: lock.opened_files.clone(),
+            files: files.clone(),
             fd_dir: Weak::new(),
             wait_status: 0,
             stopped: false,
@@ -467,6 +472,7 @@ impl Thread {
             pid_ns,
             id: id.into(),
             parent: forked_process,
+            files,
             inner: Arc::new(Mutex::new(ThreadInner {
                 task: Weak::new(),
                 sigmask,
@@ -594,7 +600,7 @@ impl Thread {
                 super::walk(ROOT_INODE.clone(), "", path, true, &creds)
                     .map(|(inode, path, _)| (inode, path))
             })?;
-        let vm = Arc::new(Mutex::new(vm));
+        let vm = Arc::new(VmSpace::new(vm));
 
         // So we must pretend that 'interrupt' occurs here so that CPU allows to perform `IRETQ`.
         // To this end, we must carefully construct the stack upon return, whose layout should be:
@@ -618,12 +624,13 @@ impl Thread {
         context.regs.rflags = Context::USER_RFLAGS;
 
         // Get stdio files.
-        let stdio = init_stdio();
+        let files = Arc::new(super::fd::FdTable::new(init_stdio()));
 
         let execution = Arc::new(Execution::default());
         let thread = Thread {
             pid_ns: Default::default(),
             id: AtomicU64::new(0),
+            files: files.clone(),
             parent: Arc::new(Mutex::new(Process {
                 process_id: DEBUG_PROC_ID,
                 execution: execution.clone(),
@@ -647,7 +654,7 @@ impl Thread {
                 umask: 0o022,
                 limits: Default::default(),
                 name: name.into(),
-                opened_files: stdio,
+                files,
                 fd_dir: Weak::new(),
                 wait_status: 0,
                 stopped: false,
@@ -878,7 +885,7 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
 
     let thread_future = async move {
         loop {
-            let fast = {
+            let mut fast = {
                 let process = thread.parent.lock();
                 if process.exited() {
                     break;
@@ -887,14 +894,32 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
                 if thread.inner.lock().filters.count() != 0 {
                     Default::default()
                 } else {
-                    crate::syscall::FastSyscalls::new(&process)
+                    crate::syscall::FastSnapshot::new(&process)
                 }
             };
             let mut ctx = thread.take();
             // Leave the active set before blocking on the process lock
             // or dispatching a slow syscall. Always acknowledge hardware IRQs,
             // even when an exec or group exit retired us during the trap.
-            let user_cycles = thread.execution.user(|| ctx.run_user(&thread, fast));
+            let mut user_cycles = 0u64;
+            loop {
+                let cycles = thread
+                    .execution
+                    .user(|| ctx.run_user(&thread, fast.active()));
+                user_cycles = user_cycles.saturating_add(cycles);
+                // A short VM edit still gets its ordinary FIFO turn. Avoid
+                // the async dispatcher and repeated process/context locks.
+                // Rebuild all user-pointer caches on the next active entry.
+                if ctx.get_trapno() != crate::arch::interrupt::SYSCALL
+                    || thread.retired.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                let Some(result) = fast.try_vm(&thread, &ctx.user_context) else {
+                    break;
+                };
+                ctx.user_context.regs.rax = result;
+            }
             thread.parent.lock().cpu.charge_user(user_cycles);
             if thread.retired.load(Ordering::Acquire) {
                 crate::arch::interrupt::dispatcher::finish_interrupt(ctx.get_trapno());

@@ -156,7 +156,7 @@ pub(crate) async fn fcntl(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KRe
     let cmd = cmd as i32;
     let (owner, inode, options) = {
         let p = thread.parent.lock();
-        let FileObject::File(f) = p.get_fd_ref(fd)? else {
+        let FileObject::File(f) = p.files.pin(fd)? else {
             return Err(Errno::EBADF);
         };
         (p.process_id, f.inode(), f.file_option.clone())
@@ -193,7 +193,7 @@ pub(crate) async fn fcntl(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KRe
         // Serialize installation with close, including after a blocking wait.
         let conflict = {
             let p = thread.parent.lock();
-            if !matches!(p.get_fd_ref(fd)?, FileObject::File(f) if Arc::ptr_eq(&options, &f.file_option))
+            if !matches!(p.files.read().get(&fd).ok_or(Errno::EBADF)?, FileObject::File(f) if Arc::ptr_eq(&options, &f.file_option))
             {
                 return Err(Errno::EBADF);
             }

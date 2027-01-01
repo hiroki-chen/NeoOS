@@ -689,6 +689,52 @@ resident, writable user page. Timed waits, waits that need to sleep
 and pending signals use the regular syscall path. The fast paths are also
 disabled for filtered threads and isolated PID namespaces.
 
+Each process has an independently locked descriptor table. Siblings
+share it. Fork copies the slots and retains the open descriptions. Read,
+write and socket lookup pin the target before releasing the table lock.
+Descriptor allocation, procfs bookkeeping and record locks still use
+the process lock. When both locks are needed, take the process lock
+first. A dup2 replacement publishes the new slot and advances the table
+generation before releasing the write lock. Last-close cleanup runs
+after the table write lock is released.
+
+Ready anonymous pipe transfers of up to 32 bytes and eight-byte eventfd
+operations can complete in the active set. The whole buffer must fit in
+one resident page. Each direction caches one validated prefix and a weak
+endpoint reference. A hit pins the endpoint and rechecks the descriptor
+generation. This keeps the cache from delaying EOF and detects descriptor
+reuse even if another descriptor keeps the old endpoint alive. On a miss
+the kernel tries the table and VM locks separately. It releases both
+before trying the endpoint lock. Fast transfers share the ordinary edge
+counters. Pipe operations that need to block, allocate, signal a broken
+pipe or wake multiple waiters fall back before changing the queue.
+
+A plain private anonymous mmap can finish in the active set. The VM
+lock protects placement. File mappings finish validation before choosing
+an address under the same lock. After an untouched munmap succeeds under
+the ticket, the next active run can reserve an unhinted private anonymous
+range. The address space tracks up to eight disjoint reservations. Each
+one stays clear of the VMA tree and the other reservations even while
+vacant. The owner can unmap its exact range and remap it with the same
+rounded length and permissions using one atomic operation per call.
+
+Every ordinary VM lock acquisition revokes the reservations and inserts
+the live ones into the tree before exposing it. This includes user buffer
+validation, first faults, /proc, fixed mappings and fork. An edit racing
+revocation either takes effect before the swap or retries on the normal
+path. A stale handle can never reactivate a revoked range. Losing the
+local handle on a trap leaves the mapping owned by the address space.
+Under the ticket, removing an untouched range entirely within a tree VMA
+can leave disjoint reservations alone. A failed refill retries the VM
+lock for at most 128 pauses before leaving the active set.
+
+Other unmaps still take the ticket. Only scalar values survive the trip
+through the queue. A suspended syscall gives up its ticket, so code
+that keeps a user slice across an await still needs a separate lifetime
+audit before allowing more calls to run concurrently. Exec, group exit,
+fork snapshots and changes to live translations retain their existing
+coordination and active CPU acknowledgements.
+
 At user entry the thread snapshots the process IDs and a generation
 counter under the process lock. Signal delivery, stops, adoption and
 changes to the process group or session advance the affected process's
@@ -697,11 +743,31 @@ Queries with an explicit nonzero target PID always perform a lookup.
 
 To measure ticket contention, run the same probe on a diagnostic build
 and on a normal release build with the same CPU count.
+Set `NEOOS_SERIAL_SYSCALLS=1` at build time to route every syscall through
+the ordinary dispatcher under the kernel turn. Combine it with
+`NEOOS_TURN_STATS=1` to check the difference in ticket counts. This
+debug setting leaves scheduling, concurrent user execution, demand
+paging and ticket release on suspension unchanged.
 
 ```sh
 gcc -O2 -static -pthread sample_programs/tests/syscall_scaling.c -o /tmp/syscall_scaling
 NEOOS_TURN_STATS=1 python3 tools/ktest.py run --program /tmp/syscall_scaling
 python3 tools/ktest.py run --program /tmp/syscall_scaling
+```
+
+Use the optional `io` argument for separate per-worker anonymous pipes,
+eventfd counters and 128 MiB private mappings. A write/read or untouched
+mmap/munmap pair counts as two syscalls. Run each build with the same
+vCPU count and check for `Seccomp: 0` before comparing fast paths.
+Use `vm` to compare the untouched pair with a pair that writes the
+first byte before unmapping. The latter includes the cost of a page
+fault and of invalidating a live translation.
+
+```sh
+printf 'exec /probe io\n' > /tmp/neoos-io.sh
+python3 tools/ktest.py run --no-build --program /tmp/syscall_scaling --script /tmp/neoos-io.sh
+printf 'exec /probe vm\n' > /tmp/neoos-vm.sh
+python3 tools/ktest.py run --no-build --program /tmp/syscall_scaling --script /tmp/neoos-vm.sh
 ```
 
 The probe reports Seccomp mode, then raw syscall throughput over a shared
@@ -816,6 +882,19 @@ Locating a boundary takes O(log n). Each insertion checks at most its two
 neighbors for merging. Changing permissions or unmapping a range visits
 the affected mappings and their boundaries. Updating resident pages can
 still require work proportional to the number of pages.
+
+Each private anonymous mapping tracks one interval known to have no
+translations, inherited frames or pending faults. A first fault clears
+this hint under the VM lock before a CPU can cache the mapping or prepare
+a page. Splits retain the hint within each piece. Merges clip it to each
+piece and keep the larger interval if the two are separated.
+
+For `munmap` wholly inside this interval the kernel removes the mapping
+under the same VM lock, skipping page-table scans and remote interrupts.
+This still holds when a previous mapping populated page tables at those
+addresses. Unmapping resident pages still requires all active CPUs to
+acknowledge the change. The optimization leaves empty page tables in
+place for reuse until address-space teardown.
 
 `madvise(MADV_DONTNEED)` discards private anonymous pages while preserving
 the mapping and its permissions. Subsequent faults return zeroes. Private

@@ -144,10 +144,7 @@ pub fn sys_lseek(
     let offset = syscall_registers[1];
     let whence = syscall_registers[2];
 
-    let mut proc = thread.parent.lock();
-    let file = proc.get_fd(fd)?;
-
-    if let FileObject::File(file) = file {
+    if let FileObject::File(mut file) = thread.files.pin(fd)? {
         let position = match whence {
             // The file offset is set to `offset` bytes.
             SEEK_SET => Seek::Start(offset as _),
@@ -347,7 +344,7 @@ fn prepare_open(
     let options = oflags.to_open_options();
 
     // Fail before creating or truncating a file if the table is full.
-    if proc.opened_files.len() as u64 >= proc.limits.nofile() {
+    if thread.files.read().len() as u64 >= proc.limits.nofile() {
         proc.free_fds(0).next().ok_or(Errno::EMFILE)?;
     }
     let create = oflags.contains(Oflags::O_CREATE);
@@ -499,8 +496,7 @@ pub fn sys_truncate(thread: &Thread, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<u
 
 pub fn sys_ftruncate(thread: &Arc<Thread>, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
     let size = usize::try_from(regs[1] as i64).map_err(|_| Errno::EINVAL)?;
-    let proc = thread.parent.lock();
-    match proc.get_fd_ref(regs[0])? {
+    match thread.files.pin(regs[0])? {
         FileObject::File(file) => file.resize(size).map(|()| 0),
         _ => Err(Errno::EINVAL),
     }
@@ -510,8 +506,7 @@ pub async fn sys_sync_file(thread: &Arc<Thread>, fd: u64, data_only: bool) -> KR
     // Pin the open inode across a possible handoff, even if a sibling
     // closes or reuses fd. Never hold the process lock across disk I/O.
     let inode = {
-        let proc = thread.parent.lock();
-        match proc.get_fd_ref(fd)? {
+        match thread.files.pin(fd)? {
             FileObject::File(file) if !file.ty.is_stream() => file.inode(),
             _ => return Err(Errno::EINVAL),
         }
@@ -563,15 +558,18 @@ pub fn sys_close_range(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResul
     }
     let range = first as u64..=last as u64;
     if flags & CLOEXEC != 0 {
-        for (_, file) in proc.opened_files.range_mut(range) {
-            match file {
-                FileObject::File(f) => f.fd_cloexec = true,
-                FileObject::Socket(s) => s.set_cloexec(true),
-                FileObject::Epoll(e) => e.epoll_cloexec = true,
-            }
-        }
+        thread.files.update_range(range, |file| match file {
+            FileObject::File(f) => f.fd_cloexec = true,
+            FileObject::Socket(s) => s.set_cloexec(true),
+            FileObject::Epoll(e) => e.epoll_cloexec = true,
+        });
     } else {
-        let fds: Vec<_> = proc.opened_files.range(range).map(|(&fd, _)| fd).collect();
+        let fds: Vec<_> = thread
+            .files
+            .read()
+            .range(range)
+            .map(|(&fd, _)| fd)
+            .collect();
         for fd in fds {
             proc.remove_file(fd)?;
         }
@@ -599,7 +597,7 @@ pub fn sys_signalfd(
     let mut proc = thread.parent.lock();
     if fd as i32 != -1 {
         let fd = fd as u32 as u64;
-        let FileObject::File(file) = proc.get_fd_ref(fd)? else {
+        let FileObject::File(file) = thread.files.pin(fd)? else {
             return Err(Errno::EINVAL);
         };
         file.signalfd().ok_or(Errno::EINVAL)?.subscribe(mask);
@@ -634,7 +632,7 @@ pub fn sys_eventfd(thread: &Thread, initial: u32, flags: u32) -> KResult<usize> 
     Ok(thread.parent.lock().add_file(FileObject::File(file))? as usize)
 }
 
-/// Reserve both descriptor numbers under the caller's file table lock.
+/// The caller holds the process lock, excluding other descriptor allocators.
 /// Copy the result before publishing either end, so EFAULT leaks no fds.
 pub(super) fn pair_fds(
     proc: &crate::process::Process,
@@ -646,6 +644,7 @@ pub(super) fn pair_fds(
         free.next().ok_or(Errno::EMFILE)?,
         free.next().ok_or(Errno::EMFILE)?,
     ];
+    drop(free);
     write_user_record(thread, addr, [fds[0] as i32, fds[1] as i32])?;
     Ok(fds)
 }
@@ -697,13 +696,12 @@ pub async fn sys_ioctl(
     if matches!(cmd as u32, FIOCLEX | FIONCLEX) {
         // FD_CLOEXEC belongs to the descriptor table entry, so update it before cloning.
         let flags = u64::from(cmd as u32 == FIOCLEX);
-        let mut proc = thread.parent.lock();
-        return proc
-            .get_fd(file_fd)?
-            .fcntl(thread, file_fd, FcntlCommand::FSetfd as u64, flags);
+        return thread.files.update(file_fd, |file| {
+            file.fcntl(thread, file_fd, FcntlCommand::FSetfd as u64, flags)
+        });
     }
 
-    let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
+    let file = thread.files.pin(file_fd)?;
     const FIONBIO: u32 = 0x5421;
     if cmd as u32 == FIONBIO {
         let input = thread.vm().lock().get_slice::<i32>(arg1, 1)?;
@@ -777,9 +775,9 @@ pub async fn sys_poll(
                 0
             } else {
                 let proc = thread.parent.lock();
-                match proc.get_fd_ref(fd.fd as u64) {
-                    Ok(file) => readiness(&proc, file, fd.events),
-                    Err(_) => PollEvents::INVAL.bits(),
+                match thread.files.read().get(&(fd.fd as u64)) {
+                    Some(file) => readiness(&proc, file, fd.events),
+                    None => PollEvents::INVAL.bits(),
                 }
             };
             ready += usize::from(fd.revents != 0);
@@ -797,6 +795,84 @@ pub async fn sys_poll(
     }
 }
 
+/// Only short, ready transfers from a single resident page are eligible.
+/// A miss never waits on the descriptor, address space or endpoint lock.
+pub(super) fn try_ready_io(
+    thread: &Thread,
+    cache: &mut crate::process::fd::IoCache,
+    write: bool,
+    fd: u64,
+    addr: u64,
+    len: usize,
+) -> Option<u64> {
+    use crate::arch::mm::paging::PageTableBehaviors;
+
+    let mut local = [0u8; 32];
+    if len == 0 || len > local.len() || addr as usize % PAGE_SIZE > PAGE_SIZE - len {
+        return None;
+    }
+    let inode = cache.pin(
+        write,
+        fd,
+        addr,
+        len,
+        || thread.files.generation(),
+        || {
+            let files = thread.files.try_read()?;
+            let FileObject::File(file) = files.get(&fd)? else {
+                return None;
+            };
+            if file.path_only() {
+                return None;
+            }
+            match file.ty {
+                FileType::PIPE if file.pipe()?.backing().is_none() => {}
+                FileType::EVENTFD if len == 8 => {}
+                _ => return None,
+            }
+            let inode = file.inode.clone();
+            drop(files);
+            if !crate::memory::check_within_user(addr, len) {
+                return None;
+            }
+            let space = thread.vm();
+            let mut vm = space.try_lock()?;
+            let entry = vm
+                .page_table()
+                .get_entry(x86_64::VirtAddr::new(addr))
+                .ok()?;
+            if !entry.present() || !entry.user() || (!write && !entry.writable()) {
+                return None;
+            }
+            vm.check_user_slice::<u8>(addr, len, !write).ok()?;
+            Some(inode)
+        },
+    )?;
+    let buf = &mut local[..len];
+    // The VMA and PTE cover this exact range or a longer prefix. Live
+    // translations cannot be removed or protected until we leave the
+    // active set, which also discards the cache. Never retain a user
+    // reference across calls. The kernel stack cannot alias a user page.
+    if write {
+        unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), len) };
+    }
+    let (n, peer) = if let Some(pipe) = inode.as_any_ref().downcast_ref::<pipe::PipeEnd>() {
+        pipe.try_ready(write, buf)?
+    } else {
+        let event = inode.as_any_ref().downcast_ref::<eventfd::EventFd>()?;
+        event.try_ready(write, buf.try_into().ok()?)?;
+        (8, None)
+    };
+    if !write {
+        // Same validation as above, with write permission and n <= len.
+        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), addr as *mut u8, n) };
+    }
+    if let Some(peer) = peer {
+        peer.wake();
+    }
+    Some(n as u64)
+}
+
 pub async fn sys_read(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
@@ -806,7 +882,7 @@ pub async fn sys_read(
     let buf = syscall_registers[1];
     let len = syscall_registers[2] as usize;
 
-    let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
+    let file = thread.files.pin(file_fd)?;
     if let FileObject::Socket(s) = &file {
         return crate::net::retry(&**s, 0, false, || {
             let buf = if len == 0 {
@@ -854,7 +930,7 @@ pub async fn sys_write(
     let buf = syscall_registers[1];
     let len = syscall_registers[2] as usize;
 
-    let file = thread.parent.lock().get_fd_ref(file_fd)?.clone();
+    let file = thread.files.pin(file_fd)?;
     if let FileObject::Socket(s) = &file {
         return crate::net::retry(&**s, 0, true, || {
             let buf = if len == 0 {
@@ -894,7 +970,7 @@ pub async fn sys_readv(
     let iov_addr = syscall_registers[1];
     let iov_count = syscall_registers[2];
 
-    let file = thread.parent.lock().get_fd_ref(fd)?.clone();
+    let file = thread.files.pin(fd)?;
     if iov_count == 0 {
         return Ok(0);
     }
@@ -946,14 +1022,14 @@ pub async fn sys_writev(
         .flatten()
         .collect::<Vec<_>>();
 
-    let file = thread.parent.lock().get_fd_ref(fd)?.clone();
+    let file = thread.files.pin(fd)?;
     write_user(&file, &io_vectors, written).await
 }
 
 /// Changes the current working directory.
 pub fn sys_fchdir(thread: &Thread, fd: u64) -> KResult<usize> {
     let mut proc = thread.parent.lock();
-    let FileObject::File(dir) = proc.get_fd_ref(fd)? else {
+    let FileObject::File(dir) = thread.files.pin(fd)? else {
         return Err(Errno::ENOTDIR);
     };
     let meta = dir.metadata().map_err(fserror_to_kerror)?;
@@ -1009,9 +1085,9 @@ pub async fn sys_splice(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResu
         return Err(Errno::EINVAL);
     }
     let input = {
-        let proc = thread.parent.lock();
-        let input = proc.get_fd_ref(fd_in)?;
-        let output = proc.get_fd_ref(fd_out)?;
+        let files = thread.files.read();
+        let input = files.get(&fd_in).ok_or(Errno::EBADF)?;
+        let output = files.get(&fd_out).ok_or(Errno::EBADF)?;
         let (FileObject::File(src), FileObject::File(dst)) = (input, output) else {
             return Err(Errno::EINVAL);
         };
@@ -1046,11 +1122,11 @@ pub async fn sys_sendfile(
     let offset = syscall_registers[2];
     let count = syscall_registers[3];
 
-    let src = thread.parent.lock().get_fd_ref(in_fd)?.clone();
+    let src = thread.files.pin(in_fd)?;
     if matches!(&src, FileObject::File(f) if f.ty.is_stream()) {
         return Err(Errno::EINVAL);
     }
-    let dst = thread.parent.lock().get_fd_ref(out_fd)?.clone();
+    let dst = thread.files.pin(out_fd)?;
     let mut buf = vec![0u8; count.min(65536) as usize];
     let pos = if offset == 0 {
         None
@@ -1138,7 +1214,7 @@ pub(crate) fn write_user_record<T>(thread: &Thread, addr: u64, value: T) -> KRes
 }
 
 fn filesystem_inode(thread: &Thread, fd: u64) -> KResult<Arc<dyn INode>> {
-    match thread.parent.lock().get_fd_ref(fd)? {
+    match thread.files.pin(fd)? {
         FileObject::File(file) => Ok(file
             .pipe()
             .and_then(pipe::PipeEnd::backing)
@@ -1316,7 +1392,7 @@ pub fn sys_accessat(
         proc.creds.clone()
     };
     let inode = if path.is_empty() && flags & crate::sys::AT_EMPTY_PATH != 0 {
-        match proc.get_fd_ref(dirfd)? {
+        match thread.files.pin(dirfd)? {
             FileObject::File(f) => f.inode(),
             _ => return Err(Errno::EBADF),
         }
@@ -1394,7 +1470,7 @@ pub fn sys_utimes(thread: &Thread, syscall: u64, regs: [u64; SYSCALL_REGS_NUM]) 
             proc.read_inode_at(dirfd, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
         }
         Some(_) if dirfd as i32 == AT_FDCWD as i32 => proc.read_inode_at(dirfd, ".", true)?,
-        _ => match proc.get_fd_ref(dirfd)? {
+        _ => match thread.files.pin(dirfd)? {
             FileObject::File(f) => f.inode(),
             _ => return Err(Errno::EBADF),
         },
@@ -1450,7 +1526,7 @@ pub fn sys_setattr(thread: &Thread, syscall: u64, regs: [u64; SYSCALL_REGS_NUM])
                 syscall != SYS_LCHOWN && flags & AT_SYMLINK_NOFOLLOW == 0,
             )?
         }
-        _ => match proc.get_fd_ref(regs[0])? {
+        _ => match thread.files.pin(regs[0])? {
             FileObject::File(f) => f.inode(),
             _ => return Err(Errno::EBADF),
         },
@@ -1635,7 +1711,7 @@ pub fn sys_linkat(
             proc.resolve_at(from_fd, src, flags & AT_SYMLINK_FOLLOW != 0, &proc.creds)?;
         (inode, mounts.map(|ns| ns.tree.read().mount_id(&path)))
     } else {
-        match proc.get_fd_ref(from_fd)? {
+        match thread.files.pin(from_fd)? {
             FileObject::File(file) => (file.inode(), file.mount_id),
             _ => return Err(Errno::EBADF),
         }
@@ -1727,7 +1803,7 @@ pub async fn sys_pread(
     let count = syscall_registers[2];
     let offset = syscall_registers[3];
 
-    let file = thread.parent.lock().get_fd_ref(fd)?.clone();
+    let file = thread.files.pin(fd)?;
 
     if let FileObject::File(file) = file {
         let offset = usize::try_from(offset as i64).map_err(|_| Errno::EINVAL)?;
@@ -1757,10 +1833,7 @@ pub fn sys_pwrite(
     let count = syscall_registers[2];
     let offset = syscall_registers[3];
 
-    let mut proc = thread.parent.lock();
-    let file = proc.get_fd(fd)?;
-
-    if let FileObject::File(file) = file {
+    if let FileObject::File(file) = thread.files.pin(fd)? {
         let offset = usize::try_from(offset as i64).map_err(|_| Errno::EINVAL)?;
         let src = if count == 0 {
             &[]
@@ -1787,7 +1860,7 @@ pub fn sys_fstat(
 
 fn stat_fd(thread: &Thread, fd: u64) -> KResult<(Stat, Option<Arc<dyn INode>>, Option<u64>)> {
     let proc = thread.parent.lock();
-    let file = proc.get_fd_ref(fd)?.clone();
+    let file = thread.files.pin(fd)?;
     let ns = proc.creds.user_ns.clone();
     drop(proc);
     match file {
@@ -1819,9 +1892,8 @@ pub fn sys_epoll_ctl(
     let fd = syscall_registers[2];
     let event = syscall_registers[3];
 
-    let proc = thread.parent.lock();
-    let file = proc.get_fd_ref(fd)?;
-    if let FileObject::Epoll(epoll) = proc.get_fd_ref(epfd)? {
+    let file = thread.files.pin(fd)?;
+    if let FileObject::Epoll(epoll) = thread.files.pin(epfd)? {
         let op = EpollOp::try_from(op).map_err(|_| Errno::EINVAL)?;
         let event = if op == EpollOp::EpollCtlDel {
             EpollEvent {
@@ -1833,7 +1905,7 @@ pub fn sys_epoll_ctl(
             unsafe { input.read()? }
         };
 
-        epoll.epoll_ctl(fd, file, op, event)
+        epoll.epoll_ctl(fd, &file, op, event)
     } else {
         Err(Errno::EINVAL)
     }
@@ -1861,12 +1933,8 @@ pub async fn sys_epoll_pwait(
     if op != super::SYS_EPOLL_WAIT {
         super::select::temporary_mask(thread, regs[4], regs[5])?;
     }
-    let epoll = {
-        let p = thread.parent.lock();
-        let FileObject::Epoll(e) = p.get_fd_ref(regs[0])? else {
-            return Err(Errno::EINVAL);
-        };
-        e.clone()
+    let FileObject::Epoll(epoll) = thread.files.pin(regs[0])? else {
+        return Err(Errno::EINVAL);
     };
     // Check the destination before consuming any one-shot or edge events.
     thread
@@ -1906,13 +1974,9 @@ pub fn sys_getdents64(
     if addr == 0 || addr.checked_add(count as u64).is_none() {
         return Err(Errno::EFAULT);
     }
-    let proc = thread.parent.lock();
-    let FileObject::File(file) = proc.get_fd_ref(fd)? else {
+    let FileObject::File(file) = thread.files.pin(fd)? else {
         return Err(Errno::ENOTDIR);
     };
-    // A lookup in /proc can itself consult the current process.
-    let file = Clone::clone(file);
-    drop(proc);
     let mut options = file.file_option.write();
     if !options.open_option.contains(FileOpenOption::READ) {
         return Err(Errno::EBADF);
@@ -2051,8 +2115,7 @@ pub async fn sys_flock(thread: &Thread, fd: u64, op: i32) -> KResult<usize> {
     const LOCK_NB: i32 = 4;
     const LOCK_UN: i32 = 8;
     let (inode, options) = {
-        let proc = thread.parent.lock();
-        let FileObject::File(file) = proc.get_fd_ref(fd)? else {
+        let FileObject::File(file) = thread.files.pin(fd)? else {
             return Err(Errno::EOPNOTSUPP);
         };
         if file.ty.is_stream() {
@@ -2093,10 +2156,15 @@ pub fn sys_fnctl(
     let cmd = syscall_registers[1];
     let arg = syscall_registers[2];
 
-    let mut proc = thread.parent.lock();
     match FcntlCommand::from(cmd) {
         FcntlCommand::FDupfd | FcntlCommand::FDupfdCloexec => {
-            let copy = proc.get_fd_ref(fd)?.dup(u64::from(cmd != 0))?;
+            let mut proc = thread.parent.lock();
+            let copy = thread
+                .files
+                .read()
+                .get(&fd)
+                .ok_or(Errno::EBADF)?
+                .dup(u64::from(cmd != 0))?;
             if arg >= proc.limits.nofile() {
                 return Err(Errno::EINVAL);
             }
@@ -2107,11 +2175,10 @@ pub fn sys_fnctl(
         op @ (FcntlCommand::FGetFileRwHint | FcntlCommand::FSetFileRwHint) => {
             // Pin the open description before touching a possibly unaligned,
             // demand-paged uint64_t in userspace. Never hold either lock over a fault.
-            let FileObject::File(file) = proc.get_fd_ref(fd)? else {
+            let FileObject::File(file) = thread.files.pin(fd)? else {
                 return Err(Errno::EINVAL);
             };
-            let options = file.file_option.clone();
-            drop(proc);
+            let options = file.file_option;
             if op == FcntlCommand::FGetFileRwHint {
                 let hint = options.read().write_hint;
                 return write_user_record(thread, arg, hint);
@@ -2125,7 +2192,9 @@ pub fn sys_fnctl(
             options.write().write_hint = hint;
             Ok(0)
         }
-        _ => proc.get_fd(fd)?.fcntl(thread, fd, cmd, arg),
+        _ => thread
+            .files
+            .update(fd, |file| file.fcntl(thread, fd, cmd, arg)),
     }
 }
 
@@ -2254,7 +2323,7 @@ fn do_readlink(
         return Err(Errno::EINVAL);
     }
     let inode = if pathname.is_empty() && dirfd as i32 != AT_FDCWD as i32 {
-        match proc.get_fd_ref(dirfd)? {
+        match thread.files.pin(dirfd)? {
             FileObject::File(file) => file.inode(),
             _ => return Err(Errno::EINVAL),
         }
@@ -2281,6 +2350,11 @@ pub fn sys_dup(
     regs: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
     let mut proc = thread.parent.lock();
-    let copy = proc.get_fd_ref(regs[0])?.dup(0)?;
+    let copy = thread
+        .files
+        .read()
+        .get(&regs[0])
+        .ok_or(Errno::EBADF)?
+        .dup(0)?;
     proc.add_file(copy).map(|n| n as usize)
 }

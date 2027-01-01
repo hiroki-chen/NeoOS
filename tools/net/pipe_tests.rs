@@ -29,6 +29,73 @@ fn ready<T>(f: impl Future<Output = T>) -> T {
 }
 
 #[test]
+fn ready_io_defers_one_wakeup_and_leaves_multiple_waiters_registered() {
+    let (reader, writer) = PipeEnd::pair(3);
+    let count = Arc::new(Counter::default());
+    let waker = Waker::from(count.clone());
+    let mut cx = Context::from_waker(&waker);
+    // Grow the queue on the normal path. The short path cannot allocate.
+    assert!(writer.try_ready(true, &mut [1]).is_none());
+    assert_eq!(ready(writer.write(&[2], false)), Ok(1));
+    let mut byte = [0];
+    assert!(matches!(
+        reader.try_ready(false, &mut byte),
+        Some((1, None))
+    ));
+    assert_eq!(byte, [2]);
+    assert!(reader.try_ready(false, &mut byte).is_none());
+    {
+        let mut wait = pin!(reader.read(&mut byte, false));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        let (n, peer) = writer.try_ready(true, &mut [3]).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        peer.unwrap().wake();
+        assert_eq!(count.0.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(wait.poll(&mut cx), Poll::Ready(Ok(1)));
+    }
+    assert_eq!(byte, [3]);
+    let mut other = [0];
+    let mut a = pin!(reader.read(&mut byte, false));
+    let mut b = pin!(reader.read(&mut other, false));
+    assert!(a.as_mut().poll(&mut cx).is_pending());
+    assert!(b.as_mut().poll(&mut cx).is_pending());
+    assert!(writer.try_ready(true, &mut [4, 5]).is_none());
+    assert_eq!(reader.available(), 0);
+    assert_eq!(ready(writer.write(&[4, 5], false)), Ok(2));
+    assert_eq!(count.0.load(Ordering::Relaxed), 2);
+    assert_eq!(a.poll(&mut cx), Poll::Ready(Ok(1)));
+    assert_eq!(b.poll(&mut cx), Poll::Ready(Ok(1)));
+}
+
+#[test]
+fn ready_io_preserves_atomic_writes_and_broken_pipe_handling() {
+    let (reader, writer) = PipeEnd::pair(4);
+    assert_eq!(ready(writer.write(&vec![0; CAPACITY], false)), Ok(CAPACITY));
+    assert_eq!(ready(reader.discard(1, false)), Ok(1));
+    assert!(writer.try_ready(true, &mut [1, 2]).is_none());
+    assert_eq!(reader.available(), CAPACITY - 1);
+    assert!(matches!(
+        reader.try_ready(false, &mut [0; 2]),
+        Some((2, None))
+    ));
+    assert!(matches!(
+        writer.try_ready(true, &mut [1, 2, 3]),
+        Some((3, None))
+    ));
+    assert_eq!(ready(reader.discard(CAPACITY - 3, false)), Ok(CAPACITY - 3));
+    let mut bytes = [0; 4];
+    assert!(matches!(
+        reader.try_ready(false, &mut bytes),
+        Some((3, None))
+    ));
+    assert_eq!(bytes, [1, 2, 3, 0]);
+    drop(reader);
+    assert!(writer.try_ready(true, &mut [7]).is_none());
+    assert_eq!(ready(writer.write(&[7], false)), Err(Errno::EPIPE));
+}
+
+#[test]
 fn last_close_wakes_reader_and_cancellation_removes_waiter() {
     let (reader, writer) = PipeEnd::pair(1);
     let other = writer.clone();
@@ -172,4 +239,131 @@ fn fifo_blocking_open_observes_short_lived_peer_and_cancellation() {
             assert_eq!(ready(end.write(b"x", false)), Err(Errno::EPIPE));
         }
     }
+}
+
+#[test]
+fn descriptor_replacement_is_atomic_and_fork_slots_are_private() {
+    use crate::{fd::FdTable, fs::file::FileObject};
+    let files = FdTable::new(Default::default());
+    let a = FileObject(Arc::new(()));
+    let b = FileObject(Arc::new(()));
+    assert!(files.install(5, a.clone()).is_none());
+    let child = files.fork();
+    let pinned = files.pin(5).unwrap();
+    let epoch = files.generation();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..4096 {
+                let replacement = if i % 2 == 0 { &a } else { &b };
+                assert!(files.install(5, replacement.clone()).is_some());
+            }
+        });
+        for _ in 0..4096 {
+            let desc = files.pin(5).unwrap();
+            assert!(Arc::ptr_eq(&a.0, &desc.0) || Arc::ptr_eq(&b.0, &desc.0));
+        }
+    });
+    assert_ne!(files.generation(), epoch);
+    assert!(Arc::ptr_eq(&child.pin(5).unwrap().0, &a.0));
+    assert!(Arc::ptr_eq(&files.remove(5).unwrap().0, &b.0));
+    assert!(Arc::ptr_eq(&pinned.0, &a.0));
+    assert!(matches!(files.pin(5), Err(Errno::EBADF)));
+    child.clear();
+    assert!(child.read().is_empty());
+}
+
+#[test]
+fn cached_pipe_checks_bounds_direction_and_close_even_with_a_live_dup() {
+    use crate::{fd::FdTable, fd::IoCache, fs::file::FileObject};
+    let files = FdTable::new(Default::default());
+    files.install(5, FileObject(Arc::new(())));
+    let (reader, writer) = PipeEnd::pair(42);
+    let mut cache = IoCache::default();
+    let epoch = || files.generation();
+    let lookup = || Some(writer.clone() as Arc<dyn rcore_fs::vfs::INode>);
+    assert!(cache.pin(true, 5, 80, 8, epoch, lookup).is_some());
+    assert!(cache.pin(true, 5, 80, 4, epoch, || panic!()).is_some());
+    assert!(cache.pin(false, 5, 80, 4, epoch, || None).is_none());
+    assert!(cache.pin(true, 5, 80, 9, epoch, || None).is_none());
+    assert!(cache.pin(true, 5, 81, 4, epoch, || None).is_none());
+    assert!(cache.pin(true, 6, 80, 4, epoch, || None).is_none());
+    files.remove(5).unwrap();
+    files.install(5, FileObject(Arc::new(())));
+    assert!(cache.pin(true, 5, 80, 8, epoch, || panic!()).is_none());
+    drop(writer);
+    assert_eq!(ready(reader.read(&mut [0], false)), Ok(0));
+}
+
+#[test]
+fn eventfd_ready_io_shares_semaphore_overflow_and_edge_state() {
+    use crate::{
+        fs::{epoll::EdgeSource, eventfd::EventFd},
+        sys::PollEvents,
+    };
+    let event = EventFd::new(0, true);
+    let mask = PollEvents::IN.bits();
+    let mut val = [0; 8];
+    assert!(event.try_ready(false, &mut val).is_none());
+    let initial = event.edge(mask);
+    assert!(event.try_ready(true, &mut u64::MAX.to_ne_bytes()).is_none());
+    assert_eq!(initial, event.edge(mask));
+    assert!(event.try_ready(true, &mut 2u64.to_ne_bytes()).is_some());
+    assert_ne!(initial.1, event.edge(mask).1);
+    assert!(event.try_ready(false, &mut val).is_some());
+    assert_eq!(u64::from_ne_bytes(val), 1);
+    assert_eq!(ready(event.read(&mut val, true)), Ok(8));
+    assert_eq!(u64::from_ne_bytes(val), 1);
+    assert_eq!(ready(event.read(&mut val, true)), Err(Errno::EAGAIN));
+    let event = EventFd::new(0, false);
+    let max = u64::MAX - 1;
+    assert_eq!(ready(event.write(&max.to_ne_bytes(), true)), Ok(8));
+    assert!(event.try_ready(true, &mut 1u64.to_ne_bytes()).is_none());
+    assert!(event.try_ready(false, &mut val).is_some());
+    assert_eq!(u64::from_ne_bytes(val), max);
+}
+
+#[test]
+fn independent_ready_pipes_reuse_one_lookup_per_direction() {
+    use crate::fd::{FdTable, IoCache};
+    use rcore_fs::vfs::INode;
+    let table = FdTable::new(Default::default());
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for id in 0..4 {
+            let table = &table;
+            let start = &start;
+            scope.spawn(move || {
+                let (reader, writer) = PipeEnd::pair(id);
+                assert_eq!(ready(writer.write(&[0], false)), Ok(1));
+                assert_eq!(ready(reader.discard(1, false)), Ok(1));
+                let mut cache = IoCache::default();
+                let mut lookups = 0;
+                start.wait();
+                for i in 0..4096 {
+                    for write in [true, false] {
+                        let endpoint = if write { &writer } else { &reader };
+                        let fd = (2 * id + write as usize) as u64;
+                        let inode = cache
+                            .pin(
+                                write,
+                                fd,
+                                128,
+                                1,
+                                || table.generation(),
+                                || {
+                                    lookups += 1;
+                                    Some(endpoint.clone() as Arc<dyn INode>)
+                                },
+                            )
+                            .unwrap();
+                        let end = inode.as_any_ref().downcast_ref::<PipeEnd>().unwrap();
+                        let mut buf = [if write { i as u8 } else { 0 }];
+                        assert!(matches!(end.try_ready(write, &mut buf), Some((1, None))));
+                        assert_eq!(buf[0], i as u8);
+                    }
+                }
+                assert_eq!(lookups, 2);
+            });
+        }
+    });
 }

@@ -1,10 +1,8 @@
 use core::{future::Future, task::Poll};
 
 use crate::{
-    arch::mm::paging::KernelPageTable,
     error::{fserror_to_kerror, Errno, KResult},
     fs::{file::FileObject, proc::PROC_FS, AT_FDCWD, MAXIMUM_FOLLOW, ROOT_INODE},
-    mm::MemoryManager,
     process::event::Event,
     signal::{send_signal, SigAction, SigInfo, Signal, SignalActionFlags},
     sync::mutex::SpinLockNoInterrupt as Mutex,
@@ -29,6 +27,7 @@ pub mod capabilities;
 pub mod credentials;
 pub mod event;
 pub(crate) mod execution;
+pub(crate) mod fd;
 mod init;
 pub mod posix_timer;
 pub(crate) use init::Embedded;
@@ -95,7 +94,7 @@ pub struct Process {
     /// The thread lists.
     pub threads: Vec<u64>,
     /// struct mm_struct *mm; shared with threads.
-    pub vm: Arc<Mutex<MemoryManager<KernelPageTable>>>,
+    pub vm: thread::AddressSpace,
     /// Current executable path.
     pub exec_path: String,
     /// NUL-separated arguments from the last successful exec, shared across fork.
@@ -112,7 +111,7 @@ pub struct Process {
     /// The name.
     pub name: String,
     /// Opened files.
-    pub(crate) opened_files: BTreeMap<u64, FileObject>,
+    pub(crate) files: Arc<fd::FdTable>,
     pub(crate) fd_dir: Weak<crate::fs::proc::ProcInode>,
     /// Linux wait4 status (exit code in bits 8..15 or terminating signal in bits 0..6).
     pub wait_status: i32,
@@ -148,20 +147,8 @@ impl Process {
     }
 
     pub(crate) fn free_fds(&self, start: u64) -> impl Iterator<Item = u64> + '_ {
-        (start..self.limits.nofile()).filter(|fd| !self.opened_files.contains_key(fd))
-    }
-
-    pub fn get_fd(&mut self, fd: u64) -> KResult<&mut FileObject> {
-        self.opened_files.get_mut(&fd).ok_or(Errno::EBADF)
-    }
-
-    pub fn get_fd_ref(&self, fd: u64) -> KResult<&FileObject> {
-        // Prevent multiple mutable borrows.
-        self.opened_files.get(&fd).ok_or(Errno::EBADF)
-    }
-
-    pub fn fd_exists(&self, fd: u64) -> bool {
-        self.opened_files.contains_key(&fd)
+        let slots = self.files.read();
+        (start..self.limits.nofile()).filter(move |fd| !slots.contains_key(fd))
     }
 
     pub fn add_file(&mut self, file: FileObject) -> KResult<u64> {
@@ -177,7 +164,9 @@ impl Process {
         if let Some(dir) = self.fd_dir.upgrade() {
             dir.set_fd(fd, &file);
         }
-        self.opened_files.insert(fd, file);
+        if let Some(old) = self.files.install(fd, file) {
+            self.close_description(old);
+        }
     }
 
     pub fn stop(&mut self, signo: i32) {
@@ -330,7 +319,7 @@ impl Process {
                 creds,
             );
         }
-        match self.get_fd_ref(dirfd)? {
+        match self.files.pin(dirfd)? {
             FileObject::File(dir) if creds.mount_ns.is_some() => {
                 // Re-enter through the current root. A pre-pivot directory
                 // descriptor must not bypass a bind or read-only remount.
@@ -362,18 +351,22 @@ impl Process {
 
     #[inline]
     pub fn remove_file(&mut self, fd: u64) -> KResult<()> {
-        let file = self.opened_files.remove(&fd).ok_or(Errno::EBADF)?;
-        crate::fs::record_lock::close(self.process_id, &file);
-        drop(file);
+        let file = self.files.remove(fd)?;
         if let Some(dir) = self.fd_dir.upgrade() {
             dir.remove_fd(fd);
         }
-        for file in self.opened_files.values() {
+        self.close_description(file);
+        Ok(())
+    }
+
+    fn close_description(&self, file: FileObject) {
+        crate::fs::record_lock::close(self.process_id, &file);
+        drop(file);
+        for file in self.files.read().values() {
             if let FileObject::Epoll(epoll) = file {
                 epoll.prune();
             }
         }
-        Ok(())
     }
 
     #[inline]
@@ -604,7 +597,7 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
     p.stopped = false;
     p.wait_status = status;
     crate::fs::record_lock::exit(p.process_id);
-    p.opened_files.clear();
+    p.files.clear();
     if let Some(dir) = p.fd_dir.upgrade() {
         dir.clear_fds();
     }

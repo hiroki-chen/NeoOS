@@ -22,6 +22,25 @@ struct Counter {
 }
 
 impl Counter {
+    fn take(&mut self, semaphore: bool) -> Option<u64> {
+        if self.value == 0 {
+            return None;
+        }
+        let n = if semaphore { 1 } else { self.value };
+        self.value -= n;
+        self.reads = self.reads.wrapping_add(1);
+        Some(n)
+    }
+
+    fn add(&mut self, value: u64) -> Option<()> {
+        if value > MAX - self.value {
+            return None;
+        }
+        self.value += value;
+        self.writes = self.writes.wrapping_add(1);
+        Some(())
+    }
+
     fn status(&self) -> PollStatus {
         PollStatus {
             read: self.value != 0,
@@ -50,15 +69,23 @@ impl EventFd {
         }
     }
 
+    /// Kernel buffer only. Failure cannot consume a count or an edge.
+    pub(crate) fn try_ready(&self, write: bool, bytes: &mut [u8; 8]) -> Option<()> {
+        let mut counter = self.counter.try_lock()?;
+        if write {
+            counter.add(u64::from_ne_bytes(*bytes))
+        } else {
+            *bytes = counter.take(self.semaphore)?.to_ne_bytes();
+            Some(())
+        }
+    }
+
     pub async fn read(&self, buf: &mut [u8], nonblocking: bool) -> KResult<usize> {
         let dst = buf.first_chunk_mut::<8>().ok_or(Errno::EINVAL)?;
         loop {
             {
                 let mut counter = self.counter.lock();
-                if counter.value != 0 {
-                    let n = if self.semaphore { 1 } else { counter.value };
-                    counter.value -= n;
-                    counter.reads = counter.reads.wrapping_add(1);
+                if let Some(n) = counter.take(self.semaphore) {
                     drop(counter);
                     *dst = n.to_ne_bytes();
                     return Ok(8);
@@ -79,9 +106,7 @@ impl EventFd {
         loop {
             {
                 let mut counter = self.counter.lock();
-                if value <= MAX - counter.value {
-                    counter.value += value;
-                    counter.writes = counter.writes.wrapping_add(1);
+                if counter.add(value).is_some() {
                     return Ok(8);
                 }
             }

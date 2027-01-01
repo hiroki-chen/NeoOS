@@ -19,3 +19,6 @@ pub mod proc {
         None
     }
 }
+
+#[path = "../../kernel/src/fs/eventfd.rs"]
+pub mod eventfd;

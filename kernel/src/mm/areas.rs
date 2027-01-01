@@ -6,6 +6,28 @@ use super::{Arena, ArenaFlags};
 use alloc::collections::{btree_map::CursorMut, BTreeMap};
 use core::ops::{Bound::Included, Range};
 
+/// A private VMA can remember one interval with no translations or pending
+/// faults. Splits copy the hint. Intersect it with each surviving piece
+/// before a join, the only operation that can expand a piece again.
+pub(super) fn join_untouched(
+    left: &Range<u64>,
+    left_area: &Range<u64>,
+    right: &Range<u64>,
+    right_area: &Range<u64>,
+) -> Range<u64> {
+    let a = left.start.max(left_area.start)..left.end.min(left_area.end);
+    let b = right.start.max(right_area.start)..right.end.min(right_area.end);
+    if !a.is_empty() && !b.is_empty() && a.end == b.start {
+        a.start..b.end
+    } else if b.end.saturating_sub(b.start) > a.end.saturating_sub(a.start) {
+        b
+    } else if !a.is_empty() {
+        a
+    } else {
+        0..0
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Areas(BTreeMap<u64, Arena>);
 
@@ -20,6 +42,11 @@ impl Areas {
 
     pub fn find(&self, addr: u64) -> Option<&Arena> {
         let (_, area) = self.0.range(..=addr).next_back()?;
+        (addr < area.range.end).then_some(area)
+    }
+
+    pub fn find_mut(&mut self, addr: u64) -> Option<&mut Arena> {
+        let (_, area) = self.0.range_mut(..=addr).next_back()?;
         (addr < area.range.end).then_some(area)
     }
 

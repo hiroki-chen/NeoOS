@@ -1,13 +1,12 @@
 //! Memory and paging related syscall interfaces.
 
 use alloc::sync::Arc;
-use rcore_fs::vfs::MMapArea;
 
 use crate::{
     arch::{interrupt::SYSCALL_REGS_NUM, PAGE_SIZE},
     error::{Errno, KResult},
     fs::file::FileObject,
-    memory::{brk_hook, is_page_aligned, mmap_hook, KernelFrameAllocator},
+    memory::{brk_hook, is_page_aligned, mmap_hook},
     mm::{
         callback::{Backing, UserArenaCallback},
         Arena, ArenaFlags, ArenaType,
@@ -19,16 +18,72 @@ use crate::{
     },
 };
 
+/// Only the active owner can unmap an exact, still revocable reservation. All other unmaps
+/// leave the active set and acquire the ordinary FIFO ticket.
+pub(super) fn try_active_vm(
+    thread: &Thread,
+    reuse_anon: bool,
+    cached: &mut Option<Arc<crate::mm::space::Reservation>>,
+    nr: u64,
+    args: [u64; SYSCALL_REGS_NUM],
+) -> Option<u64> {
+    let [hint, len, prot, flags, ..] = args;
+    if nr == super::SYS_MUNMAP {
+        return cached
+            .as_ref()?
+            .unmap(unmap_range(hint, len).ok()?)
+            .then_some(0);
+    }
+    if flags != (MAP_PRIVATE | MAP_ANONYMOUS) || len == 0 {
+        return None;
+    }
+    let length = len.checked_next_multiple_of(PAGE_SIZE as u64)?;
+    let prot = Prot::from_bits_truncate(prot);
+    let addr = if hint == 0 && reuse_anon {
+        let flags = prot.into();
+        if let Some(addr) = cached.as_ref().and_then(|slot| slot.remap(length, &flags)) {
+            addr
+        } else {
+            let slot = thread.vm().try_map(length, flags)?;
+            let addr = slot.addr();
+            *cached = Some(slot);
+            addr
+        }
+    } else {
+        let space = thread.vm();
+        let mut vm = space.try_lock()?;
+        let addr = vm.mmap_address(hint, length).ok()?;
+        vm.add(Arena::private_anon(addr..addr + length, prot.into()));
+        addr
+    };
+    mmap_hook();
+    Some(addr)
+}
+
+/// Only called with the kernel turn after the active CPU bit was cleared.
+/// A miss leaves the request untouched for normal dispatch.
+pub(super) fn try_vm(thread: &Thread, nr: u64, args: [u64; SYSCALL_REGS_NUM]) -> Option<u64> {
+    match nr {
+        super::SYS_MMAP if args[3] == (MAP_PRIVATE | MAP_ANONYMOUS) => {
+            Some(match sys_mmap(thread, args) {
+                Ok(addr) => addr as u64,
+                Err(e) => -(e as i64) as u64,
+            })
+        }
+        super::SYS_MUNMAP => {
+            let range = unmap_range(args[0], args[1]).ok()?;
+            thread.vm().remove_untouched(range).then_some(0)
+        }
+        _ => None,
+    }
+}
+
 /// mmap() creates a new mapping in the virtual address space of the calling process. The starting address for the new
 /// mapping is specified in `addr`. The length argument specifies the length of the mapping (which must be greater than 0).
 ///
 /// If `addr` is `NULL`, then the kernel chooses the (page-aligned) address at which to create the mapping; this is the most
 /// portable method of creating a new mapping.
-pub fn sys_mmap(
-    thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<usize> {
+pub fn sys_mmap(thread: &Thread, syscall_registers: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
     mmap_hook();
 
     let mut addr = syscall_registers[0];
@@ -64,59 +119,56 @@ pub fn sys_mmap(
     if fixed && !no_replace {
         thread.execution.quiesce();
     }
-    let proc = thread.parent.lock();
     let space = thread.vm();
 
-    if fixed {
-        if !crate::memory::check_within_user(addr, length as usize) {
-            return Err(Errno::ENOMEM);
-        }
-    } else {
-        addr = space.lock().mmap_address(addr, length)?;
+    if fixed && !crate::memory::check_within_user(addr, length as usize) {
+        return Err(Errno::ENOMEM);
     }
 
-    let area = if flags & MAP_ANONYMOUS != 0 {
-        let range = addr..addr + length;
-        let (callback, name) = if kind == MAP_SHARED {
-            (UserArenaCallback::shared(range.clone()), "[anon_shmem]")
-        } else {
-            (UserArenaCallback::new(KernelFrameAllocator), "[heap]")
-        };
-
-        Arena {
-            range,
-            flags: prot.into(),
-            backing: Backing::Anonymous(callback),
-            ty: ArenaType::Heap,
-            name: name.into(),
-        }
+    let file_area = if flags & MAP_ANONYMOUS != 0 {
+        None
     } else {
-        let FileObject::File(file) = proc.get_fd_ref(syscall_registers[4])? else {
+        let FileObject::File(file) = thread.files.pin(syscall_registers[4])? else {
             return Err(Errno::EINVAL);
         };
-        file.mmap_area(&MMapArea {
-            start_vaddr: addr as _,
-            end_vaddr: (addr + length) as _,
-            prot: prot.bits() as _,
-            flags: flags as _,
-            offset: syscall_registers[5] as _,
-        })?
+        Some(file.prepare_mmap(length, syscall_registers[5], prot, flags)?)
     };
 
-    drop(proc);
     if fixed && !no_replace {
         crate::mm::writeback::before_unmap(&space, addr..addr + length)?;
     }
     let mut vm = space.lock();
-    if no_replace {
+    // An active sibling can insert an anonymous mapping during file
+    // validation. Choose the address only after taking the final lock.
+    if !fixed {
+        addr = vm.mmap_address(addr, length)?;
+    } else if no_replace {
         if !vm.is_free(addr, length as usize) {
             return Err(Errno::EEXIST);
         }
-    } else if fixed {
+    } else {
         vm.remove_addr(addr, length as usize)?;
     }
-    vm.add(area);
+    vm.add(match file_area {
+        Some(place) => place(addr),
+        None => anonymous_area(addr, length, kind, prot),
+    });
     Ok(addr as usize)
+}
+
+fn anonymous_area(addr: u64, length: u64, kind: u64, prot: Prot) -> Arena {
+    let range = addr..addr + length;
+    if kind == MAP_PRIVATE {
+        return Arena::private_anon(range, prot.into());
+    }
+    let callback = UserArenaCallback::shared(range.clone());
+    Arena {
+        range,
+        flags: prot.into(),
+        backing: Backing::Anonymous(callback),
+        ty: ArenaType::Heap,
+        name: "[anon_shmem]".into(),
+    }
 }
 
 pub fn sys_msync(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
@@ -151,13 +203,7 @@ pub fn sys_msync(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usiz
     Ok(0)
 }
 
-/// The reverse of `mmap` syscall.
-pub fn sys_munmap(
-    thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<usize> {
-    let [addr, length, ..] = syscall_registers;
+fn unmap_range(addr: u64, length: u64) -> KResult<core::ops::Range<u64>> {
     let length = length
         .checked_next_multiple_of(PAGE_SIZE as u64)
         .ok_or(Errno::EINVAL)?;
@@ -167,9 +213,25 @@ pub fn sys_munmap(
     {
         return Err(Errno::EINVAL);
     }
-    thread.execution.quiesce();
+    Ok(addr..addr + length)
+}
+
+/// The reverse of `mmap` syscall.
+pub fn sys_munmap(
+    thread: &Arc<Thread>,
+    ctx: &mut ThreadContext,
+    syscall_registers: [u64; SYSCALL_REGS_NUM],
+) -> KResult<usize> {
+    let [addr, length, ..] = syscall_registers;
+    let range = unmap_range(addr, length)?;
     let space = thread.vm();
-    crate::mm::writeback::before_unmap(&space, addr..addr + length)?;
+    if space.remove_untouched(range.clone()) {
+        return Ok(0);
+    }
+    // Release the VM lock before asking active faults to finish.
+    thread.execution.quiesce();
+    let length = range.end - range.start;
+    crate::mm::writeback::before_unmap(&space, range)?;
     space.lock().remove_addr(addr, length as usize)?;
     Ok(0)
 }

@@ -100,7 +100,7 @@ impl Source {
 }
 
 /// Valid only while continuously in the active set (or holding the
-/// kernel turn). No unmap or permission change can overlap that interval.
+/// kernel turn). No removal or permission change can overlap a cached range.
 pub(crate) struct FaultRun<'a> {
     space: &'a AddressSpace,
     private: core::ops::Range<u64>,
@@ -129,14 +129,18 @@ impl<'a> FaultRun<'a> {
             }
             (Source::Anonymous(None), self.flags.clone())
         } else {
-            let mut vm = self.space.lock();
-            let area = vm.arena.find(addr)?;
+            let mut guard = self.space.lock();
+            let vm = &mut *guard;
+            let area = vm.arena.find_mut(addr)?;
             let flags = area.flags.clone();
             if !permits(&flags, &access) {
                 return None;
             }
-            let source = match &area.backing {
+            let source = match &mut area.backing {
                 Backing::Anonymous(a) if a.shared.is_none() => {
+                    // This run may cache the whole area. Forget the hint
+                    // before dropping the VM lock, even if allocation fails.
+                    a.untouched = 0..0;
                     if vm.inherited.is_empty() {
                         // Only fork can add snapshots, and it must first end
                         // this run. Never cache across an inherited page.
