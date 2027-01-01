@@ -4,6 +4,9 @@
 .global __trap_return
 
 __handle_trap:
+  // Rust and C require DF=0 on entry. A fault or IRQ can interrupt a
+  // backward user-space memmove with DF=1. IRET restores the saved flags.
+  cld
   // Indicates type.
   push rax
 

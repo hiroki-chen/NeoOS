@@ -103,6 +103,11 @@ writeback, invalidation through a second mapping, private mappings, and
 range validation across protection changes and holes. It also checks
 `truncate` by path and `syncfs` through a read-only descriptor.
 
+Run `/bin/direction_flag_test` to copy into untouched anonymous pages with
+the x86 direction flag set. It checks copied data and restoration of the
+user's direction flag across page faults. This covers the interrupted
+backward copy used by Vim's regular expression engine.
+
 Run `/bin/madvise_test` in a writable directory to check zero-fill after
 `MADV_DONTNEED`, private and shared mappings across fork, file reloads,
 and ranges containing unmapped pages.
