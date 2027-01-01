@@ -14,6 +14,8 @@ mod irq_tests;
 pub mod mutex;
 #[path = "../../kernel/src/fs/pipe.rs"]
 mod pipe;
+use fs::epoll;
+mod fs;
 mod pipe_tests;
 #[path = "../../kernel/src/sync/rcu.rs"]
 mod rcu;
@@ -25,11 +27,9 @@ mod sync {
     pub use crate::mutex;
     pub use crate::rcu::RcuLock;
 }
+mod process;
 #[path = "../../kernel/src/process/scheduler.rs"]
 pub mod scheduler;
-mod process {
-    pub use crate::scheduler;
-}
 mod thread {
     #[derive(Clone, Copy)]
     pub enum ThreadState {
@@ -178,6 +178,7 @@ mod arch {
         pub fn cpu_id() -> usize {
             CPU.get()
         }
+        pub static BSP_ID: spin::Once<u32> = spin::Once::new();
         pub static CPU_NUM: spin::Once<usize> = spin::Once::new();
     }
     pub mod io {
@@ -215,47 +216,7 @@ mod random {
     }
 }
 
-mod drivers {
-    use smoltcp::{
-        iface::SocketHandle,
-        wire::{IpEndpoint, IpListenEndpoint},
-    };
-    pub mod isomorphic_drivers {
-        pub use crate::provider;
-        pub mod net {
-            pub mod ethernet {
-                pub use crate::structs;
-            }
-        }
-    }
-    pub struct Driver(pub std::sync::Mutex<smoltcp::iface::Interface>);
-    lazy_static::lazy_static! {
-        pub static ref NETWORK_DRIVERS: crate::sync::RcuLock<Vec<std::sync::Arc<Driver>>> =
-            crate::sync::RcuLock::new(Vec::new());
-    }
-    impl Driver {
-        pub fn ipv4_addr(&self) -> Option<smoltcp::wire::Ipv4Address> {
-            self.0.lock().unwrap().ipv4_addr()
-        }
-        pub fn ip_addrs(&self) -> Vec<smoltcp::wire::IpCidr> {
-            self.0.lock().unwrap().ip_addrs().to_vec()
-        }
-        pub fn poll(&self) {}
-        pub fn connect(
-            &self,
-            remote: IpEndpoint,
-            local: IpListenEndpoint,
-            handle: SocketHandle,
-        ) -> crate::error::KResult<()> {
-            let mut iface = self.0.lock().unwrap();
-            crate::net::SOCKET_SET
-                .lock()
-                .get_mut::<smoltcp::socket::tcp::Socket>(handle)
-                .connect(iface.context(), remote, local)
-                .map_err(|_| crate::error::Errno::EINVAL)
-        }
-    }
-}
+mod drivers;
 
 #[test]
 fn heap_masks_irqs_for_both_operations_and_restores_the_caller() {
@@ -616,7 +577,7 @@ fn poll_layout_and_masks() {
 // Tests sharing SOCKET_SET must not poll or close each other's sockets.
 static NETWORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn loopback() -> (smoltcp::phy::Loopback, std::sync::Arc<drivers::Driver>) {
+fn loopback() -> (smoltcp::phy::Loopback, std::sync::Arc<drivers::Ethernet>) {
     use smoltcp::{
         iface::{Config, Interface},
         phy::{Loopback, Medium},
@@ -630,7 +591,7 @@ fn loopback() -> (smoltcp::phy::Loopback, std::sync::Arc<drivers::Driver>) {
     let mut interface = Interface::new(config, &mut dev);
     let ip = IpAddress::v4(192, 168, 179, 233);
     interface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(ip, 24)).unwrap());
-    let driver = std::sync::Arc::new(drivers::Driver(std::sync::Mutex::new(interface)));
+    let driver = std::sync::Arc::new(drivers::Ethernet(std::sync::Mutex::new(interface)));
     drivers::NETWORK_DRIVERS.replace(vec![driver.clone()]);
     (dev, driver)
 }
@@ -650,7 +611,7 @@ fn network_table_removal_preserves_an_in_flight_snapshot() {
     let poll = NETWORK_DRIVERS.read();
     NETWORK_DRIVERS.replace(Vec::new());
     assert_eq!(poll[0].ipv4_addr().unwrap().0, [192, 168, 179, 233]);
-    let client = UdpStream::new();
+    let client = UdpStream::new(Default::default());
     assert_eq!(
         client.write(b"query", Some(([192, 168, 179, 233], 53).into())),
         Err(error::Errno::ENETUNREACH)
@@ -749,13 +710,13 @@ fn tcp_backlog_skips_closed_slots_and_preserves_accepted_streams() {
     use smoltcp::{socket::tcp::Socket as Tcp, time::Instant};
     let _guard = NETWORK.lock().unwrap();
     let (mut dev, driver) = loopback();
-    let mut server = TcpStream::new();
+    let mut server = TcpStream::new(Default::default());
     server.bind(([0, 0, 0, 0], 8080).into()).unwrap();
     server.listen(2).unwrap();
     assert!(matches!(server.accept(), Err(Errno::EAGAIN)));
     let mut clients = Vec::new();
     for port in [40001u16, 40002] {
-        let mut client = TcpStream::new();
+        let mut client = TcpStream::new(Default::default());
         client.bind(([0, 0, 0, 0], port).into()).unwrap();
         assert_eq!(
             client.connect(([192, 168, 179, 233], 8080).into()),
@@ -766,9 +727,10 @@ fn tcp_backlog_skips_closed_slots_and_preserves_accepted_streams() {
     }
     let mut advance = |from| {
         let mut interface = driver.0.lock().unwrap();
-        let mut set = SOCKET_SET.lock();
+        let mut sets = SOCKET_SET.lock();
+        let set = sets.stack(net::Network::Ethernet);
         for n in from..from + 16 {
-            interface.poll(Instant::from_millis(n), &mut dev, &mut set);
+            interface.poll(Instant::from_millis(n), &mut dev, set);
         }
     };
     advance(0);
@@ -776,7 +738,8 @@ fn tcp_backlog_skips_closed_slots_and_preserves_accepted_streams() {
         client.finish_connect().unwrap();
     }
     {
-        let mut set = SOCKET_SET.lock();
+        let mut sets = SOCKET_SET.lock();
+        let set = sets.stack(net::Network::Ethernet);
         // Other tests can leave sockets in TIME-WAIT in the shared set.
         let first = set
             .iter()
@@ -798,7 +761,7 @@ fn tcp_backlog_skips_closed_slots_and_preserves_accepted_streams() {
     assert!(!server.poll().unwrap().read);
     let copy = server.clone();
     drop(server);
-    let mut other = TcpStream::new();
+    let mut other = TcpStream::new(Default::default());
     assert_eq!(
         other.bind(([0, 0, 0, 0], 8080).into()),
         Err(Errno::EADDRINUSE)
@@ -842,10 +805,10 @@ fn active_download_buffers_a_second_window_and_wraps_on_small_reads() {
     use smoltcp::time::Instant;
     let _guard = NETWORK.lock().unwrap();
     let (mut dev, driver) = loopback();
-    let mut server = TcpStream::new();
+    let mut server = TcpStream::new(Default::default());
     server.bind(([0, 0, 0, 0], 8099).into()).unwrap();
     server.listen(1).unwrap();
-    let mut client = TcpStream::new();
+    let mut client = TcpStream::new(Default::default());
     assert_eq!(
         client.connect(([192, 168, 179, 233], 8099).into()),
         Err(Errno::EINPROGRESS)
@@ -853,9 +816,10 @@ fn active_download_buffers_a_second_window_and_wraps_on_small_reads() {
     let mut now = 0;
     let mut deliver = || {
         let mut iface = driver.0.lock().unwrap();
-        let mut set = SOCKET_SET.lock();
+        let mut sets = SOCKET_SET.lock();
+        let set = sets.stack(net::Network::Ethernet);
         for _ in 0..32 {
-            iface.poll(Instant::from_millis(now), &mut dev, &mut set);
+            iface.poll(Instant::from_millis(now), &mut dev, set);
             now += 1;
         }
     };
@@ -894,7 +858,7 @@ fn udp_autobind_poll_and_connected_peer_filter() {
     use error::Errno;
     use smoltcp::time::Instant;
     let _guard = NETWORK.lock().unwrap();
-    let mut client = UdpStream::new();
+    let mut client = UdpStream::new(Default::default());
     let server_addr = ([192, 168, 179, 233], 53).into();
     assert_eq!(
         client.write(b"query", Some(server_addr)),
@@ -903,14 +867,15 @@ fn udp_autobind_poll_and_connected_peer_filter() {
     let (mut dev, driver) = loopback();
     let mut advance = |start| {
         let mut interface = driver.0.lock().unwrap();
-        let mut set = SOCKET_SET.lock();
+        let mut sets = SOCKET_SET.lock();
+        let set = sets.stack(net::Network::Ethernet);
         for n in start..start + 8 {
-            interface.poll(Instant::from_millis(n), &mut dev, &mut set);
+            interface.poll(Instant::from_millis(n), &mut dev, set);
         }
     };
-    let mut server = UdpStream::new();
+    let mut server = UdpStream::new(Default::default());
     server.bind(([0, 0, 0, 0], 53).into()).unwrap();
-    let mut other = UdpStream::new();
+    let mut other = UdpStream::new(Default::default());
     assert_eq!(other.bind(server_addr), Err(Errno::EADDRINUSE));
     let mut buf = [0; 8];
     client.set_nonblocking(true).unwrap();
@@ -944,7 +909,9 @@ fn udp_autobind_poll_and_connected_peer_filter() {
     assert_eq!(server.read(&mut buf), Ok((0, client_addr)));
     assert_eq!(copy.write(&[0; 1473], None), Err(Errno::EMSGSIZE));
     drop(server);
-    UdpStream::new().bind(server_addr).unwrap();
+    UdpStream::new(Default::default())
+        .bind(server_addr)
+        .unwrap();
     drivers::NETWORK_DRIVERS.replace(Vec::new());
 }
 
@@ -959,9 +926,9 @@ fn echo_limits_transmit_and_isolates_sockets_with_the_same_user_id() {
     let _guard = NETWORK.lock().unwrap();
     let (mut dev, driver) = loopback();
     let local = ([192, 168, 179, 233], 0).into();
-    let mut first = RawSocket::echo(true).unwrap();
-    let second = RawSocket::echo(true).unwrap();
-    let dgram = RawSocket::echo(false).unwrap();
+    let mut first = RawSocket::echo(true, Default::default()).unwrap();
+    let second = RawSocket::echo(true, Default::default()).unwrap();
+    let dgram = RawSocket::echo(false, Default::default()).unwrap();
     let request = [8, 0, 0, 0, 0x12, 0x34, 0, 1, 0x55];
     assert_eq!(
         first.bind(([192, 168, 179, 1], 0).into()),
@@ -985,9 +952,10 @@ fn echo_limits_transmit_and_isolates_sockets_with_the_same_user_id() {
     assert_eq!(dgram.write(&request, Some(local)), Ok(request.len()));
     {
         let mut iface = driver.0.lock().unwrap();
-        let mut sockets = SOCKET_SET.lock();
+        let mut sets = SOCKET_SET.lock();
+        let sockets = sets.stack(net::Network::Ethernet);
         for n in 0..12 {
-            iface.poll(Instant::from_millis(n), &mut dev, &mut sockets);
+            iface.poll(Instant::from_millis(n), &mut dev, sockets);
         }
     }
     let mut buf = [0u8; 128];
@@ -1012,4 +980,20 @@ fn echo_limits_transmit_and_isolates_sockets_with_the_same_user_id() {
     assert_eq!(reply.echo_ident(), dgram.addr().unwrap().port());
     assert!(reply.verify_checksum());
     drivers::NETWORK_DRIVERS.replace(Vec::new());
+}
+
+#[test]
+fn private_namespaces_have_separate_udp_ports_and_start_with_loopback_down() {
+    use crate::net::{NetNamespace, Network, Socket, UdpStream};
+    let a = NetNamespace::new(4, 1);
+    let b = NetNamespace::new(5, 1);
+    let devices = a.devices();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].network(), Network::Loopback);
+    assert!(!devices[0].link_up());
+    let addr = ([0, 0, 0, 0], 8192).into();
+    let mut first = UdpStream::new(a.clone());
+    first.bind(addr).unwrap();
+    assert_eq!(UdpStream::new(a).bind(addr), Err(error::Errno::EADDRINUSE));
+    UdpStream::new(b).bind(addr).unwrap();
 }
