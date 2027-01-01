@@ -1,6 +1,6 @@
 //! Alpine's APK v2 files contain gzip-compressed tar streams. Extract only
 //! named payloads to stdout, never archive paths, symlinks or install scripts.
-use super::{Options, Result, MAC};
+use super::{cargo, Options, Result, MAC};
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -8,10 +8,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const REPO: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64";
-const PACKAGES: &str = include_str!("../alpine.lock");
+const NPKG: &str = include_str!("../npkg.lock");
+const PACKAGES: &str = concat!(
+    include_str!("../alpine.lock"),
+    "\n",
+    include_str!("../npkg.lock")
+);
 
-fn packages() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
-    PACKAGES
+fn packages(
+    manifest: &'static str,
+) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    manifest
         .lines()
         .filter(|s| !s.starts_with('#') && !s.is_empty())
         .map(|line| {
@@ -58,6 +65,78 @@ fn install(apk: &Path, root: &Path, entry: &str) -> Result {
 
 impl Options {
     pub fn alpine(&self, root: &Path) -> Result {
+        self.install_apks(root, PACKAGES)?;
+        if let Some(path) = env::var_os("MUSL_LIBC") {
+            self.copy(path, root.join("lib/ld-musl-x86_64.so.1"))?;
+        }
+        Ok(())
+    }
+
+    /// Package only the files needed to update /usr on an existing guest.
+    pub fn npkg(&self) -> Result {
+        self.mkdir(&self.work)?;
+        let stage = self
+            .work
+            .join(format!(".xtask-npkg-{}", std::process::id()));
+        if !self.dry {
+            fs::create_dir(&stage)?;
+        }
+        let root = stage.join("root");
+        let archive = stage.join("npkg.tar.gz");
+        let result = (|| -> Result {
+            self.install_apks(&root, NPKG)?;
+            let mut tar = Command::new("tar");
+            if !MAC {
+                tar.args(["--owner=0", "--group=0", "--mode=u+rwX,go+rX,go-w"]);
+            }
+            self.run(
+                tar.arg("-czf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(root.join("usr"))
+                    .args(["bin/npkg", "lib/npkg", "share/npkg"]),
+            )?;
+            let output = self.work.join("npkg.tar.gz");
+            if !self.dry {
+                fs::rename(&archive, &output)?;
+            }
+            eprintln!("+ npkg bundle {}", output.display());
+            Ok(())
+        })();
+        if !self.dry {
+            fs::remove_dir_all(stage)?;
+        }
+        result
+    }
+
+    fn install_apks(&self, root: &Path, manifest: &'static str) -> Result {
+        const TARGET: &str = "x86_64-unknown-linux-musl";
+        self.run(
+            cargo()
+                .args([
+                    "build",
+                    "--release",
+                    "--manifest-path",
+                    "userspace/npkg/Cargo.toml",
+                ])
+                .args(["--target", TARGET, "--target-dir"])
+                .arg(&self.target),
+        )?;
+        self.mkdir(root.join("usr/bin"))?;
+        self.copy(
+            self.target.join(TARGET).join("release/npkg"),
+            root.join("usr/bin/npkg"),
+        )?;
+        // apk requires both files even for a read-only query before the first
+        // privileged transaction initializes the real database.
+        let empty = root.join("usr/share/npkg/empty");
+        for name in ["etc/apk/world", "lib/apk/db/installed"] {
+            let file = empty.join(name);
+            self.mkdir(file.parent().unwrap())?;
+            if !self.dry {
+                fs::write(file, b"\n")?;
+            }
+        }
         let cache = env::var_os("NEOOS_ALPINE_CACHE")
             .map(PathBuf::from)
             .unwrap_or_else(|| self.target.join("neoos-alpine"));
@@ -84,7 +163,7 @@ impl Options {
         ]);
         let mut missing = Vec::new();
         let mut checksums = String::new();
-        for (hash, apk, _) in packages() {
+        for (hash, apk, _) in packages(manifest) {
             checksums.push_str(&format!("{hash}  {apk}\n"));
             if cache.join(apk).is_file() {
                 if !self.dry {
@@ -115,13 +194,13 @@ impl Options {
         )?;
         eprintln!(
             "+ install {} Alpine packages into {}",
-            packages().count(),
+            packages(manifest).count(),
             root.display()
         );
         if self.dry {
             return Ok(());
         }
-        for (_, apk, entries) in packages() {
+        for (_, apk, entries) in packages(manifest) {
             for entry in entries.split_ascii_whitespace() {
                 install(&stage.join(apk), root, entry)?;
             }
@@ -132,9 +211,6 @@ impl Options {
             let part = cache.join(format!(".{apk}.{}.part", std::process::id()));
             fs::copy(stage.join(apk), &part)?;
             fs::rename(part, cache.join(apk))?;
-        }
-        if let Some(path) = env::var_os("MUSL_LIBC") {
-            self.copy(path, root.join("lib/ld-musl-x86_64.so.1"))?;
         }
         Ok(())
     }
@@ -150,7 +226,7 @@ mod tests {
     fn manifest_has_unique_local_regular_files() {
         let mut archives = HashSet::new();
         let mut paths = HashSet::new();
-        for (hash, apk, entries) in packages() {
+        for (hash, apk, entries) in packages(PACKAGES) {
             assert_eq!(hash.len(), 64);
             assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
             assert!(apk.ends_with(".apk") && !apk.contains('/') && archives.insert(apk));
@@ -170,6 +246,9 @@ mod tests {
         }
         for path in [
             "bin/bash",
+            "usr/lib/npkg/apk",
+            "usr/lib/npkg/libapk.so.3.0.0",
+            "usr/share/npkg/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub",
             "lib/ld-musl-x86_64.so.1",
             "usr/lib/libreadline.so.8",
             "usr/lib/libncursesw.so.6",

@@ -1,0 +1,4 @@
+# Alpine v3.23/main x86_64. Private apk backend and repository trust anchor.
+a6d92d54856452e1d442e1d20820215c4829e6049c1944a5e65d8dacc55a07ed alpine-keys-2.6-r0.apk etc/apk/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub:usr/share/npkg/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub
+2bd5ec56843959348aa712d4f2f7f7ac2da2d16e78670bb0679a601739d4fae3 apk-tools-3.0.15-r0.apk sbin/apk:usr/lib/npkg/apk
+7f52cccfb784aab200f34c010c8a135f8d0356f2068ddda322bb2a28a3d1993f libapk-3.0.15-r0.apk usr/lib/libapk.so.3.0.0:usr/lib/npkg/libapk.so.3.0.0

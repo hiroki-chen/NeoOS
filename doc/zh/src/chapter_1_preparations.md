@@ -87,6 +87,19 @@ cargo krun --release
 
 如果希望日常用普通用户登录，在虚拟机的 root shell 中运行 `passwd neo`。需要允许 `neo` 执行任意 root 命令时，再运行 `addgroup neo sudo`。输入 `exit` 退出后用 `neo` 登录。`sudo` 验证当前用户的密码，`su root` 验证 root 密码。
 
+`sudo npkg update` 刷新全机共享的 Alpine 索引。`npkg index` 显示本地索引和包数量，普通用户可以运行 `npkg search sqlite`、`npkg deps sqlite` 和 `npkg check sqlite`。安装、卸载和升级分别使用 `sudo npkg install sqlite`、`sudo npkg remove sqlite` 和 `sudo npkg upgrade`。安装后可以直接运行 `sqlite3`。
+
+从 npkg 0.2.3 起，安装开发包会自动把头文件和库链接到 `/usr/include` 和 `/usr/lib`，也会同步到已有的、由 root 管理的 GCC 9.5 sysroot。运行 `sudo npkg install sqlite-dev` 后，就可以用 `gcc main.c -lsqlite3 -o main` 编译使用 SQLite 的程序。升级 npkg 或后装 GCC 后，执行一次 `sudo npkg link` 即可为已安装的包补齐链接。该命令可离线使用，已有的同名文件会保留。
+
+从 npkg 0.3.0 起，`sudo npkg --offline link --verbose` 按已安装软件包的文件清单补齐命令、模块和共享数据的软链接，并列出跳过的路径及原因。这样，使用绝对路径的脚本也能找到解释器，Node.js 能从 `/usr/share/icu` 读取 ICU 数据。安装、升级、卸载软件包时会自动刷新链接。已有的系统文件优先，卸载只清理 npkg 记录且目标未变的链接。
+
+普通用户用 npm 全局安装命令时，如果向 `/usr/local/lib/node_modules` 写入时报 `EACCES`，可给单次安装加上 `--prefix "$HOME/.local"`，也可执行以下命令设置当前用户的默认安装目录。把第二行加入 `~/.zshrc` 后，新开的 Zsh 也能找到这些命令。
+
+```sh
+npm config set prefix "$HOME/.local" --location=user
+export PATH="$HOME/.local/bin:$PATH"
+```
+
 **`cargo x image` 会替换目标镜像，清掉其中的修改。** 需要新版示例程序时，可以用 `cargo krun --release --disk samples-v2.img` 新建另一块磁盘。以后使用同一个工作目录和镜像名就能继续上次的工作。备份前请先退出 QEMU，再复制整个 QCOW2 文件。`disk.img.backup` 只包含初始内容。
 
 默认 APFS 镜像在末尾预留 1 GiB 存放重做日志。旧版 Linux xtask 镜像如果带有 `NEOTAR01` 启动归档且归档后恰好预留 1 GiB，也能直接复用。升级前建议在 QEMU 停止后备份当前 `disk.img`，旧版双区布局会在下一次成功提交原生检查点时自动迁移。旧内核无法回放分段日志或写入新布局的检查点，升级后请避免降级。

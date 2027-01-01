@@ -20,6 +20,7 @@ Usage: cargo xtask <task> [options]  (from the repository root)
   build             Stage the loader and kernel in WORK_DIR/esp/efi/boot
   check | clippy    Check the loader and kernel with their respective targets
   samples           Compile the Rust and C samples and stage BusyBox
+  npkg              Build a portable npkg.tar.gz for an existing Alpine-enabled disk
   image             Build samples, install Alpine tools and replace the selected disk
   boot              Boot the staged loader and kernel with an existing disk
   run               Build and boot, creating the disk only if missing
@@ -229,6 +230,7 @@ impl Options {
             "build" | "check" | "clippy" => self.kernel(task),
             "samples" => self.samples(),
             "image" => self.image(),
+            "npkg" => self.npkg(),
             "boot" => {
                 if !self.dry {
                     for name in ["bootx64.efi", "boot.cfg", "kernel.img"] {

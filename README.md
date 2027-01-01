@@ -102,6 +102,20 @@ in the top-level shell to log out and return to the login prompt.
 To log in as the unprivileged user, run `passwd neo` as root and log out.
 See [passwords and sudo](doc/development.md#enable-sudo-and-su) to grant
 administrative access to `neo`.
+
+Use [npkg](doc/alpine.md#install-packages-with-npkg) to query the shared
+Alpine indexes and run installed commands. Package changes require root.
+
+```sh
+sudo npkg update
+npkg index
+npkg deps sqlite
+npkg check sqlite
+sudo npkg install sqlite
+npkg check sqlite
+sqlite3 :memory: 'select 42'
+```
+
 New images also start [Dropbear SSH](doc/development.md#ssh-with-dropbear)
 when a local build is available.
 To compile C programs inside NeoOS, run [the TinyCC build script](doc/development.md#tinycc)
@@ -120,6 +134,7 @@ selected disk.** Stop QEMU and back up the QCOW2 file before rebuilding it.
 | --- | --- |
 | `cargo kcheck` | Check the UEFI loader and kernel |
 | `cargo kbuild` | Stage the boot files under `test/esp/efi/boot` |
+| `cargo x npkg --work-dir build/npkg` | Build the portable package manager for existing NeoOS disks |
 | `cargo krun --release --forward 18080:8080` | Forward localhost port 18080 to guest TCP port 8080 on Linux |
 | `cargo kdebug --reuse-disk` | Pause QEMU for GDB on localhost port 1234 |
 | `tail -f test/kernel.log` | Follow kernel messages and panic traces |

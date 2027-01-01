@@ -26,8 +26,10 @@ e36330f81a5177dcb9d77d14ea8a19563269a45d5bf7e8f8b6f4d54d4a51f86f libcrypto3-3.5.
 d35e08ce3bafbcaf1a68512ac31483bd93e795ad5e8d8bfd76ada3106d81b569 libcurl-8.23.0-r0.apk usr/lib/libcurl.so.4.8.0:usr/lib/libcurl.so.4
 53dd39ba2dff70c2252ea81ee727289341ea28735e8e2d4f3664f9e5e5c21763 libexpat-2.11.0-r0.apk usr/lib/libexpat.so.1.14.0:usr/lib/libexpat.so.1
 526275e11e449b99e5264e0ba32625fa12a78c426de61378f8b5cc0af5fc7014 libidn2-2.3.8-r0.apk usr/lib/libidn2.so.0.4.0:usr/lib/libidn2.so.0
+03ca057fee8d344f55ff739b9f12beef8986f84a6dae36c08d7789c4f3a3b3e2 libintl-0.24.1-r1.apk usr/lib/libintl.so.8.4.3:usr/lib/libintl.so.8
 b23d3cffbba8b1d0c1aeb36d4b44bd549f69bd0ef4fd37422c7dc165954902e0 libmagic-5.46-r2.apk usr/share/misc/magic.mgc usr/lib/libmagic.so.1.0.0:usr/lib/libmagic.so.1
 233f20a6d64d87afbc4b03ad3e7508f5d56af747508c395ba7a6c5f1033b15f0 libncursesw-6.5_p20251123-r0.apk usr/lib/libncursesw.so.6.5:usr/lib/libncursesw.so.6
+704affe563fffba2256ace4bf4517a94e144a7b483ca7deb7f7b48587a137bcb libproc2-4.0.5-r0.apk usr/lib/libproc2.so.1.0.0:usr/lib/libproc2.so.1
 86ada309d460ea8768b340cbf83c7234a1564f8fea9c370fb19f028a2a165891 libpsl-0.21.5-r3.apk usr/lib/libpsl.so.5.3.5:usr/lib/libpsl.so.5
 789b9a61675f4c0318818a892b3d5764837d3e9d72683cd86b92d392385c4fa3 libssl3-3.5.10-r0.apk usr/lib/libssl.so.3
 eca5eb66c8ac64cca7160fb766b15e885f75d18c15d0919d0adee987a53b9473 libunistring-1.4.1-r0.apk usr/lib/libunistring.so.5.2.1:usr/lib/libunistring.so.5
@@ -40,6 +42,7 @@ e52a5325b8720449ed4f123a33202794361b6b164c127abdb4b3c057467e7a41 nghttp2-libs-1.
 1738ccfd121036cee7edb2f7820cd8aa61badff5bc9e85c59d930a5cfc5b662f oniguruma-6.9.10-r0.apk usr/lib/libonig.so.5.5.0:usr/lib/libonig.so.5
 e7104a7dd5c4a8a0e4a1df2ff8ff0fd9a1587d8de791dffc18d8dae1c0e7ec3f patch-2.8-r0.apk usr/bin/patch
 d8057917531ed5eead1d4ccc8dd3ef630e4d90c0587e9b9feafe56c4f954265f pcre2-10.49-r0.apk usr/lib/libpcre2-8.so.0.16.1:usr/lib/libpcre2-8.so.0
+4e11e30aefb77e8196d261db1b94424e7f9aaf5ad7e25379bd95ae19a4ec7162 procps-ng-4.0.5-r0.apk bin/ps:usr/bin/ps
 6d29b98eafff4aebaed4e61fca8329fbf7b26489a29fefc1d4462610d687303b readline-8.3.1-r0.apk etc/inputrc usr/lib/libreadline.so.8.3:usr/lib/libreadline.so.8
 31e84c8aaae6c8f43e85f5a64d68f7c1499d51ac186dd271d1c815d98a855b47 sed-4.9-r2.apk bin/sed:usr/bin/sed
 1f502dd6a2a69609fbecde4bbf1684cfc8aac0130275a9746fcd907f209ec4d7 skalibs-libs-2.14.4.0-r0.apk usr/lib/libskarnet.so.2.14.4.0:usr/lib/libskarnet.so.2.14
