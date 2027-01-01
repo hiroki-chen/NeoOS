@@ -492,6 +492,51 @@ with a static or glibc compiler. The two `--config` options reproduce the
 test profile. The wrapper itself leaves all build settings unchanged. When comparing hosts, match the toolchain,
 allocator, linker, build profile, job count and dependency cache state.
 
+### Test a self-hosted kernel from NeoOS
+
+Use [ktest.py](../tools/ktest.py) to build inside a running NeoOS guest
+and boot the result in a disposable second VM. The development guest
+stays up. The host needs KVM, QEMU, OVMF, `mkapfs` and SSH access to the
+guest. Both machines need Python 3.9 or later and the same test script.
+The guest needs BusyBox at `/busybox` and the tools for `cargo kbuild`.
+
+Start the worker on the Linux host once per development session. The
+default SSH target is `neo@127.0.0.1` on port 2222 with a known host key.
+The remote script path is relative to the SSH user's home directory.
+
+```sh
+python3 tools/ktest.py serve --guest-tool NeoOS/tools/ktest.py
+```
+
+From the project root in **NeoOS**, run any of the following commands.
+
+```sh
+# Build a Release kernel, boot it and test procfs, APFS and a shell pipeline.
+python3 tools/ktest.py run
+
+# Reuse test/esp and run a static test binary compiled inside NeoOS.
+gcc -static -O2 sample_programs/tests/events.c -o test/events
+python3 tools/ktest.py run --no-build --program test/events
+
+# A custom BusyBox shell script can invoke the binary at /probe.
+printf '%s\n' '/busybox uname -a' '/probe' > test/check.sh
+python3 tools/ktest.py run --no-build --program test/events --script test/check.sh
+```
+
+The worker uses one SSH connection and a user-private Unix socket in the
+guest. It creates a temporary EFI directory and a fresh APFS disk for
+each run. The test VM has four vCPUs, 3 GiB of RAM, no network and no
+access to the development disk. Inside this VM a small PID 1 shell
+runs the test as root with `/busybox sh -eu`. Use `/busybox APPLET` for
+external commands. This tests the bootloader, kernel and test program.
+It skips the normal login, services and packages on the development disk.
+
+The client returns the test's exit code and saves both serial streams in
+`test/ktest-console.log` and `test/ktest-kernel.log`. Use `--work-dir` on
+`run` to select a separate ESP and log directory. A boot timeout returns
+124. The host defaults to 90 seconds and accepts `--timeout SECONDS`.
+Stop the worker with Ctrl+C or use `serve --once` for a single run.
+
 ## Python projects with uv
 
 With an x86-64 Linux musl Python and `uv` on the guest's `PATH`, run
