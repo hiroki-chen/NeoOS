@@ -164,6 +164,13 @@ int main(int argc, char **argv) {
   struct stat rd, wr;
   CHECK(fstat(p[0], &rd) == 0 && fstat(p[1], &wr) == 0);
   CHECK(S_ISFIFO(rd.st_mode) && rd.st_ino == wr.st_ino);
+  CHECK(rd.st_uid == geteuid() && rd.st_gid == getegid());
+  CHECK((rd.st_mode & 07777) == 0600 && fchmod(p[0], 0640) == 0);
+  CHECK(fstat(p[1], &wr) == 0 && (wr.st_mode & 07777) == 0640);
+  if (geteuid() == 0) {
+    CHECK(fchown(p[1], 1000, 1001) == 0 && fstat(p[0], &rd) == 0);
+    CHECK(rd.st_uid == 1000 && rd.st_gid == 1001);
+  }
   struct statfs fs;
   CHECK(fstatfs(p[0], &fs) == 0 && fs.f_type == 0x50495045);
   CHECK(lseek(p[0], 0, SEEK_CUR) == -1 && errno == ESPIPE);

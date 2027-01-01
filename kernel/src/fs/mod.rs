@@ -37,7 +37,8 @@ pub mod sfs;
 
 pub const AT_FDCWD: isize = -100;
 /// Shared for pseudo filesystems.
-pub static INODE_COUNT: AtomicU64 = AtomicU64::new(0);
+// The root of each synthetic filesystem has number 1.
+pub static INODE_COUNT: AtomicU64 = AtomicU64::new(2);
 
 bitflags! {
     #[derive(Default)]

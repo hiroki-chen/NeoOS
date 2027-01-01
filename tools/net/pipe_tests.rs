@@ -30,7 +30,7 @@ fn ready<T>(f: impl Future<Output = T>) -> T {
 
 #[test]
 fn ready_io_defers_one_wakeup_and_leaves_multiple_waiters_registered() {
-    let (reader, writer) = PipeEnd::pair(3);
+    let (reader, writer) = PipeEnd::pair(3, Default::default());
     let count = Arc::new(Counter::default());
     let waker = Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
@@ -70,7 +70,7 @@ fn ready_io_defers_one_wakeup_and_leaves_multiple_waiters_registered() {
 
 #[test]
 fn ready_io_preserves_atomic_writes_and_broken_pipe_handling() {
-    let (reader, writer) = PipeEnd::pair(4);
+    let (reader, writer) = PipeEnd::pair(4, Default::default());
     assert_eq!(ready(writer.write(&vec![0; CAPACITY], false)), Ok(CAPACITY));
     assert_eq!(ready(reader.discard(1, false)), Ok(1));
     assert!(writer.try_ready(true, &mut [1, 2]).is_none());
@@ -97,7 +97,7 @@ fn ready_io_preserves_atomic_writes_and_broken_pipe_handling() {
 
 #[test]
 fn last_close_wakes_reader_and_cancellation_removes_waiter() {
-    let (reader, writer) = PipeEnd::pair(1);
+    let (reader, writer) = PipeEnd::pair(1, Default::default());
     let other = writer.clone();
     let count = Arc::new(Counter::default());
     let waker = Waker::from(count.clone());
@@ -120,7 +120,7 @@ fn last_close_wakes_reader_and_cancellation_removes_waiter() {
 
 #[test]
 fn discard_wakes_writers_and_waits_for_data_or_eof() {
-    let (reader, writer) = PipeEnd::pair(10);
+    let (reader, writer) = PipeEnd::pair(10, Default::default());
     let count = Arc::new(Counter::default());
     let waker = Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
@@ -150,7 +150,7 @@ fn discard_wakes_writers_and_waits_for_data_or_eof() {
 
 #[test]
 fn atomic_write_waits_for_space_and_wraps_in_order() {
-    let (reader, writer) = PipeEnd::pair(2);
+    let (reader, writer) = PipeEnd::pair(2, Default::default());
     let count = Arc::new(Counter::default());
     let waker = Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
@@ -172,7 +172,7 @@ fn atomic_write_waits_for_space_and_wraps_in_order() {
 
 #[test]
 fn blocked_writer_sees_broken_pipe_on_reader_close() {
-    let (reader, writer) = PipeEnd::pair(3);
+    let (reader, writer) = PipeEnd::pair(3, Default::default());
     let count = Arc::new(Counter::default());
     let waker = Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
@@ -186,7 +186,7 @@ fn blocked_writer_sees_broken_pipe_on_reader_close() {
 
 #[test]
 fn fifo_multiple_opens_eof_reconnect_and_last_close() {
-    let node = PipeEnd::pair(101).0;
+    let node = PipeEnd::pair(101, Default::default()).0;
     let open = |read, write| ready(PipeEnd::open_fifo(node.clone(), read, write, true));
     assert!(matches!(open(false, true), Err(Errno::ENXIO)));
     let reader = open(true, false).unwrap();
@@ -217,7 +217,7 @@ fn fifo_multiple_opens_eof_reconnect_and_last_close() {
 
 #[test]
 fn fifo_blocking_open_observes_short_lived_peer_and_cancellation() {
-    let node = PipeEnd::pair(102).0;
+    let node = PipeEnd::pair(102, Default::default()).0;
     let count = Arc::new(Counter::default());
     let waker = Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
@@ -277,7 +277,7 @@ fn cached_pipe_checks_bounds_direction_and_close_even_with_a_live_dup() {
     use crate::{fd::FdTable, fd::IoCache, fs::file::FileObject};
     let files = FdTable::new(Default::default());
     files.install(5, FileObject(Arc::new(())));
-    let (reader, writer) = PipeEnd::pair(42);
+    let (reader, writer) = PipeEnd::pair(42, Default::default());
     let mut cache = IoCache::default();
     let epoch = || files.generation();
     let lookup = || Some(writer.clone() as Arc<dyn rcore_fs::vfs::INode>);
@@ -333,7 +333,7 @@ fn independent_ready_pipes_reuse_one_lookup_per_direction() {
             let table = &table;
             let start = &start;
             scope.spawn(move || {
-                let (reader, writer) = PipeEnd::pair(id);
+                let (reader, writer) = PipeEnd::pair(id, Default::default());
                 assert_eq!(ready(writer.write(&[0], false)), Ok(1));
                 assert_eq!(ready(reader.discard(1, false)), Ok(1));
                 let mut cache = IoCache::default();

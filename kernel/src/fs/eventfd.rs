@@ -180,7 +180,7 @@ impl INode for EventFd {
     }
 }
 
-pub(super) fn anonymous_metadata(inode: usize) -> Metadata {
+pub(crate) fn anonymous_metadata(inode: usize) -> Metadata {
     let time = Timespec { sec: 0, nsec: 0 };
     Metadata {
         dev: DEVICE_ID,

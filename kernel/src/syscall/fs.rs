@@ -687,7 +687,12 @@ pub fn sys_pipe(thread: &Thread, addr: u64, flags: u64) -> KResult<usize> {
     let mut proc = thread.parent.lock();
     let [read_fd, write_fd] = pair_fds(&proc, thread, addr)?;
     let id = crate::fs::INODE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let (reader, writer) = pipe::PipeEnd::pair(id as usize);
+    let owner = pipe::Owner {
+        uid: proc.creds.uid.effective as usize,
+        gid: proc.creds.gid.effective as usize,
+        mode: 0o600,
+    };
+    let (reader, writer) = pipe::PipeEnd::pair(id as usize, owner);
     let path = alloc::format!("pipe:[{id}]");
     for (fd, end, mut mode) in [
         (read_fd, reader, FileOpenOption::READ),
@@ -1322,6 +1327,7 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
         crate::fs::devfs::DEVPTS_ID => (0x1cd1, false),
         crate::fs::proc::PROC_ID => (0x9fa0, true),
         crate::fs::proc::SYS_ID => (0x62656572, true),
+        crate::fs::proc::NAMESPACE_ID => (0x6e736673, false),
         crate::fs::proc::JOURNAL_ID => (u32::from_le_bytes(*b"NLOG"), true),
         #[cfg(feature = "mount_apfs")]
         _ => (

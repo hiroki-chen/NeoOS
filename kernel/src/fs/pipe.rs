@@ -65,6 +65,15 @@ struct State {
     writers: Waiters,
     pollers: Pollers,
     next_id: u64,
+    owner: Owner,
+}
+
+/// Both ends of a pipe share one inode. A FIFO uses that of its file.
+#[derive(Clone, Copy, Default)]
+pub struct Owner {
+    pub uid: usize,
+    pub gid: usize,
+    pub mode: u16,
 }
 
 // Only open descriptions keep a FIFO's contents alive. Renames and
@@ -82,10 +91,11 @@ pub struct PipeEnd {
 }
 
 impl PipeEnd {
-    pub fn pair(inode: usize) -> (Arc<Self>, Arc<Self>) {
+    pub fn pair(inode: usize, owner: Owner) -> (Arc<Self>, Arc<Self>) {
         let state = Arc::new(Mutex::new(State {
             read_ends: 1,
             write_ends: 1,
+            owner,
             ..State::default()
         }));
         let end = |writer: bool| {
@@ -482,10 +492,15 @@ impl INode for PipeEnd {
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> vfs::Result<()> {
-        self.backing
-            .as_ref()
-            .ok_or(FsError::NotSupported)?
-            .set_metadata(metadata)
+        if let Some(node) = &self.backing {
+            return node.set_metadata(metadata);
+        }
+        self.state.lock().owner = Owner {
+            uid: metadata.uid,
+            gid: metadata.gid,
+            mode: metadata.mode & 0o7777,
+        };
+        Ok(())
     }
 
     fn metadata(&self) -> vfs::Result<Metadata> {
@@ -493,6 +508,7 @@ impl INode for PipeEnd {
             return node.metadata();
         }
         let time = Timespec { sec: 0, nsec: 0 };
+        let Owner { uid, gid, mode } = self.state.lock().owner;
         Ok(Metadata {
             dev: DEVICE_ID,
             inode: self.inode,
@@ -503,10 +519,10 @@ impl INode for PipeEnd {
             mtime: time,
             ctime: time,
             type_: FileType::NamedPipe,
-            mode: 0o600,
+            mode,
             nlinks: 1,
-            uid: 0,
-            gid: 0,
+            uid,
+            gid,
             rdev: 0,
         })
     }

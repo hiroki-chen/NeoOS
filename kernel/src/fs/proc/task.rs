@@ -142,15 +142,14 @@ impl Task {
         let id = self.identity.read();
         let reader = id.reader();
         match file {
-            TaskFile::UserNs => Content::Link(format!(
-                "user:[{}]",
-                id.user_ns.as_ref().map_or(1, |ns| ns.id)
-            )),
-            TaskFile::PidNs => Content::Link(format!("pid:[{}]", id.pid_id)),
-            TaskFile::NetNs => Content::Link(format!("net:[{}]", id.net_id)),
-            TaskFile::IpcNs => Content::Link(format!("ipc:[{}]", id.ipc_id)),
-            TaskFile::UtsNs => Content::Link(format!("uts:[{}]", id.uts_id)),
-            TaskFile::MountNs => Content::Link(format!("mnt:[{}]", id.mount_id)),
+            TaskFile::UserNs => {
+                Content::Namespace("user", id.user_ns.as_ref().map_or(1, |ns| ns.id))
+            }
+            TaskFile::PidNs => Content::Namespace("pid", id.pid_id),
+            TaskFile::NetNs => Content::Namespace("net", id.net_id),
+            TaskFile::IpcNs => Content::Namespace("ipc", id.ipc_id),
+            TaskFile::UtsNs => Content::Namespace("uts", id.uts_id),
+            TaskFile::MountNs => Content::Namespace("mnt", id.mount_id),
             TaskFile::IdMap(file) => Content::IdMap(
                 file,
                 id.user_ns.clone(),

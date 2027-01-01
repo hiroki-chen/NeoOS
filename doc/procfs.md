@@ -26,7 +26,7 @@ df -h
 | `cwd`, `exe`, `root` | Links to the working directory, executable path and filesystem root |
 | `fd/` | Links to open file descriptors, including terminals, pipes and sockets |
 | `mounts`, `mountinfo` | Filesystems visible in the target's mount namespace |
-| `ns/{user,mnt,pid,net,ipc,uts}` | Namespace identifiers exposed as symlinks |
+| `ns/{user,mnt,pid,net,ipc,uts}` | Namespace links. `stat` follows them to an inode whose number identifies the namespace. |
 | `uid_map`, `gid_map`, `setgroups` | Single-ID mappings and the group-change policy |
 
 In a new user namespace the creator can map its own UID and primary GID,

@@ -34,6 +34,7 @@ use super::INODE_COUNT;
 pub(crate) const PROC_ID: usize = 2;
 pub(crate) const SYS_ID: usize = 3;
 pub(crate) const JOURNAL_ID: usize = 7;
+pub(crate) const NAMESPACE_ID: usize = 9;
 
 // Only a successfully recovered, writable APFS root has a journal.
 fn journal_info() -> Option<FsInfo> {
@@ -111,7 +112,8 @@ impl ProcFileSystem {
     fn empty(dev: usize) -> Arc<Self> {
         let fs = Arc::new(Self {
             dev,
-            mount_point: ProcInode::new(None, None),
+            // Programs recognize a real procfs by this inode number.
+            mount_point: ProcInode::with_id(None, Content::Directory, 1, None),
         });
         *fs.mount_point.fs.write() = Arc::downgrade(&fs);
         fs
@@ -315,6 +317,8 @@ enum Content {
     File(String),
     IdMap(MapFile, Option<Arc<UserNamespace>>, String),
     Link(String),
+    /// A link to an object rather than a path.
+    Namespace(&'static str, u64),
     Exe {
         path: String,
         reader: Option<(u32, u32)>,
@@ -351,7 +355,10 @@ pub(crate) fn check_access(inode: &dyn INode, creds: &Credentials) -> KResult<()
                 Content::Exe { reader, .. } | Content::Auxv { reader, .. } => {
                     reader == Some((creds.uid.effective, creds.gid.effective))
                 }
-                Content::Link(_) | Content::Descriptors | Content::Task(TaskFile::Maps, _) => false,
+                Content::Link(_)
+                | Content::Namespace(..)
+                | Content::Descriptors
+                | Content::Task(TaskFile::Maps, _) => false,
                 _ => true,
             };
             if !allowed && !task.is_self(&current()?.parent) {
@@ -360,6 +367,52 @@ pub(crate) fn check_access(inode: &dyn INode, creds: &Credentials) -> KResult<()
         }
     }
     Ok(())
+}
+
+/// The object behind /proc/PID/ns/NAME. It identifies a namespace by its
+/// device and inode number, as in comparisons by stat(2).
+struct NamespaceFile(u64);
+
+impl INode for NamespaceFile {
+    fn read_at(&self, _: usize, _: &mut [u8]) -> Result<usize> {
+        Err(FsError::InvalidParam)
+    }
+
+    fn write_at(&self, _: usize, _: &[u8]) -> Result<usize> {
+        Err(FsError::InvalidParam)
+    }
+
+    fn poll(&self) -> Result<PollStatus> {
+        Ok(PollStatus {
+            read: true,
+            write: true,
+            error: false,
+        })
+    }
+
+    fn as_any_ref(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn metadata(&self) -> Result<Metadata> {
+        Ok(Metadata {
+            dev: NAMESPACE_ID,
+            mode: 0o444,
+            ..super::eventfd::anonymous_metadata(self.0 as usize)
+        })
+    }
+
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        PROC_FS.clone()
+    }
+}
+
+/// Resolve a namespace link without reading its text as a path.
+pub(crate) fn namespace_target(inode: &dyn INode) -> Option<Arc<dyn INode>> {
+    match super::mount::proc_node(inode)?.contents {
+        Content::Namespace(_, id) => Some(Arc::new(NamespaceFile(id))),
+        _ => None,
+    }
 }
 
 pub struct ProcInode {
@@ -489,7 +542,12 @@ impl ProcInode {
 
 impl INode for ProcInode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        let link;
         let data: &[u8] = match &self.contents {
+            Content::Namespace(kind, id) => {
+                link = format!("{kind}:[{id}]");
+                link.as_bytes()
+            }
             Content::Directory | Content::NetDevices | Content::Descriptors => {
                 return Err(FsError::IsDir)
             }
@@ -629,6 +687,7 @@ impl INode for ProcInode {
             Content::Link(text) | Content::Exe { path: text, .. } => {
                 (FileType::SymLink, 0o777, 1, text.len())
             }
+            Content::Namespace(..) => (FileType::SymLink, 0o777, 1, 0),
             Content::File(text) => (FileType::File, 0o444, 1, text.len()),
             Content::IdMap(..) => (FileType::File, 0o644, 1, 0),
             Content::Auxv { .. } | Content::Task(TaskFile::Io, _) => (FileType::File, 0o400, 1, 0),

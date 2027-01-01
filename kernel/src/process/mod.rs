@@ -420,7 +420,7 @@ fn walk(
             }
             creds.check(&meta, credentials::EXEC)?;
             let (name, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            let next = if let Some(t) = &tree {
+            let mut next = if let Some(t) = &tree {
                 match name {
                     "." => node.clone(),
                     ".." => ancestors.pop().unwrap_or_else(|| root.clone()),
@@ -442,6 +442,15 @@ fn walk(
             {
                 remaining = remaining.checked_sub(1).ok_or(Errno::ELOOP)?;
                 crate::fs::proc::check_access(&*next, creds)?;
+                if let Some(target) = crate::fs::proc::namespace_target(&*next) {
+                    current_meta = Some(target.metadata().map_err(fserror_to_kerror)?);
+                    next = target;
+                }
+            }
+            if current_meta
+                .as_ref()
+                .is_some_and(|m| m.type_ == FileType::SymLink)
+            {
                 let mut buf = alloc::vec![0u8;4096];
                 let len = next.read_at(0, &mut buf).map_err(fserror_to_kerror)?;
                 if len == 0 {
