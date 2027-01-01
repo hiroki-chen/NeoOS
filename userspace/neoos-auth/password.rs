@@ -15,29 +15,31 @@ fn encode(password: &[u8], salt: &[u8; 12]) -> Result<sha_crypt::PasswordHash> {
         .map_err(|_| "passwd: hashing failed")
 }
 
+// Distinguish an incorrect (including empty) password from an interrupted
+// prompt. The latter must end a sudo retry loop immediately.
+pub fn prompt_matches(hash: Option<&str>, text: &str) -> sys::Result<bool> {
+    let mut input = Zeroizing::new([0; 256]);
+    let n = match prompt(text, &mut input[..], false) {
+        Err(22) => return Ok(false),
+        result => result?,
+    };
+    Ok(hash.is_some_and(|h| ShaCrypt::SHA512.verify_password(&input[..n], h).is_ok()))
+}
+
 pub fn authenticate(user: Option<&Account>, text: &str, console: bool) -> Result<bool> {
     let hash = user.map(accounts::hash).transpose()?.flatten();
     // Always prompt at the console, even for a locked or unknown account.
     if hash.is_none() && !console {
         return Ok(false);
     }
-    let mut input = Zeroizing::new([0; 256]);
-    let Ok(n) = prompt(text, &mut input[..], false) else {
-        return Ok(false);
-    };
-    let (Some(user), Some(hash)) = (user, hash) else {
-        return Ok(false);
-    };
-    if ShaCrypt::SHA512
-        .verify_password(&input[..n], hash.as_str())
-        .is_err()
-    {
+    if !prompt_matches(hash.as_ref().map(|s| s.as_str()), text).unwrap_or(false) {
         return Ok(false);
     }
-    drop(input);
+    let Some(user) = user else {
+        return Ok(false);
+    };
     // Recheck the account and password in case of a change during the prompt.
-    Ok(accounts::by_name(&user.name)?.as_ref() == Some(user)
-        && accounts::hash(user)?.as_ref() == Some(&hash))
+    Ok(accounts::by_name(&user.name)?.as_ref() == Some(user) && accounts::hash(user)? == hash)
 }
 
 pub fn passwd(args: &[&str]) -> Result<usize> {

@@ -87,6 +87,8 @@ cargo krun --release
 
 如果希望日常用普通用户登录，在虚拟机的 root shell 中运行 `passwd neo`。需要允许 `neo` 执行任意 root 命令时，再运行 `addgroup neo sudo`。输入 `exit` 退出后用 `neo` 登录。`sudo` 验证当前用户的密码，`su root` 验证 root 密码。
 
+每次运行 `sudo` 最多可以输入三次密码。验证成功后，同一用户在当前终端内五分钟免密，期间执行命令不会延长有效期。`sudo -k` 可立即清除记录，`sudo -n whoami` 可检查能否免密执行。重新登录或另开 SSH 终端需要重新验证。
+
 `sudo npkg update` 刷新全机共享的 Alpine 索引。`npkg index` 显示本地索引和包数量，普通用户可以运行 `npkg search sqlite`、`npkg deps sqlite` 和 `npkg check sqlite`。安装、卸载和升级分别使用 `sudo npkg install sqlite`、`sudo npkg remove sqlite` 和 `sudo npkg upgrade`。安装后可以直接运行 `sqlite3`。
 
 从 npkg 0.2.3 起，安装开发包会自动把头文件和库链接到 `/usr/include` 和 `/usr/lib`，也会同步到已有的、由 root 管理的 GCC 9.5 sysroot。运行 `sudo npkg install sqlite-dev` 后，就可以用 `gcc main.c -lsqlite3 -o main` 编译使用 SQLite 的程序。升级 npkg 或后装 GCC 后，执行一次 `sudo npkg link` 即可为已安装的包补齐链接。该命令可离线使用，已有的同名文件会保留。

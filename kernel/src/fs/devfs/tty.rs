@@ -189,6 +189,9 @@ struct Input {
     termios: Termios,
     foreground: u64,
     sid: u64,
+    // One volatile timestamp per controlling terminal. A new login or
+    // disconnect clears the record even if the tty number is reused.
+    sudo_stamp: Option<pty::SudoStamp>,
     locked: bool,
     uid: usize,
     gid: usize,

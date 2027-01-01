@@ -158,6 +158,8 @@ unsafe extern "C" fn init(stack: *const usize) -> ! {
                 delay();
             }
         }
+        // PID 1 keeps the same console session across successive logins.
+        let _ = neoos_libc::tty::forget_sudo();
         first = false;
         if saved {
             syscall(SYS_IOCTL, 0, TCSETSF, tty.as_ptr() as usize, 0);

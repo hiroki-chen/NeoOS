@@ -8,6 +8,25 @@ const ICANON: u32 = 2;
 const ECHO: u32 = 8;
 const ECHONL: u32 = 64;
 const SIGNALS: [usize; 5] = [2, 3, 20, 1, 15]; // INT, QUIT, TSTP, HUP, TERM
+
+// NeoOS private tty ioctls. The argument is a scalar, never a pointer.
+fn sudo_stamp(op: usize, account: usize) -> Result<usize> {
+    let tty = File::open(c"/dev/tty", RDWR | NOCTTY)?;
+    result(unsafe { syscall(16, tty.0, op, account, 0) })
+}
+
+pub fn sudo_age(account: usize) -> Result<usize> {
+    sudo_stamp(0x4e01, account)
+}
+
+pub fn remember_sudo(account: usize) -> Result<()> {
+    sudo_stamp(0x4e02, account).map(drop)
+}
+
+pub fn forget_sudo() -> Result<()> {
+    sudo_stamp(0x4e03, 0).map(drop)
+}
+
 type Action = [usize; 4];
 type Termios = [u32; 9];
 
@@ -93,6 +112,9 @@ pub fn prompt(text: &str, buf: &mut [u8], echo: bool) -> Result<usize> {
         prompt.tty.write_all(b"\n")?;
     }
     let n = n?;
+    if n == 0 {
+        return Err(super::EIO);
+    }
     if n < 2 || buf[n - 1] != b'\n' || buf[..n - 1].contains(&0) {
         return Err(22);
     }

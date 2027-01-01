@@ -119,8 +119,17 @@ print `root`. The next `whoami` should print `neo`. Run `su root` with
 shell in the target home directory. Root can switch accounts without a password.
 
 * `sudo COMMAND` and `sudo -s` check the caller's current membership in
-  `/etc/group` and prompt on the controlling terminal each time. `sudo -n`
-  fails if authentication is needed. There is no sudoers file or cache.
+  `/etc/group` each time. You have three password attempts per invocation.
+  A successful password check grants five minutes on that controlling
+  terminal. Cached commands leave the original deadline unchanged.
+  `sudo -n COMMAND` fails immediately if a prompt would be needed.
+  `sudo -k` clears the timestamp early.
+* The kernel keeps one timestamp in memory per terminal. It checks the real
+  UID and a tag derived from the account name and current shadow entry.
+  Logging out of the console, dropping a PTY, or rebooting clears the
+  timestamp. A separate SSH terminal needs its own authentication.
+  The [sudo timestamp manual](https://www.man7.org/linux/man-pages/man5/sudoers_timestamp.5.html)
+  describes the per-terminal model. NeoOS has no sudoers file.
 * As root, run `delgroup neo sudo` to revoke future sudo access. Use
   `passwd -l neo` to discard the password hash and lock password access.
   Only root can set passwords. The mode-0600 `/etc/shadow` file stores

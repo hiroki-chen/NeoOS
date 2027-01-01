@@ -27,6 +27,18 @@ const TIOCSETD: u32 = 0x5423;
 const TIOCGETD: u32 = 0x5424;
 const LIMIT: usize = 1024;
 
+// Private scalar ioctls shared with neoos-libc/tty.rs. Only a privileged
+// process on its own controlling terminal can inspect or set a timestamp.
+const NEO_SUDO_AGE: u32 = 0x4e01;
+const NEO_SUDO_SAVE: u32 = 0x4e02;
+const NEO_SUDO_CLEAR: u32 = 0x4e03;
+
+pub(super) struct SudoStamp {
+    uid: u32,
+    account: u64,
+    issued: Duration,
+}
+
 pub struct Session {
     pub id: u64,
     terminal: Mutex<Weak<TtyInode>>,
@@ -94,6 +106,7 @@ impl Session {
 static HANGUPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 fn disconnect(state: &mut Input) {
+    state.sudo_stamp = None;
     if state.foreground != 0 {
         HANGUPS.lock().push((state.sid, state.foreground));
     }
@@ -232,6 +245,49 @@ impl TtyInode {
             self.check_job(false, Some(cmd)).await?;
         }
         match cmd {
+            NEO_SUDO_AGE | NEO_SUDO_SAVE | NEO_SUDO_CLEAR => {
+                let p = thread.parent.lock();
+                if p.creds.uid.effective != 0
+                    || !thread.capable(crate::process::capabilities::SETUID)
+                {
+                    return Err(Errno::EPERM);
+                }
+                let mut state = self.input.lock();
+                if master
+                    || p.detached
+                    || state.hung_up
+                    || state.sid == 0
+                    || state.sid != p.session.id
+                {
+                    return Err(Errno::ENOTTY);
+                }
+                let uid = p.creds.uid.real;
+                if cmd == NEO_SUDO_CLEAR {
+                    if uid == 0 || state.sudo_stamp.as_ref().is_some_and(|s| s.uid == uid) {
+                        state.sudo_stamp = None;
+                    }
+                    return Ok(0);
+                }
+                if p.process_group_id != state.foreground {
+                    return Err(Errno::EPERM);
+                }
+                let now = crate::arch::timer::rdtsc_timer();
+                if cmd == NEO_SUDO_SAVE {
+                    state.sudo_stamp = Some(SudoStamp {
+                        uid,
+                        account: arg,
+                        issued: now,
+                    });
+                    return Ok(0);
+                }
+                return state
+                    .sudo_stamp
+                    .as_ref()
+                    .filter(|s| s.uid == uid && s.account == arg)
+                    .and_then(|s| now.checked_sub(s.issued))
+                    .map(|elapsed| elapsed.as_secs() as usize)
+                    .ok_or(Errno::ENOENT);
+            }
             TIOCGPTN if master => return put_int(self.number.unwrap() as i32),
             TIOCSPTLCK if master => {
                 let lock = get_int()?;
