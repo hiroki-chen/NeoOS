@@ -136,7 +136,7 @@ pub unsafe extern "C" fn _start(header: *const Header) -> ! {
     while AP_UP_NUM.load(Ordering::Acquire) != *CPU_NUM.get().unwrap() - 1 {
         spin_loop();
     }
-    super::cpu::TSC_AUX_READY.store(true, Ordering::Release);
+    super::cpu::enable_tsc_aux();
 
     kmain();
 }
