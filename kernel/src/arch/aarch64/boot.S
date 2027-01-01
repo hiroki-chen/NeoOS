@@ -18,13 +18,24 @@ boot:
     b.eq    el1
     cmp     x1, #8
     b.ne    park
+    // Apple cores implement HCR_EL2.E2H as RAO/WI. Keep the loader's value
+    // instead of assuming that it can be cleared. With E2H set, SCTLR_EL1
+    // names SCTLR_EL2 and the EL1 counter enables are bits 10 and 11.
+    mrs     x3, hcr_el2
+    and     x3, x3, #(1 << 34)
     mov     x2, #(1 << 31)  // HCR_EL2.RW, EL1 is AArch64
+    orr     x2, x2, x3
     msr     hcr_el2, x2
+    isb
+    ldr     x4, =0x30d00800
+    cbnz    x3, 1f
     mov     x2, #3
-    msr     cnthctl_el2, x2
+    msr     sctlr_el1, x4
+    b       2f
+1:  mov     x2, #(3 << 10)
+    msr     S3_5_C1_C0_0, x4    // SCTLR_EL12
+2:  msr     cnthctl_el2, x2
     msr     cntvoff_el2, xzr
-    ldr     x2, =0x30d00800
-    msr     sctlr_el1, x2
     adr     x2, el1
     msr     elr_el2, x2
     mov     x2, #0x3c5      // masked EL1h

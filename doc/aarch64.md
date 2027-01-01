@@ -108,9 +108,19 @@ Image handoff with a Linux FDT. A loader such as
 integration point. Native Apple device trees and iBoot arguments require
 translation before entry.
 
-The early console uses `/chosen/stdout-path` and expects an initialized
-`apple,s5l-uart` with a directly addressable physical `reg` range.
-It prints the banner, memory and model and waits. No M5 Pro register
-addresses are assumed. M5 Pro hardware has not been tested. Board handoff,
-page granule and memory reservations, interrupt controller, storage and
-a path to EL0 still need hardware validation and implementation.
+Output goes to the boot framebuffer that m1n1 describes in the
+`simple-framebuffer` node under `/chosen`. The console supports the
+32-bit `x8r8g8b8` and `x2r10g10b10` formats, scales its font with the panel
+width and wraps to the top of a full screen. If `/chosen/stdout-path` names
+an initialized `apple,s5l-uart` with a directly addressable physical `reg`
+range, the same text goes there as well. The kernel prints the banner,
+memory, model and CPU ID registers, then waits. With neither console it
+waits silently.
+
+Apple cores implement `HCR_EL2.E2H` as read-as-one. The EL2 entry code
+keeps the loader's value and selects the matching system register layout
+before it drops to EL1.
+
+The code contains no M5 Pro register addresses. M5 Pro hardware has not
+been tested. Page granule and memory reservations, interrupt controller,
+storage and a path to EL0 still need hardware validation and implementation.
