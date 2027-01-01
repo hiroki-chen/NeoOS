@@ -175,3 +175,64 @@ fn wake_before_migration_is_published_only_on_the_final_cpu() {
     assert!(!sched.start_schedule());
     CPU.set(0);
 }
+
+#[test]
+fn a_vacated_cpu_hands_over_all_but_pinned_tasks_until_it_reopens() {
+    let sched = scheduler();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let wakers = Arc::new(Mutex::new(Vec::new()));
+    let cpus: Vec<_> = (0..4).map(|_| Arc::new(AtomicUsize::new(1))).collect();
+    let spawn = |id: usize, mut sleeps: usize| {
+        let (ran, wakers) = (ran.clone(), wakers.clone());
+        sched.spawn(
+            poll_fn(move |cx| {
+                ran.lock().unwrap().push((id, CPU.get()));
+                if sleeps == 0 {
+                    return Poll::Ready(());
+                }
+                sleeps -= 1;
+                wakers.lock().unwrap().push(cx.waker().clone());
+                Poll::Pending
+            }),
+            cpus[id].clone(),
+            None,
+        )
+    };
+    let wake = || wakers.lock().unwrap().pop().unwrap().wake();
+    let run = |cpu, expected: &[(usize, usize)]| {
+        CPU.set(cpu);
+        while sched.start_schedule() {}
+        assert_eq!(ran.lock().unwrap().split_off(0), expected);
+    };
+    // Task 0 sleeps on CPU 1. Tasks 1 and 2 are ready there.
+    CPU.set(1);
+    spawn(0, 2);
+    run(1, &[(0, 1)]);
+    spawn(1, 0);
+    spawn(2, 0).upgrade().unwrap().pin(true);
+    KICKS.set(0);
+    let vacancy = sched.vacate();
+    assert!(vacancy.is_some() && sched.vacate().is_none());
+    assert_eq!(KICKS.get(), 1);
+    // Wakeups and new tasks follow, from this CPU or another one.
+    wake();
+    CPU.set(0);
+    spawn(3, 0);
+    run(0, &[(1, 0), (0, 0), (3, 0)]);
+    assert_eq!(cpus[0].load(std::sync::atomic::Ordering::Acquire), 0);
+    run(1, &[(2, 1)]);
+    // If all CPUs are busy, a task waits for its own.
+    CPU.set(0);
+    let other = sched.vacate();
+    wake();
+    assert_eq!(cpus[0].load(std::sync::atomic::Ordering::Acquire), 0);
+    run(0, &[(0, 0)]);
+    drop(other);
+    CPU.set(1);
+    drop(vacancy);
+    cpus[1].store(1, std::sync::atomic::Ordering::Release);
+    spawn(1, 0);
+    run(0, &[]);
+    run(1, &[(1, 1)]);
+    CPU.set(0);
+}

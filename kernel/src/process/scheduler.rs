@@ -2,6 +2,7 @@
 
 use core::{
     future::Future,
+    marker::PhantomData,
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
@@ -22,7 +23,7 @@ use crate::{
         cpu::{cpu_id, BSP_ID, CPU_NUM, MAX_CPU_NUM},
         interrupt::ipi::{preempt_cpus, wake_cpu},
     },
-    sync::mutex::SpinLockNoInterrupt as Mutex,
+    sync::mutex::{MutexGuard, SpinLockNoInterrupt as Mutex, SpinNoInterrupt},
 };
 
 // Running and ready tasks both count. State transitions are serialized by
@@ -130,6 +131,7 @@ pub struct Task {
     future: Mutex<Pin<Box<dyn Future<Output = ()> + 'static + Send>>>,
     state: Mutex<TaskState>,
     cpu: Arc<AtomicUsize>,
+    pinned: AtomicBool,
 }
 
 // Only the poller may publish a Running or Notified task. In particular,
@@ -148,6 +150,11 @@ enum TaskState {
 }
 
 impl Task {
+    /// Keep the task on its CPU even if that CPU is vacated.
+    pub(super) fn pin(&self, pinned: bool) {
+        self.pinned.store(pinned, Ordering::Release);
+    }
+
     /// Only a short poll ending in a blocking pipe read may follow a
     /// handoff. Leave compute-heavy stages on their own CPUs.
     pub(super) fn pipe_wait(&self) {
@@ -244,6 +251,23 @@ pub trait SchedAlgorithm: Send + Sync {
     fn is_empty(&self) -> bool;
     /// Init the algorithm.
     fn init(&self);
+    /// Move the ready tasks of this CPU to others.
+    fn vacate(&self) -> Option<Vacancy> {
+        None
+    }
+}
+
+/// The current CPU accepts no tasks until this is dropped.
+pub struct Vacancy {
+    queue: Arc<RunQueue>,
+    // Drop it on the same CPU, before the poll returns.
+    _cpu_local: PhantomData<*mut ()>,
+}
+
+impl Drop for Vacancy {
+    fn drop(&mut self) {
+        self.queue.inner.lock().vacated = None;
+    }
 }
 
 /// Rotation uses the same enqueue, sleep and wake transitions as FIFO.
@@ -270,6 +294,8 @@ struct QueueState {
     kick_pending: bool,
     last_sender: Option<usize>,
     poll_budget: usize,
+    // The queues to use instead during long synchronous work on this CPU.
+    vacated: Option<Arc<[Arc<RunQueue>]>>,
 }
 
 const REPLY_SPINS: usize = 1024;
@@ -312,19 +338,75 @@ impl RunQueue {
                     return;
                 }
             }
-            self.publish(sender, true, |q| q.ready.push_back(task));
+            self.publish(sender, true, false, |_| task);
         } else {
-            self.publish(sender, true, |q| {
-                let task = q.sleepers.remove(slot);
-                q.ready.push_back(task);
-            });
+            self.publish(sender, true, false, |q| q.sleepers.remove(slot));
         }
     }
 
-    fn publish(&self, sender: usize, wake: bool, enqueue: impl FnOnce(&mut QueueState)) {
-        let remote = self.cpu != sender;
+    fn publish(
+        &self,
+        sender: usize,
+        wake: bool,
+        urgent: bool,
+        take: impl FnOnce(&mut QueueState) -> Arc<Task>,
+    ) {
         let mut q = self.inner.lock();
-        enqueue(&mut q);
+        let task = take(&mut q);
+        if let Some(peers) = &q.vacated {
+            if !task.pinned.load(Ordering::Acquire) {
+                let peers = peers.clone();
+                drop(q);
+                return self.relocate(task, &peers, sender, wake, urgent);
+            }
+        }
+        self.enqueue(q, task, sender, wake, urgent);
+    }
+
+    /// Prefer an idle CPU, then any other, and the boot CPU last. The
+    /// caller owns the queued task but holds no queue lock. If all CPUs
+    /// are vacated, the task has to wait for its own.
+    fn relocate(
+        &self,
+        task: Arc<Task>,
+        peers: &[Arc<RunQueue>],
+        sender: usize,
+        wake: bool,
+        urgent: bool,
+    ) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let start = NEXT.fetch_add(1, Ordering::Relaxed);
+        let primary = BSP_ID.get().copied().unwrap_or(0) as usize;
+        let others = (0..peers.len())
+            .map(|i| start.wrapping_add(i) % peers.len())
+            .filter(|&cpu| cpu != primary);
+        for cpu in claim_idle_cpu().into_iter().chain(others).chain([primary]) {
+            let Some(peer) = peers.get(cpu).filter(|_| cpu != self.cpu) else {
+                continue;
+            };
+            let q = peer.inner.lock();
+            if q.vacated.is_none() {
+                task.cpu.store(cpu, Ordering::Release);
+                return peer.enqueue(q, task, sender, wake, urgent);
+            }
+        }
+        self.enqueue(self.inner.lock(), task, sender, wake, urgent);
+    }
+
+    fn enqueue(
+        &self,
+        mut q: MutexGuard<'_, QueueState, SpinNoInterrupt>,
+        task: Arc<Task>,
+        sender: usize,
+        wake: bool,
+        urgent: bool,
+    ) {
+        let remote = self.cpu != sender;
+        if urgent {
+            q.ready.push_front(task);
+        } else {
+            q.ready.push_back(task);
+        }
         q.last_sender = (wake && remote && q.ready.len() == 1).then_some(sender);
         // Preserve a remote wake's polling opportunity across local
         // handoffs, even though those invalidate the placement hint.
@@ -399,13 +481,8 @@ impl SchedAlgorithm for Fifo {
     fn add_task(&self, task: Arc<Task>, task_info: Option<TaskInfo>) {
         let cpu = task.cpu.load(Ordering::Acquire);
         let queue = self.queue(cpu).expect("invalid target CPU");
-        queue.publish(cpu_id(), false, |q| {
-            if task_info.is_some_and(|info| info.urgent) {
-                q.ready.push_front(task);
-            } else {
-                q.ready.push_back(task);
-            }
-        });
+        let urgent = task_info.is_some_and(|info| info.urgent);
+        queue.publish(cpu_id(), false, urgent, |_| task);
     }
 
     fn pending(&self, task: Arc<Task>) {
@@ -464,6 +541,27 @@ impl SchedAlgorithm for Fifo {
                 .collect()
         });
     }
+
+    fn vacate(&self) -> Option<Vacancy> {
+        let peers = self.queues.get()?;
+        let cpu = cpu_id();
+        let queue = peers.get(cpu)?;
+        let ready = {
+            let mut q = queue.inner.lock();
+            if peers.len() < 2 || q.vacated.is_some() {
+                return None;
+            }
+            q.vacated = Some(peers.clone());
+            core::mem::take(&mut q.ready)
+        };
+        for task in ready {
+            queue.publish(cpu, false, false, |_| task);
+        }
+        Some(Vacancy {
+            queue: queue.clone(),
+            _cpu_local: PhantomData,
+        })
+    }
 }
 
 impl SchedAlgorithm for RoundRobin {
@@ -519,6 +617,10 @@ impl SchedAlgorithm for RoundRobin {
     fn init(&self) {
         self.fifo.init();
     }
+
+    fn vacate(&self) -> Option<Vacancy> {
+        self.fifo.vacate()
+    }
 }
 
 impl RoundRobin {
@@ -566,6 +668,7 @@ impl Scheduler {
             future: Mutex::new(Box::pin(future)),
             state: Mutex::new(TaskState::Queued),
             cpu,
+            pinned: AtomicBool::new(false),
         });
         let handle = Arc::downgrade(&task);
         self.add_task(task, task_info);
@@ -628,6 +731,13 @@ impl Scheduler {
         self.algorithm.balance(target);
     }
 
+    /// Call this before synchronous work that can hold the CPU for much
+    /// longer than a time slice. Tasks that are ready here or wake up in
+    /// the meantime run on other CPUs, except for a vfork child.
+    pub fn vacate(&self) -> Option<Vacancy> {
+        self.algorithm.vacate()
+    }
+
     /// Only the boot CPU supplies timer ticks. Rotate busy APs even when
     /// running a single user thread, so pending signals can be delivered.
     /// The IRQ path neither takes run-queue locks nor migrates tasks.
@@ -667,6 +777,7 @@ mod handoff_tests {
                 cpu: Arc::new(AtomicUsize::new(home)),
                 state: Mutex::new(TaskState::Queued),
                 future: Mutex::new(Box::pin(core::future::ready(()))),
+                pinned: AtomicBool::new(false),
             })
         };
 

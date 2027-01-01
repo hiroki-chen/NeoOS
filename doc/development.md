@@ -287,6 +287,16 @@ at registration and no borrowed address space. The scheduler rechecks that
 the destination is empty and polling under its queue lock. On contention
 or timeout it queues the reader on the original CPU.
 
+An APFS checkpoint runs in one poll that can take over a second. It cannot
+yield, because a `sync` from another task on the same CPU would spin on
+the checkpoint lock. It calls `SCHEDULER.vacate()` first. Until the
+returned guard is dropped, ready and newly woken tasks of that CPU run on
+others, preferably idle ones. A vfork child stays with its parent until
+exec. `sync` and `syncfs` do the same in processes with a single thread.
+Siblings of a multithreaded caller stay queued, since on another CPU they
+would spin until the caller gives up the kernel turn. With a single CPU
+other tasks still have to wait.
+
 Run the scheduler regression tests on the host with
 `cargo test --manifest-path tools/net/Cargo.toml --test net`.
 These tests simulate CPU IDs and count wakeup requests. Use the

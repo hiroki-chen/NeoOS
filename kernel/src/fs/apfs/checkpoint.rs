@@ -1476,6 +1476,10 @@ impl AppleFileSystem {
             });
             SCHEDULER.spawn(
                 async move {
+                    // This can take over a second. It cannot yield, because
+                    // a sync from another task here would spin on the writer
+                    // lock. Let the other tasks run elsewhere instead.
+                    let _vacancy = SCHEDULER.vacate();
                     fs.background_checkpoint();
                 },
                 Arc::new(core::sync::atomic::AtomicUsize::new(cpu)),

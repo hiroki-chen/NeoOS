@@ -1117,6 +1117,7 @@ pub fn sys_execve(
         crate::process::reparent_thread_children(thread, Some(caller));
     }
     thread.cancel_peers(peers);
+    thread.unpin();
 
     // Drop the old TLS bases and register contents, including the envp
     // pointer in RDX where the startup ABI expects a finalizer or NULL.

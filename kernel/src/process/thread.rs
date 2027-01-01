@@ -252,6 +252,14 @@ impl Thread {
         peers
     }
 
+    /// A vfork child may leave its parent's CPU after a successful exec.
+    pub(crate) fn unpin(&self) {
+        let task = self.inner.lock().task.upgrade();
+        if let Some(task) = task {
+            task.pin(false);
+        }
+    }
+
     pub(crate) fn cancel_peers(&self, peers: Vec<Arc<Thread>>) {
         if peers.is_empty() {
             return;
@@ -980,12 +988,17 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
 
     // Yield <- ThreadFuture <- PageTable <- Scheduler
     // Publish the handle before the first take(), including on a remote CPU.
+    let borrowed = thread_clone.vm.read().borrowed;
     let mut inner = thread_clone.inner.lock();
     inner.task = SCHEDULER.spawn(
         FutureWithPageTable::new(Box::pin(thread_future), thread_clone.clone()),
         cpu,
         None,
     );
+    // It is queued behind the parent, which is still running on this CPU.
+    if let Some(task) = inner.task.upgrade().filter(|_| borrowed) {
+        task.pin(true);
+    }
 
     Ok(())
 }

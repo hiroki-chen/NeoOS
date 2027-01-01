@@ -1267,8 +1267,20 @@ pub fn sys_syncfs(thread: &Thread, fd: u64) -> KResult<usize> {
         | eventfd::DEVICE_ID
         | crate::fs::devfs::DEVICE_ID
         | crate::fs::devfs::DEVPTS_ID => Ok(0),
-        _ => inode.fs().sync().map(|()| 0).map_err(fserror_to_kerror),
+        _ => sync_filesystem(thread, &*inode.fs()),
     }
+}
+
+/// A checkpoint can hold this CPU for over a second. Let other tasks run
+/// elsewhere, unless they could be siblings of the caller. Those would
+/// spin on their new CPUs until the caller gives up the kernel turn.
+pub(super) fn sync_filesystem(
+    thread: &Thread,
+    fs: &dyn rcore_fs::vfs::FileSystem,
+) -> KResult<usize> {
+    let alone = thread.parent.lock().threads.len() == 1;
+    let _vacancy = alone.then(|| crate::process::scheduler::SCHEDULER.vacate());
+    fs.sync().map(|()| 0).map_err(fserror_to_kerror)
 }
 
 pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {

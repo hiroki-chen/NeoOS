@@ -572,11 +572,7 @@ async fn do_handle_syscall(
         SYS_FINIT_MODULE => crate::drivers::next::load(thread, syscall_registers).await,
         SYS_SYNCFS => sys_syncfs(thread, syscall_registers[0]),
         // Flush filesystem-wide allocation metadata as well as the root inode.
-        SYS_SYNC => crate::fs::ROOT_INODE
-            .fs()
-            .sync()
-            .map(|_| 0)
-            .map_err(crate::error::fserror_to_kerror),
+        SYS_SYNC => sync_filesystem(thread, &*crate::fs::ROOT_INODE.fs()),
         SYS_UNLINK | SYS_RMDIR => sys_unlinkat(
             thread,
             crate::fs::AT_FDCWD as _,
