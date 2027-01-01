@@ -1108,10 +1108,17 @@ gdb target/x86_64-unknown-none/debug/kernel -ex 'target remote :1234'
 Use `free -h` to inspect memory managed by the physical frame allocator.
 The total excludes firmware and boot reservations. `MemAvailable` counts
 immediately free frames. Swap and reclaimable cache are reported as zero.
+Each CPU keeps up to 64 free frames and exchanges them with the shared
+bitmap in batches of 32. They count as free. If the bitmap runs out or has
+no suitable contiguous range, allocation takes them back from all CPUs.
+Freeing a frame twice may only be reported when its batch is returned.
+
 The kernel heap can retain up to 4,096 freed 4 KiB blocks (16 MiB) for
-reuse across file closes and other allocations. If the heap cannot grow,
-it returns cached blocks to its buddy allocator. These blocks remain
-part of the heap and do not count as free physical frames.
+reuse across file closes and other allocations. Each CPU also caches up to
+64 blocks of each size class, and no more than 64 KiB per class, so that
+most allocations take no shared lock. If the heap cannot grow, it returns
+cached blocks, including those of other CPUs, to its buddy allocator. These
+blocks remain part of the heap and do not count as free physical frames.
 
 Use `df -h /` for the root volume and `df -a` to include virtual filesystems.
 APFS reports space available to file data after reserving the checkpoint

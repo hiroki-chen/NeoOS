@@ -41,7 +41,6 @@ use crate::{
         KERNEL_BASE, KERNEL_HEAP_SIZE, PAGE_MASK, PAGE_SIZE, PHYSICAL_MEMORY_START, USER_MEM_TOP,
     },
     error::{Errno, KResult},
-    sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 use alloc::{
     alloc::{alloc, dealloc, Layout},
@@ -58,38 +57,24 @@ pub const HEAP_UNIT: usize = 0x4000;
 pub const BITMAP_SIZE: usize = 256_000_000usize;
 pub const ELF_DEFAULT_ENTRY: u64 = 0x400000;
 
-/// Count pages under the same lock as the bitmap. This covers page tables,
-/// demand-paged user memory, DMA and pages permanently lent to the heap.
-struct FramePool {
-    frames: Chunk256MiB,
-    total: usize,
-    free: usize,
-}
+mod frames;
 
-static FRAME_POOL: Mutex<FramePool> = Mutex::new(FramePool {
-    frames: Chunk256MiB::DEFAULT,
-    total: 0,
-    free: 0,
-});
+/// Covers page tables, demand-paged user memory, DMA and pages permanently
+/// lent to the heap.
+static FRAMES: frames::FrameAllocator<Chunk256MiB> = frames::FrameAllocator::new();
 
 /// Called at boot for each disjoint conventional-memory range in the UEFI map.
 pub(crate) fn add_frame_range(range: Range<usize>) -> KResult<()> {
     if range.is_empty() {
         return Ok(());
     }
-    let pages = range.len();
-    let mut pool = FRAME_POOL.lock();
-    pool.frames.insert(range)?;
-    pool.total += pages;
-    pool.free += pages;
-    Ok(())
+    FRAMES.insert(range)
 }
 
-/// Snapshot in bytes. Drop the allocator lock before formatting or copying
-/// to user memory, both of which may need to allocate more pages.
+/// Total and free memory in bytes, including frames cached by each CPU.
 pub(crate) fn physical_memory_bytes() -> (usize, usize) {
-    let pool = FRAME_POOL.lock();
-    (pool.total * PAGE_SIZE, pool.free * PAGE_SIZE)
+    let (total, free) = FRAMES.counts();
+    (total * PAGE_SIZE, free * PAGE_SIZE)
 }
 
 /// Expose the interface into user space.
@@ -390,28 +375,17 @@ pub trait FrameAlloc: Debug + Clone + Send + Sync + 'static {
 
 impl FrameAlloc for KernelFrameAllocator {
     fn alloc(&self) -> KResult<PhysAddr> {
-        let mut pool = FRAME_POOL.lock();
-        let frame = pool.frames.alloc()?;
-        pool.free -= 1;
+        let frame = FRAMES.alloc()?;
         Ok(PhysAddr::new((frame * PAGE_SIZE) as u64))
     }
 
     fn alloc_contiguous(&self, size: usize, align_log2: usize) -> KResult<PhysAddr> {
-        let mut pool = FRAME_POOL.lock();
-        let frame = pool.frames.alloc_contiguous(size, align_log2)?;
-        pool.free -= size;
+        let frame = FRAMES.alloc_contiguous(size, align_log2)?;
         Ok(PhysAddr::new((frame * PAGE_SIZE) as u64))
     }
 
     fn dealloc(&self, addr: u64) -> KResult<()> {
-        let mut pool = FRAME_POOL.lock();
-        let frame = addr as usize / PAGE_SIZE;
-        if frame >= Chunk256MiB::CAPBILITY || pool.free == pool.total {
-            return Err(Errno::EINVAL);
-        }
-        pool.frames.dealloc(frame)?;
-        pool.free += 1;
-        Ok(())
+        FRAMES.dealloc(addr as usize / PAGE_SIZE)
     }
 }
 
