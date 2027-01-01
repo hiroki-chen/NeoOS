@@ -105,8 +105,11 @@ pub fn syscall(regs: &[usize; 20]) -> KResult<usize> {
             }
             let buf = unsafe { slice::from_raw_parts_mut(mm::buffer(b, c, true)?, c) };
             if a == 0 {
-                buf[0] = platform::get();
-                return Ok(1);
+                // Without an input device this is the end of the file.
+                return Ok(platform::get().map_or(0, |byte| {
+                    buf[0] = byte;
+                    1
+                }));
             }
             let mut file = FILE.lock();
             let (inode, pos) = file.as_mut().filter(|_| a == 3).ok_or(Errno::EBADF)?;
@@ -131,7 +134,10 @@ pub fn syscall(regs: &[usize; 20]) -> KResult<usize> {
             Ok(c)
         }
         93 | 94 => {
-            print(format_args!("init exited with status {a}\n"));
+            let (all, user) = timer::ticks();
+            print(format_args!(
+                "init exited with status {a}\nNeoOS: {all} timer ticks, {user} from EL0\n"
+            ));
             platform::poweroff()
         }
         101 => {

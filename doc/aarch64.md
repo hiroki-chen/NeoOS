@@ -115,38 +115,10 @@ Interrupts are enabled in EL0 and while the kernel idles, and masked during
 the rest of a syscall. The [dispatcher](../kernel/src/arch/aarch64/irq.rs)
 talks to a `Controller` trait with an enable, claim and complete operation.
 The [GICv3 driver](../kernel/src/platform/gic.rs) implements it for the virt
-board. An Apple AIC driver can implement the same trait, including for the
-timers that Apple cores deliver as FIQs.
+board. Apple cores deliver their timers as FIQs, which the
+[Apple platform](../kernel/src/platform/apple.rs) handles through the same
+trait.
 
 ## Apple Silicon
 
-```sh
-cargo kcheck --platform apple
-cargo kbuild --platform apple --release
-```
-
-`test/apple/Image` shares the entry code, exception diagnostics, FDT reader
-and console formatting. The [Apple platform](../kernel/src/platform/apple.rs)
-expects a single boot CPU, the MMU off and a loader supplying the arm64
-Image handoff with a Linux FDT. A loader such as
-[m1n1](https://asahilinux.org/docs/sw/m1n1-user-guide/) is the intended
-integration point. Native Apple device trees and iBoot arguments require
-translation before entry.
-
-Output goes to the boot framebuffer that m1n1 describes in the
-`simple-framebuffer` node under `/chosen`. The console supports the
-32-bit `x8r8g8b8` and `x2r10g10b10` formats, scales its font with the panel
-width and wraps to the top of a full screen. If `/chosen/stdout-path` names
-an initialized `apple,s5l-uart` with a directly addressable physical `reg`
-range, the same text goes there as well. The kernel prints the banner,
-memory, model and CPU ID registers, then waits. With neither console it
-waits silently.
-
-Apple cores implement `HCR_EL2.E2H` as read-as-one. The EL2 entry code
-keeps the loader's value and selects the matching system register layout
-before it drops to EL1.
-
-The code contains no M5 Pro register addresses. M5 Pro hardware has not
-been tested. The interrupt controller, timer, storage and a path to EL0 are
-still missing there. The page tables and memory reservations need validation
-on hardware.
+The same kernel boots on Apple hardware through m1n1. See [apple.md](apple.md).

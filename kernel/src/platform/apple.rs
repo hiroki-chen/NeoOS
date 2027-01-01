@@ -1,18 +1,24 @@
 //! Firmware-assisted bring-up. Expects a Linux FDT prepared by the loader.
 //! Output goes to the boot framebuffer and, when /chosen/stdout-path names
 //! one, an already configured debug UART.
-use crate::arch::{halt, mm, print};
+use super::ramdisk::RamDisk;
+use crate::arch::{
+    halt,
+    irq::{self, Controller, Line, Source},
+    mm, print, timer,
+};
+use alloc::boxed::Box;
 use core::{
     arch::asm,
     ptr::addr_of_mut,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 use fdt::{node::FdtNode, Fdt};
 use font8x8::legacy::BASIC_LEGACY;
 
 pub const NAME: &str = "Apple Silicon";
 static UART: AtomicUsize = AtomicUsize::new(0);
-// Only the boot CPU runs and interrupts stay masked.
+// Only the boot CPU runs and interrupt handlers do not print.
 static mut SCREEN: Option<Screen> = None;
 
 /// Text on a 32-bit linear framebuffer. All ones is white and zero is black
@@ -169,6 +175,46 @@ pub fn put(byte: u8) {
     }
 }
 
+/// The built-in keyboard has no driver yet.
+pub fn get() -> Option<u8> {
+    None
+}
+
+/// Turning the machine off needs an SMC driver.
+pub fn poweroff() -> ! {
+    print(format_args!(
+        "NeoOS: finished, hold the power button to turn off\n"
+    ));
+    halt()
+}
+
+/// Timers bypass the AIC. Each core receives its own as a level-triggered
+/// FIQ, and only the timer registers tell which one fired.
+struct Fiq {
+    /// Claims since the last timer interrupt that found nothing.
+    idle: AtomicU32,
+}
+
+impl Controller for Fiq {
+    fn enable(&self, source: Source) {
+        assert!(source == Source::Timer, "no AIC driver for {source:?}");
+    }
+
+    fn claim(&self, line: Line) -> Option<Source> {
+        if line == Line::Fiq && timer::firing() {
+            self.idle.store(0, Ordering::Relaxed);
+            return Some(Source::Timer);
+        }
+        // Every dispatch ends here once. Report a source that never goes
+        // away instead of hanging without a message.
+        let idle = self.idle.fetch_add(1, Ordering::Relaxed);
+        assert!(idle < 1000, "unknown {line:?} source");
+        None
+    }
+
+    fn complete(&self, _: Source) {}
+}
+
 pub fn boot(tree: &Fdt) -> ! {
     let (midr, mmfr0): (u64, u64);
     unsafe {
@@ -176,8 +222,19 @@ pub fn boot(tree: &Fdt) -> ! {
              out(reg) midr, out(reg) mmfr0, options(nomem, nostack));
     }
     print(format_args!(
-        "{}\nMIDR_EL1 {midr:#x}, ID_AA64MMFR0_EL1 {mmfr0:#x}\nApple early console ready\n",
-        tree.root().model()
+        "{}\nMIDR_EL1 {midr:#x}, ID_AA64MMFR0_EL1 {mmfr0:#x}, timer {} Hz\n",
+        tree.root().model(),
+        timer::frequency()
     ));
-    halt()
+    // The loader may have used the other EL1 timer.
+    unsafe { asm!("msr cntp_ctl_el0, xzr", "isb", options(nostack)) };
+    irq::init(Box::new(Fiq {
+        idle: AtomicU32::new(0),
+    }));
+    let Some(disk) = RamDisk::probe(tree) else {
+        print(format_args!("NeoOS: no initial RAM disk\n"));
+        halt()
+    };
+    print(format_args!("RAM disk: {} KiB\n", disk.len() >> 10));
+    super::start(disk)
 }

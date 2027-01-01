@@ -1,4 +1,5 @@
 //! Build a fresh NeoOS SFS volume with a single static /init.
+//! Usage: mksfs OUTPUT INIT [MIB], 10 GiB by default.
 extern crate alloc;
 
 use rcore_fs::vfs::{FileSystem, FileType};
@@ -15,7 +16,11 @@ fn main() {
     let mut args = env::args_os().skip(1);
     let path = args.next().expect("expected output path");
     let init = fs::read(args.next().expect("expected init ELF")).expect("read init");
-    let bytes = 10usize << 30;
+    let mib = args.next().map_or(10 << 10, |size| {
+        let size = size.to_str().and_then(|s| s.parse::<usize>().ok());
+        size.expect("expected the volume size in MiB")
+    });
+    let bytes = mib << 20;
     let file = fs::File::create_new(path).expect("create new disk");
     file.set_len(bytes as u64).expect("size disk");
     let fs = sfs::SimpleFileSystem::create(Arc::new(Mutex::new(file)), bytes).expect("create SFS");

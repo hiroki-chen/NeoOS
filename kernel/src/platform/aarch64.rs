@@ -1,21 +1,14 @@
 //! QEMU virt, one CPU, coherent VirtIO-MMIO, no IOMMU.
 use super::gic;
-use crate::arch::{halt, init, irq, mm, mmio, print, timer};
-use crate::sfs::SimpleFileSystem;
-use alloc::{
-    alloc::{alloc_zeroed, dealloc, Layout},
-    sync::Arc,
-};
+use crate::arch::{halt, irq, mm, mmio, print};
+use alloc::alloc::{alloc_zeroed, dealloc, Layout};
 use core::{
     arch::asm,
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use fdt::Fdt;
-use rcore_fs::{
-    dev::{self, DevError, Device},
-    vfs::FileSystem,
-};
+use rcore_fs::dev::{self, DevError, Device};
 use spin::Mutex;
 use virtio_drivers::{
     device::blk::VirtIOBlk,
@@ -72,18 +65,15 @@ pub fn put(byte: u8) {
 }
 
 /// Check for input on every timer tick and idle in between.
-pub fn get() -> u8 {
+pub fn get() -> Option<u8> {
     while flags() & (1 << 4) != 0 {
         irq::wait();
     }
-    unsafe { mmio::read(uart(0)) as u8 }
+    Some(unsafe { mmio::read(uart(0)) as u8 })
 }
 
 pub fn poweroff() -> ! {
-    let (all, user) = timer::ticks();
-    print(format_args!(
-        "NeoOS: {all} timer ticks, {user} from EL0\nNeoOS: poweroff\n"
-    ));
+    print(format_args!("NeoOS: poweroff\n"));
     unsafe {
         if SMC.load(Ordering::Relaxed) {
             asm!("smc #0", in("x0") 0x84000008u64, clobber_abi("C"));
@@ -200,9 +190,5 @@ pub fn boot(tree: &Fdt) -> ! {
         .and_then(|n| n.property("method")?.as_str());
     SMC.store(method == Some("smc"), Ordering::Relaxed);
     irq::init(gic::probe(tree).expect("missing GICv3"));
-    let fs = SimpleFileSystem::open(Arc::new(disk(tree))).expect("mount SFS");
-    print(format_args!(
-        "NeoOS: SFS mounted read-only, starting /init\n"
-    ));
-    init::start(fs.root_inode())
+    super::start(disk(tree))
 }

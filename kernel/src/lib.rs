@@ -28,7 +28,7 @@ mod elf_headers;
 pub mod arch;
 #[cfg(target_arch = "aarch64")]
 mod platform;
-#[cfg(all(target_arch = "aarch64", not(feature = "apple")))]
+#[cfg(target_arch = "aarch64")]
 #[path = "fs/sfs/mod.rs"]
 mod sfs;
 

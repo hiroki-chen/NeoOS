@@ -3,7 +3,7 @@
 //! in the device tree and requested device registers are mapped. TTBR0 holds
 //! one isolated 2 MiB EL0 window.
 use super::{
-    print,
+    irq, print,
     table::{self, Existing, Pool},
 };
 use crate::error::{Errno, KResult};
@@ -224,6 +224,17 @@ pub fn map_ram(tree: &Fdt) {
     }
 }
 
+/// Access RAM that the loader filled. None if map_ram() did not map it all.
+pub fn loaded(range: Range<usize>) -> Option<&'static [u8]> {
+    let spaces = SPACES.lock();
+    for page in pages(range.start, range.len())?.step_by(PAGE) {
+        // SAFETY: init() installed the kernel tables.
+        unsafe { spaces.pool.translate(spaces.kernel, page)? };
+    }
+    // SAFETY: The range is mapped and nothing writes to it after the loader.
+    Some(unsafe { slice::from_raw_parts(phys_to_virt(range.start) as *const u8, range.len()) })
+}
+
 /// Reserve previously unused pages and return the kernel alias for loading.
 /// The backing pages are initially zero, including ELF padding and .bss.
 pub unsafe fn map(start: usize, len: usize, write: bool, exec: bool) -> KResult<*mut u8> {
@@ -285,8 +296,9 @@ pub unsafe fn enter(entry: usize) -> ! {
         asm!("dc cvau, {}", in(reg) addr);
     }
     asm!("dsb ish", "ic iallu", "dsb ish", "isb",
-        "msr sp_el0, {sp}", "msr elr_el1, {entry}", "mov x0, #0x300", "msr spsr_el1, x0", // IRQ and FIQ enabled
+        "msr sp_el0, {sp}", "msr elr_el1, {entry}", "mov x0, #{status}", "msr spsr_el1, x0",
         // No kernel pointers or uninitialized register contents in PID 1.
         ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
-        "mov x\\n, xzr", ".endr", "eret", sp = in(reg) USER_END, entry = in(reg) entry, options(noreturn));
+        "mov x\\n, xzr", ".endr", "eret",
+        status = const 0x3c0 & !(irq::LINES << 6), sp = in(reg) USER_END, entry = in(reg) entry, options(noreturn));
 }

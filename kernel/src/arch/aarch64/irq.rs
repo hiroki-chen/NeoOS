@@ -28,6 +28,10 @@ pub trait Controller: Send + Sync {
     fn complete(&self, source: Source);
 }
 
+/// DAIF bits of the lines in use. Without an AIC driver nothing can quiet an
+/// Apple IRQ, so that line stays masked.
+pub const LINES: u32 = if cfg!(feature = "apple") { 1 } else { 3 };
+
 static CONTROLLER: Once<Box<dyn Controller>> = Once::new();
 
 /// Install the controller of this board and start the periodic timer.
@@ -50,16 +54,17 @@ pub fn dispatch(line: Line, from_user: bool) {
 
 /// Sleep until an interrupt is pending and handle it. WFI also wakes up for
 /// masked interrupts, so none can slip in before the core goes to sleep.
-/// Apple cores from M4 on can lose register state in WFI and need another
-/// way to idle on bare metal.
 pub fn wait() {
     unsafe {
+        // Apple cores from M4 on lose register state in WFI on bare metal.
+        // Poll there until the power states are under control.
+        #[cfg(not(feature = "apple"))]
+        asm!("dsb sy", "wfi", options(nostack));
         asm!(
-            "dsb sy",
-            "wfi",
-            "msr daifclr, #3",
+            "msr daifclr, #{lines}",
             "isb",
-            "msr daifset, #3",
+            "msr daifset, #{lines}",
+            lines = const LINES,
             options(nostack)
         );
     }

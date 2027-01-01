@@ -39,7 +39,41 @@ boot:
     msr     S3_5_C1_C0_0, x4    // SCTLR_EL12
 2:  msr     cnthctl_el2, x2
     msr     cntvoff_el2, xzr
-    // Let EL1 use the GIC system registers where the CPU has them.
+    // EL1 reads its ID registers from here.
+    mrs     x2, midr_el1
+    msr     vpidr_el2, x2
+    mrs     x2, mpidr_el1
+    msr     vmpidr_el2, x2
+    // Trap controls have no defined reset value. Clear the optional ones.
+    mrs     x2, id_aa64mmfr0_el1
+    ubfx    x2, x2, #56, #4
+    cbz     x2, 4f              // FEAT_FGT
+    msr     S3_4_C1_C1_4, xzr   // HFGRTR_EL2
+    msr     S3_4_C1_C1_5, xzr   // HFGWTR_EL2
+    msr     S3_4_C1_C1_6, xzr   // HFGITR_EL2
+    msr     S3_4_C3_C1_4, xzr   // HDFGRTR_EL2
+    msr     S3_4_C3_C1_5, xzr   // HDFGWTR_EL2
+4:  mrs     x2, id_aa64mmfr1_el1
+    ubfx    x2, x2, #40, #4
+    cbz     x2, 4f              // FEAT_HCX
+    msr     S3_4_C1_C2_2, xzr   // HCRX_EL2
+4:  // A pending EL2 timer would reach EL1 as an interrupt without a handler.
+    msr     cnthp_ctl_el2, xzr
+    cbz     x3, 4f
+    msr     S3_4_C14_C3_1, xzr  // CNTHV_CTL_EL2, part of VHE
+4:  // Apple cores signal the EL1 timers as FIQs if VM_TMR_FIQ_ENA_EL2 allows
+    // it. The M5 Pro locks both enables to one and makes any write undefined.
+    mrs     x2, midr_el1
+    ubfx    x2, x2, #24, #8
+    cmp     x2, #0x61
+    b.ne    4f
+    mrs     x2, S3_5_C15_C1_3
+    and     x4, x2, #3
+    cmp     x4, #3
+    b.eq    4f
+    orr     x2, x2, #3
+    msr     S3_5_C15_C1_3, x2
+4:  // Let EL1 use the GIC system registers where the CPU has them.
     mrs     x2, id_aa64pfr0_el1
     ubfx    x2, x2, #24, #4
     cbz     x2, 3f

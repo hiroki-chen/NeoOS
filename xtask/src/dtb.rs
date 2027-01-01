@@ -1,0 +1,127 @@
+//! Device tree for booting the Apple kernel through m1n1. It is a skeleton:
+//! m1n1 finds these nodes by name and fills in the framebuffer, the memory
+//! range and the RAM disk from the firmware. Its loader refuses a tree
+//! without the CPU, reserved memory, SoC and interrupt controller nodes.
+
+struct Writer {
+    structure: Vec<u8>,
+    strings: Vec<u8>,
+}
+
+fn cells(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+impl Writer {
+    fn token(&mut self, token: u32) {
+        self.structure.extend(token.to_be_bytes());
+    }
+
+    fn pad(&mut self) {
+        self.structure
+            .resize(self.structure.len().next_multiple_of(4), 0);
+    }
+
+    fn prop(&mut self, name: &str, value: &[u8]) {
+        self.token(3);
+        self.token(value.len() as u32);
+        self.token(self.strings.len() as u32);
+        self.structure.extend(value);
+        self.pad();
+        self.strings.extend(name.bytes().chain([0]));
+    }
+
+    fn node(&mut self, name: &str, body: impl FnOnce(&mut Self)) {
+        self.token(1);
+        self.structure.extend(name.bytes().chain([0]));
+        self.pad();
+        body(self);
+        self.token(2);
+    }
+
+    /// Cell counts for the unit addresses of the child nodes.
+    fn bus(&mut self, address: u32, size: u32) {
+        self.prop("#address-cells", &cells(&[address]));
+        self.prop("#size-cells", &cells(&[size]));
+    }
+}
+
+/// The 16-inch MacBook Pro with M5 Pro.
+pub fn j716s() -> Vec<u8> {
+    let mut dt = Writer {
+        structure: Vec::new(),
+        strings: Vec::new(),
+    };
+    dt.node("", |dt| {
+        dt.bus(2, 2);
+        dt.prop("compatible", b"apple,j716s\0apple,t6050\0");
+        dt.prop("model", b"Apple MacBook Pro (16-inch, M5 Pro)\0");
+        dt.node("chosen", |dt| {
+            dt.bus(2, 2);
+            dt.prop("ranges", b"");
+            dt.node("framebuffer", |dt| {
+                dt.prop("compatible", b"simple-framebuffer\0");
+                dt.prop("reg", &[0; 16]);
+                dt.prop("status", b"disabled\0");
+            });
+        });
+        dt.node("cpus", |dt| dt.bus(2, 0));
+        dt.node("memory", |dt| {
+            dt.prop("device_type", b"memory\0");
+            dt.prop("reg", &[0; 16]);
+        });
+        dt.node("reserved-memory", |dt| {
+            dt.bus(2, 2);
+            dt.prop("ranges", b"");
+        });
+        dt.node("soc", |dt| {
+            dt.bus(2, 2);
+            dt.prop("compatible", b"simple-bus\0");
+            dt.prop("ranges", b"");
+            // The kernel has no driver yet. m1n1 only needs to find it.
+            dt.node("interrupt-controller", |dt| {
+                dt.prop("compatible", b"apple,t6050-aic3\0apple,t8122-aic3\0");
+                dt.prop("interrupt-controller", b"");
+                dt.prop("#interrupt-cells", &cells(&[3]));
+                dt.prop("status", b"disabled\0");
+            });
+        });
+    });
+    dt.token(9);
+
+    // The header is followed by an empty list of memory reservations.
+    let (structure, strings) = (56, 56 + dt.structure.len());
+    let header = [
+        0xd00d_feed,
+        strings + dt.strings.len(),
+        structure,
+        strings,
+        40,
+        17,
+        16,
+        0,
+        dt.strings.len(),
+        dt.structure.len(),
+    ];
+    let mut blob = cells(&header.map(|v| v as u32));
+    blob.resize(structure, 0);
+    blob.extend(dt.structure);
+    blob.extend(dt.strings);
+    blob
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn blob_is_consistent() {
+        let blob = super::j716s();
+        let word =
+            |i: usize| u32::from_be_bytes(blob[4 * i..4 * i + 4].try_into().unwrap()) as usize;
+        assert_eq!(word(0), 0xd00d_feed);
+        assert_eq!(word(1), blob.len());
+        assert_eq!(word(2) + word(9), word(3));
+        assert_eq!(word(3) + word(8), blob.len());
+        // The structure block ends with FDT_END right before the strings.
+        assert_eq!(word(word(3) / 4 - 1), 9);
+    }
+}

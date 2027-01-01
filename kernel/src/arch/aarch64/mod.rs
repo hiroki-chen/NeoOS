@@ -86,7 +86,6 @@ unsafe extern "C" fn arm_exception(
     // only current for synchronous exceptions.
     let from_user = vector / 4 == 2;
     match (vector / 4, vector % 4) {
-        #[cfg(not(feature = "apple"))]
         (2, 0) if esr >> 26 == 0x15 => {
             regs[0] = init::syscall(regs).unwrap_or_else(|e| (-(e as isize)) as usize);
         }
@@ -102,7 +101,6 @@ fn panic(info: &PanicInfo) -> ! {
     halt()
 }
 
-#[cfg(not(feature = "apple"))]
 pub(crate) mod init;
 pub(crate) mod irq;
 pub(crate) mod mm;

@@ -3,6 +3,7 @@
 mod alpine;
 mod arm;
 mod build;
+mod dtb;
 mod image;
 mod qemu;
 mod setup;
@@ -32,7 +33,7 @@ Usage: cargo xtask <task> [options]  (from the repository root)
 
 ARM platforms:
   --platform aarch64   QEMU virt, one core, raw 10 GiB SFS in WORK_DIR/aarch64
-  --platform apple     Build a firmware-loaded early console in WORK_DIR/apple
+  --platform apple     Build the files that m1n1 boots in WORK_DIR/apple
   test-run --platform aarch64   Boot /init, test the console and power off
   image --platform aarch64      Create a new disk without replacing existing files
 

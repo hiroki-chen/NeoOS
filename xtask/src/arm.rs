@@ -1,6 +1,7 @@
 //! Direct arm64 Image boot. No x86 firmware, host mount or cross C compiler.
-use super::{cargo, setup::installed, Options, Platform, Result, MAC};
+use super::{cargo, dtb, setup::installed, Options, Platform, Result, MAC};
 use std::{
+    fs,
     io::{IsTerminal, Write},
     path::PathBuf,
     process::{Command, Stdio},
@@ -57,7 +58,7 @@ impl Options {
                 Ok(())
             }
             "build" | "check" | "clippy" => self.arm_build(task),
-            _ if apple => Err("Apple is build-only. Use --platform aarch64 for QEMU.".into()),
+            _ if apple => Err("Apple is build-only. See doc/apple.md for booting it.".into()),
             "image" => {
                 self.arm_init("build")?;
                 self.arm_image()
@@ -124,10 +125,35 @@ impl Options {
                     .arg(self.work.join("Image")),
             )?;
         }
-        if self.platform == Platform::Aarch64 {
-            self.arm_init(task)?;
+        self.arm_init(task)?;
+        if task == "build" && self.platform == Platform::Apple {
+            self.apple_payload()?;
         }
         Ok(())
+    }
+
+    /// Everything m1n1 loads next to the kernel. These are build products,
+    /// so unlike a disk they are replaced each time.
+    fn apple_payload(&self) -> Result {
+        let (tree, disk) = (self.work.join("neoos.dtb"), self.work.join("initrd"));
+        eprintln!("+ write {}", tree.display());
+        if !self.dry {
+            fs::write(tree, dtb::j716s())?;
+            if disk.symlink_metadata().is_ok() {
+                fs::remove_file(&disk)?;
+            }
+        }
+        // Small enough for a quick USB transfer.
+        self.run(self.mksfs(disk).arg("4"))
+    }
+
+    fn mksfs(&self, disk: PathBuf) -> Command {
+        let mut cmd = cargo();
+        cmd.args(["run", "--release", "--manifest-path", "tools/Cargo.toml"])
+            .args(["-p", "mksfs", "--"])
+            .arg(disk)
+            .arg(self.work.join("init"));
+        cmd
     }
 
     fn arm_image(&self) -> Result {
@@ -139,20 +165,7 @@ impl Options {
             )
             .into());
         }
-        self.run(
-            cargo()
-                .args([
-                    "run",
-                    "--release",
-                    "--manifest-path",
-                    "tools/Cargo.toml",
-                    "-p",
-                    "mksfs",
-                    "--",
-                ])
-                .arg(disk)
-                .arg(self.work.join("init")),
-        )
+        self.run(&mut self.mksfs(disk))
     }
 
     fn arm_qemu(&self, test: bool) -> Command {

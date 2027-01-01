@@ -143,7 +143,17 @@ pub extern "C" fn _start() -> ! {
         let mut n = 0;
         loop {
             let mut byte = [0];
-            assert_eq!(read(0, &mut byte), 1);
+            match read(0, &mut byte) {
+                1 => {}
+                // No console input on this machine. Check it unattended.
+                0 => {
+                    output(b"no input, running selftest\n");
+                    run(b"uptime");
+                    run(b"selftest");
+                    exit(0)
+                }
+                _ => exit(1),
+            }
             match byte[0] {
                 b'\n' | b'\r' => break,
                 8 | 127 if n > 0 => {

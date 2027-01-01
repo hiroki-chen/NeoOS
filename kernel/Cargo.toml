@@ -5,7 +5,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-apple = ["dep:font8x8"]
+apple = ["sfs", "dep:font8x8"]
 qemu-virt = ["sfs", "dep:virtio-drivers"]
 turn_stats = []
 serial_syscalls = []

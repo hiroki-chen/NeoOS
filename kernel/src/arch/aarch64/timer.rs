@@ -26,6 +26,14 @@ fn set_deadline(count: u64) {
     unsafe { asm!("msr cntv_cval_el0, {}", "isb", in(reg) count, options(nostack)) };
 }
 
+/// The timer is enabled, unmasked and past its deadline.
+#[cfg(feature = "apple")]
+pub fn firing() -> bool {
+    let control: u64;
+    unsafe { asm!("mrs {}, cntv_ctl_el0", out(reg) control, options(nomem, nostack)) };
+    control & 7 == 5
+}
+
 pub(super) fn start() {
     set_deadline(counter() + frequency() / HZ);
     unsafe { asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 1u64, options(nostack)) };
