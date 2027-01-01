@@ -1,0 +1,40 @@
+OUTPUT_ARCH(aarch64)
+ENTRY(_start)
+
+SECTIONS {
+    . = 0;
+    .text : {
+        KEEP(*(.text.boot))
+        KEEP(*(.text.vectors))
+        *(.text .text.*)
+    }
+    .rodata : ALIGN(4096) { *(.rodata .rodata.*) }
+    .dynsym : { *(.dynsym) }
+    .dynstr : { *(.dynstr) }
+    .gnu.hash : { *(.gnu.hash) }
+    .hash : { *(.hash) }
+    .rela.dyn : ALIGN(8) {
+        __rela_start = .;
+        *(.rela.dyn)
+        __rela_end = .;
+    }
+    . = ALIGN(4096);
+    __rw_start = .;
+    .data : { *(.data .data.* .got .got.*) }
+    .dynamic : { *(.dynamic) }
+    .bss (NOLOAD) : ALIGN(16) {
+        __bss_start = .;
+        *(.bss .bss.* COMMON)
+        . = ALIGN(4096);
+        __user_pages = .;
+        . += 0x200000;
+        __bss_end = .;
+        . += 0x40000;
+        __stack_top = .;
+        . = ALIGN(4096);
+        __heap_start = .;
+        . += 0x800000;
+        __image_end = .;
+    }
+    /DISCARD/ : { *(.eh_frame* .comment .note.*) }
+}

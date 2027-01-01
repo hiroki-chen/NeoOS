@@ -3,7 +3,25 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RUST_BACKTRACE");
     println!("cargo:rerun-if-changed=build.rs");
 
-    if cfg!(target_arch = "x86_64") {
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    if arch == "aarch64" {
+        let virt = std::env::var_os("CARGO_FEATURE_QEMU_VIRT").is_some();
+        let apple = std::env::var_os("CARGO_FEATURE_APPLE").is_some();
+        assert!(
+            virt != apple,
+            "select one AArch64 board: qemu-virt or apple"
+        );
+        let script = "src/arch/aarch64/linker.ld";
+        println!("cargo:rerun-if-changed={script}");
+        println!(
+            "cargo:rustc-link-arg-bin=kernel=-T{}/{script}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        println!("cargo:rustc-link-arg-bin=kernel=-pie");
+        println!("cargo:rustc-link-arg-bin=kernel=--no-dynamic-linker");
+        return;
+    }
+    if arch == "x86_64" {
         // Compile trampoline for APs.
         println!("cargo:rerun-if-changed=src/arch/x86_64/boot/ap_trampoline.S");
 

@@ -11,18 +11,18 @@ use alloc::{
     vec::Vec,
 };
 use goblin::{
-    container::Ctx,
     elf::{
-        header::{EI_CLASS, EI_DATA, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, ET_EXEC},
+        header::ET_DYN,
         program_header::{PT_INTERP, PT_LOAD, PT_PHDR},
-        Elf, Header, ProgramHeader,
+        ProgramHeader,
     },
-    elf64::{header::SIZEOF_EHDR, program_header::SIZEOF_PHDR},
+    elf64::program_header::SIZEOF_PHDR,
 };
 use rcore_fs::vfs::INode;
 
 use crate::{
     arch::{mm::paging::KernelPageTable, PAGE_SIZE},
+    elf_headers::{read_exact, read_headers},
     error::{fserror_to_kerror, Errno, KResult},
     memory::{KernelFrameAllocator, ELF_DEFAULT_ENTRY, USER_STACK_START},
     mm::{
@@ -36,7 +36,6 @@ use crate::{
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
-const MAX_PHDR_BYTES: usize = 65536;
 const PATH_MAX: u64 = 4096;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -53,50 +52,6 @@ pub struct ElfFile {
     pub interpreter: Option<String>,
     pub bias: u64,
     pub range: Range<u64>,
-}
-
-/// Read only the requested structure, even if it crosses a page or follows
-/// a large gap in the file. The caller bounds each allocation independently.
-fn read_exact(inode: &dyn INode, size: u64, mut offset: u64, mut buf: &mut [u8]) -> KResult<u64> {
-    let end = offset
-        .checked_add(buf.len() as u64)
-        .filter(|&end| end <= size)
-        .ok_or(Errno::ENOEXEC)?;
-    while !buf.is_empty() {
-        let count = inode
-            .read_at(offset as usize, buf)
-            .map_err(fserror_to_kerror)?;
-        if count == 0 {
-            return Err(Errno::ENOEXEC);
-        }
-        offset += count as u64;
-        buf = &mut buf[count..];
-    }
-    Ok(end)
-}
-
-fn read_headers(inode: &dyn INode, size: u64) -> KResult<(Header, Vec<ProgramHeader>, u64)> {
-    let mut buf = [0; SIZEOF_EHDR];
-    read_exact(inode, size, 0, &mut buf)?;
-    let header = Elf::parse_header(&buf).map_err(|_| Errno::ENOEXEC)?;
-    let count = header.e_phnum as usize;
-    let len = count * SIZEOF_PHDR;
-    if header.e_ident[EI_CLASS] != ELFCLASS64
-        || header.e_ident[EI_DATA] != ELFDATA2LSB
-        || header.e_machine != EM_X86_64
-        || !matches!(header.e_type, ET_EXEC | ET_DYN)
-        || header.e_ehsize as usize != SIZEOF_EHDR
-        || header.e_phentsize as usize != SIZEOF_PHDR
-        || len == 0
-        || len > MAX_PHDR_BYTES
-    {
-        return Err(Errno::ENOEXEC);
-    }
-    let mut bytes = vec![0; len];
-    let phend = read_exact(inode, size, header.e_phoff, &mut bytes)?;
-    let program_headers =
-        ProgramHeader::parse(&bytes, 0, count, Ctx::default()).map_err(|_| Errno::ENOEXEC)?;
-    Ok((header, program_headers, phend))
 }
 
 fn read_interpreter(

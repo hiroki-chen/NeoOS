@@ -1,6 +1,7 @@
 //! Host-side build and development commands. Keep this crate dependency-free so
 //! setup and help also work before Cargo has fetched the kernel dependencies.
 mod alpine;
+mod arm;
 mod build;
 mod image;
 mod qemu;
@@ -29,13 +30,20 @@ Usage: cargo xtask <task> [options]  (from the repository root)
   clean-app         Clean the sample binaries and their Cargo artifacts
   clean             Clean Cargo and generated files, retaining disk images
 
+ARM platforms:
+  --platform aarch64   QEMU virt, one core, raw 10 GiB SFS in WORK_DIR/aarch64
+  --platform apple     Build a firmware-loaded early console in WORK_DIR/apple
+  test-run --platform aarch64   Boot /init, test the console and power off
+  image --platform aarch64      Create a new disk without replacing existing files
+
 Options:
+  --platform NAME   x86_64 (default), aarch64 or apple
   --work-dir PATH   Output directory (WORK_DIR, default ./test)
   --fs apfs|sfs     Kernel root filesystem and image format (FILE_SYSTEM)
-  --disk NAME       QCOW2 file inside WORK_DIR (DISK, default disk.img)
+  --disk NAME       Disk name (x86 QCOW2 disk.img, AArch64 SFS disk.raw)
   --release         Build optimized binaries
   --log-level LVL   Kernel log level (OS_LOG_LEVEL, default info)
-  --reuse-disk      Require an existing QCOW2 file, fail if missing
+  --reuse-disk      Require an existing disk, fail if missing
   --tcg             Use software emulation and the legacy APIC
   --cpus N          Virtual CPUs (default 32, TCG requires 1)
   --memory-gib N    Guest RAM in GiB (default 8, or 1 with TCG)
@@ -54,7 +62,15 @@ enum FileSystem {
     Sfs,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Platform {
+    X86,
+    Aarch64,
+    Apple,
+}
+
 struct Options {
+    platform: Platform,
     work: PathBuf,
     target: PathBuf,
     disk: String,
@@ -91,11 +107,13 @@ fn cargo() -> Command {
 
 impl Options {
     fn parse(task: &str, mut args: impl Iterator<Item = String>) -> Result<Self> {
-        let mut filesystem = setting("FILE_SYSTEM", "apfs");
+        let mut filesystem = None;
+        let mut disk = None;
         let mut opts = Self {
+            platform: Platform::X86,
             work: absolute(setting("WORK_DIR", "test")),
             target: absolute(setting("CARGO_TARGET_DIR", "target")),
-            disk: setting("DISK", "disk.img"),
+            disk: String::new(),
             fs: FileSystem::Apfs,
             log: setting("OS_LOG_LEVEL", "info"),
             release: false,
@@ -116,8 +134,16 @@ impl Options {
             let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
             match arg.as_str() {
                 "--work-dir" => opts.work = absolute(value()?),
-                "--fs" => filesystem = value()?,
-                "--disk" => opts.disk = value()?,
+                "--platform" => {
+                    opts.platform = match value()?.as_str() {
+                        "x86_64" => Platform::X86,
+                        "aarch64" => Platform::Aarch64,
+                        "apple" => Platform::Apple,
+                        name => return Err(format!("unknown platform {name}").into()),
+                    }
+                }
+                "--fs" => filesystem = Some(value()?),
+                "--disk" => disk = Some(value()?),
                 "--log-level" => opts.log = value()?,
                 "--release" => opts.release = true,
                 "--reuse-disk" => opts.reuse = true,
@@ -144,6 +170,30 @@ impl Options {
                 _ => return Err(format!("unknown option {arg}\n{HELP}").into()),
             }
         }
+        let filesystem = if opts.platform == Platform::X86 {
+            opts.disk = disk.unwrap_or_else(|| setting("DISK", "disk.img"));
+            filesystem.unwrap_or_else(|| setting("FILE_SYSTEM", "apfs"))
+        } else {
+            opts.work.push(if opts.platform == Platform::Apple {
+                "apple"
+            } else {
+                "aarch64"
+            });
+            opts.disk = disk.unwrap_or_else(|| "disk.raw".into());
+            if opts.cpus.is_some_and(|n| n.get() != 1) || opts.tap || opts.forward.is_some() {
+                return Err("ARM currently supports one CPU and no network".into());
+            }
+            if opts.disk.eq_ignore_ascii_case("Image") || opts.disk.eq_ignore_ascii_case("init") {
+                return Err("disk name conflicts with ARM boot files".into());
+            }
+            if task == "test-run" && opts.debug {
+                return Err("test-run cannot pause for GDB".into());
+            }
+            if filesystem.as_deref().is_some_and(|s| s != "sfs") {
+                return Err("the ARM boot disk requires SFS".into());
+            }
+            "sfs".to_string()
+        };
         if opts.tcg && opts.cpus.is_some_and(|n| n.get() != 1) {
             return Err("--tcg requires --cpus 1".into());
         }
@@ -224,6 +274,9 @@ impl Options {
     }
 
     fn execute(&self, task: &str) -> Result {
+        if self.platform != Platform::X86 {
+            return self.arm(task);
+        }
         match task {
             "setup" => self.setup(),
             "efi" => self.efi("build"),

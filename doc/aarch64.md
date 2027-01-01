@@ -1,0 +1,116 @@
+# AArch64 bring-up
+
+The first target is QEMU's [Arm virt board](https://www.qemu.org/docs/master/system/arm/virt.html).
+It boots the NeoOS kernel, mounts a read-only SFS volume and enters a static
+[PID 1](../userspace/arm-init/main.rs) at EL0. The prompt runs a few built-in
+commands. There is one CPU and one address space for user code. Interrupts
+stay masked and both UART and disk I/O use polling. Scheduling, full Linux
+compatibility, the x86 login environment, APFS and networking remain future work.
+
+## Build and run
+
+Use Rustup with the repository's nightly, rust-src and llvm-tools-preview.
+The build uses `aarch64-unknown-none-softfloat` and builds core and alloc
+from source so the kernel can relocate itself. On Debian/Ubuntu the only
+additional emulator package is `qemu-system-arm`. On macOS use Homebrew's
+`qemu`. Run these commands from the repository root.
+
+```sh
+cargo x setup --platform aarch64 --check
+# Install the emulator if the previous command reports it missing.
+cargo x setup --platform aarch64
+cargo kcheck --platform aarch64
+cargo krun --platform aarch64 --release
+```
+
+QEMU runs a single Cortex-A72 with TCG and 512 MiB by default. The
+`--memory-gib` option changes the guest RAM. A successful boot includes
+these lines, with the address depending on the user binary.
+
+```text
+NeoOS: SFS mounted read-only, starting /init
+NeoOS: entering EL0 at 0x...
+arm-init (PID 1)
+Welcome to NeoOS on AArch64!
+neoos>
+```
+
+Run `help`, `cat /motd`, `echo hello`, `uptime` or `selftest`.
+Use `poweroff` for a PSCI shutdown or Ctrl+] then x to exit QEMU.
+
+```sh
+# Build the Image and user ELF without making a disk.
+cargo kbuild --platform aarch64 --release
+# Create a new volume, boot it, check the serial transcript and power off.
+cargo x test-run --platform aarch64 --release --disk smoke.raw
+# Boot the staged Image and the same volume again without rebuilding.
+cargo x boot --platform aarch64 --disk smoke.raw
+# Stop at reset with GDB listening on 127.0.0.1 port 1234.
+cargo kdebug --platform aarch64 --release --disk smoke.raw
+```
+
+The test checks PID 1, console input, a second read of `/motd`, a clock
+sample, invalid syscall buffers, an unknown syscall and clean shutdown.
+It fails after 90 seconds if the emulator hangs.
+
+### Output and disk lifetime
+
+`--work-dir DIR` sets the parent of the platform directories. The default
+outputs are `test/aarch64/Image`, `test/aarch64/init` and
+`test/aarch64/disk.raw`. The raw SFS disk has 10 GiB of logical space.
+Hosts without sparse file support can allocate the full 10 GiB.
+The [host formatter](../tools/mksfs/main.rs) uses the same SFS implementation
+as NeoOS and needs no loop device or privileged mount.
+
+`run`, `debug` and `test-run` create a missing disk and reuse an existing
+one. `--reuse-disk` requires an existing disk. The ARM `image` task refuses
+to overwrite a file. Use a fresh name after changing PID 1, for example
+`cargo krun --platform aarch64 --release --disk new-init.raw`. Rebuilding
+the staged ELF leaves the copy inside an existing disk unchanged. Only
+use trusted SFS images. QEMU attaches them read-only with file locking
+disabled for hosts without compatible file locks. Keep them immutable
+while a guest is running. The x86 disk and firmware are separate.
+
+## Boot path
+
+1. Rust LLD produces a position-independent kernel. LLVM objcopy emits an
+   uncompressed [arm64 Image](https://docs.kernel.org/arch/arm64/booting.html).
+   QEMU loads it at RAM base + 0x80000 and passes the FDT address in x0.
+   [boot.S](../kernel/src/arch/aarch64/boot.S) accepts EL1 or EL2, selects
+   EL1h, clears BSS, applies relative relocations and installs VBAR_EL1.
+2. The [virt platform](../kernel/src/platform/aarch64.rs) maps the kernel,
+   device windows and FDT, starts PL011 and enables the heap. The FDT supplies
+   RAM information, the PSCI conduit and VirtIO-MMIO register banks. The
+   driver uses identity-mapped coherent DMA without an IOMMU.
+3. NeoOS opens [SFS](../kernel/src/fs/sfs/mod.rs) and reads the ELF64
+   headers through a [shared parser](../kernel/src/elf/headers.rs).
+   The ARM loader accepts a static AArch64 executable with disjoint pages
+   and an executable entry. Its 2 MiB virtual window starts at 0x200000.
+   It has a 128 KiB stack and an unmapped guard page. The kernel uses
+   4 KiB pages and rejects writable executable segments.
+4. ERET starts PID 1. SVC dispatches a small subset of AArch64 Linux
+   calls for serial I/O, one read-only file at a time, monotonic time,
+   getpid and exit. The kernel checks the entire user range and write
+   permissions before copying data. Exiting PID 1 powers off the VM.
+
+## Apple Silicon
+
+```sh
+cargo kcheck --platform apple
+cargo kbuild --platform apple --release
+```
+
+`test/apple/Image` shares the entry code, exception diagnostics, FDT reader
+and console formatting. The [Apple platform](../kernel/src/platform/apple.rs)
+expects a single boot CPU, the MMU off and a loader supplying the arm64
+Image handoff with a Linux FDT. A loader such as
+[m1n1](https://asahilinux.org/docs/sw/m1n1-user-guide/) is the intended
+integration point. Native Apple device trees and iBoot arguments require
+translation before entry.
+
+The early console uses `/chosen/stdout-path` and expects an initialized
+`apple,s5l-uart` with a directly addressable physical `reg` range.
+It prints the banner, memory and model and waits. No M5 Pro register
+addresses are assumed. M5 Pro hardware has not been tested. Board handoff,
+page granule and memory reservations, interrupt controller, storage and
+a path to EL0 still need hardware validation and implementation.
