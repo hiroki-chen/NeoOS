@@ -63,6 +63,27 @@ pub struct DeviceFilesystem {
 }
 
 impl DeviceFilesystem {
+    pub(crate) fn has_device(&self, name: &str) -> bool {
+        self.mount_point.children.read().contains_key(name)
+    }
+
+    /// Publish a new device atomically. An extension must never replace an
+    /// existing node, including one registered during boot.
+    pub(crate) fn add_extension(
+        &self,
+        name: String,
+        device: Arc<dyn INode>,
+    ) -> crate::error::KResult<()> {
+        use alloc::collections::btree_map::Entry;
+        match self.mount_point.children.write().entry(name) {
+            Entry::Vacant(slot) => {
+                slot.insert(device);
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(crate::error::Errno::EEXIST),
+        }
+    }
+
     pub(crate) fn private_pts() -> Arc<Self> {
         let fs = Self::new(DEVPTS_ID);
         fs.mount_point.children.write().insert(

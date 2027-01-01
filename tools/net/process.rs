@@ -1,5 +1,7 @@
 //! Fixed process identity for kernel sockets created by a host test.
 pub use crate::scheduler;
+#[path = "../../kernel/src/process/poller.rs"]
+pub mod poller;
 pub mod capabilities {
     pub const NET_ADMIN: u64 = 1 << 12;
 }

@@ -194,7 +194,7 @@ impl File {
         }
     }
 
-    fn eventfd(&self) -> Option<&super::eventfd::EventFd> {
+    pub(crate) fn eventfd(&self) -> Option<&super::eventfd::EventFd> {
         self.inode.as_any_ref().downcast_ref()
     }
 

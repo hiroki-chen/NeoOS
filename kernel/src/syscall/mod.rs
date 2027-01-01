@@ -569,6 +569,7 @@ async fn do_handle_syscall(
         SYS_CHDIR => sys_chdir(thread, ctx, syscall_registers),
         SYS_FCHDIR => sys_fchdir(thread, syscall_registers[0]),
         SYS_REBOOT => sys_reboot(thread, syscall_registers).await,
+        SYS_FINIT_MODULE => crate::drivers::next::load(thread, syscall_registers).await,
         SYS_SYNCFS => sys_syncfs(thread, syscall_registers[0]),
         // Flush filesystem-wide allocation metadata as well as the root inode.
         SYS_SYNC => crate::fs::ROOT_INODE

@@ -1046,16 +1046,20 @@ fn timestamps_survive_replay_and_reads_do_not_dirty_the_volume() {
         .downcast_ref::<AppleFileSystemInode>()
         .unwrap();
     for sec in 100..1100 {
+        assert!(!node.access_due(Duration::from_secs(sec)));
         node.access_at(Duration::from_secs(sec));
     }
     assert_eq!(file.metadata().unwrap().atime, meta.atime);
+    assert!(node.access_due(Duration::from_secs(86_501)));
     node.access_at(Duration::from_secs(86_501));
+    assert!(!node.access_due(Duration::from_secs(86_502)));
     assert_eq!(file.metadata().unwrap().atime.sec, 86_501);
     file.sync_all().unwrap();
     fs.sync().unwrap();
     assert_eq!(disk.state.lock().unwrap().journal_writes, before);
     meta.mtime.sec = 300;
     file.set_metadata(&meta).unwrap();
+    assert!(node.access_due(Duration::from_secs(400)));
     node.access_at(Duration::from_secs(400));
     assert_eq!(file.metadata().unwrap().atime.sec, 400);
 }

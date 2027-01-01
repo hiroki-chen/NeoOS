@@ -7,6 +7,7 @@ macro_rules! kdebug {
 }
 #[path = "../../kernel/src/error.rs"]
 mod error;
+mod frame_tests;
 #[path = "../../kernel/src/sync/irq_alloc.rs"]
 mod irq_alloc;
 mod irq_tests;
@@ -19,11 +20,14 @@ use fs::epoll;
 mod fd;
 mod fs;
 mod pipe_tests;
+mod poll_tests;
 #[path = "../../kernel/src/sync/rcu.rs"]
 mod rcu;
 mod rcu_tests;
 #[path = "../../kernel/src/sys/mod.rs"]
 mod sys;
+#[path = "../../kernel/src/arch/x86_64/tsc_sync.rs"]
+mod tsc_sync;
 mod unix_tests;
 mod sync {
     pub use crate::mutex;
@@ -175,6 +179,9 @@ mod arch {
         pub fn cpu_id() -> usize {
             CPU.get()
         }
+        pub fn local_cpu() -> Option<usize> {
+            Some(CPU.get())
+        }
         pub fn tsc() -> u64 {
             0
         }
@@ -227,6 +234,10 @@ mod arch {
             pub fn tick_microsecond() -> std::time::Duration {
                 std::time::Duration::ZERO
             }
+            pub fn monotonic() -> std::time::Duration {
+                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                START.get_or_init(std::time::Instant::now).elapsed()
+            }
         }
     }
 }
@@ -268,6 +279,93 @@ fn heap_masks_irqs_for_both_operations_and_restores_the_caller() {
     }
 }
 
+/// A backing heap of limited size that counts the blocks it has lent out.
+/// Like the kernel's, it reclaims the caches before giving up.
+struct Backing {
+    limit: usize,
+    blocks: std::sync::atomic::AtomicUsize,
+    rescue: fn(&dyn Fn(std::ptr::NonNull<u8>, std::alloc::Layout)),
+}
+
+impl Backing {
+    const fn new(
+        limit: usize,
+        rescue: fn(&dyn Fn(std::ptr::NonNull<u8>, std::alloc::Layout)),
+    ) -> Self {
+        let blocks = std::sync::atomic::AtomicUsize::new(0);
+        Self {
+            limit,
+            blocks,
+            rescue,
+        }
+    }
+
+    fn blocks(&self) -> usize {
+        self.blocks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+unsafe impl std::alloc::GlobalAlloc for Backing {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.blocks() >= self.limit {
+            (self.rescue)(&|ptr, layout| unsafe { self.dealloc(ptr.as_ptr(), layout) });
+            if self.blocks() >= self.limit {
+                return std::ptr::null_mut();
+            }
+        }
+        self.blocks.fetch_add(1, SeqCst);
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        let old = self
+            .blocks
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(old, 0);
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[test]
+fn heap_shortage_recovers_blocks_cached_by_other_cpus() {
+    use arch::cpu::CPU;
+    use std::alloc::{GlobalAlloc, Layout};
+    static HEAP: irq_alloc::IrqSafeAllocator<Backing> =
+        irq_alloc::IrqSafeAllocator::new(Backing::new(2, |free| HEAP.reclaim(free)));
+    // One slab has seven slots of this size, all cached by CPU 1.
+    let slot = Layout::from_size_align(1024, 1024).unwrap();
+    let page = Layout::from_size_align(4096, 4096).unwrap();
+    CPU.set(1);
+    let first = unsafe { HEAP.alloc(slot) };
+    let other = unsafe { HEAP.alloc(page) };
+    assert!(!first.is_null() && !other.is_null());
+    assert_eq!(HEAP.heap.blocks(), 2);
+    // The slab stays live, so only its slots can satisfy CPU 0.
+    CPU.set(0);
+    let mut live = Vec::new();
+    for _ in 0..6 {
+        let p = unsafe { HEAP.alloc(slot) };
+        assert!(!p.is_null() && p != first && !live.contains(&p));
+        live.push(p);
+    }
+    assert!(unsafe { HEAP.alloc(slot) }.is_null());
+    // Once empty, the slab in CPU 1's magazines can become a page.
+    CPU.set(1);
+    live.push(first);
+    for p in live {
+        unsafe { HEAP.dealloc(p, slot) };
+    }
+    CPU.set(0);
+    let reused = unsafe { HEAP.alloc(page) };
+    assert!(!reused.is_null());
+    unsafe {
+        HEAP.dealloc(reused, page);
+        HEAP.dealloc(other, page);
+    }
+    HEAP.reclaim(|p, layout| unsafe { HEAP.heap.dealloc(p.as_ptr(), layout) });
+    assert_eq!(HEAP.heap.blocks(), 0);
+}
+
 #[test]
 fn small_heap_blocks_preserve_alignment_and_can_be_reclaimed() {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -296,38 +394,42 @@ fn small_heap_blocks_preserve_alignment_and_can_be_reclaimed() {
 fn page_bursts_reuse_aligned_blocks_and_reclaim_once() {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::collections::BTreeSet;
-    let heap = irq_alloc::IrqSafeAllocator::new(System);
+    // The shared cache holds 4096 pages and this CPU two chains of eight.
+    const CACHED: usize = 4096 + 16;
+    let heap = irq_alloc::IrqSafeAllocator::new(Backing::new(usize::MAX, |_| {}));
     let bytes = Layout::from_size_align(4096, 1).unwrap();
     let page = Layout::from_size_align(4096, 4096).unwrap();
     let mut live = BTreeSet::new();
-    for _ in 0..4097 {
+    for _ in 0..CACHED {
         let p = unsafe { heap.alloc(bytes) };
         assert!(!p.is_null());
         assert_eq!(p.addr() % 4096, 0);
         assert!(live.insert(p));
     }
-    // Overflow the cache once and keep the first 4096 blocks for reuse.
     for &p in &live {
         unsafe { heap.dealloc(p, bytes) };
     }
-    live.pop_last();
+    assert_eq!(heap.heap.blocks(), CACHED);
     let mut reused = Vec::new();
-    for _ in 0..4096 {
+    for _ in 0..CACHED {
         let p = unsafe { heap.alloc(page) };
         assert!(live.remove(&p));
         reused.push(p);
     }
     heap.reclaim(|_, _| panic!("reclaimed a live page"));
+    // Overflow the cache once. Only the excess returns to the heap.
+    reused.push(unsafe { heap.alloc(page) });
     for p in reused {
         unsafe { heap.dealloc(p, page) };
         live.insert(p);
     }
+    assert!((4096..=CACHED).contains(&heap.heap.blocks()));
     heap.reclaim(|ptr, layout| {
         assert_eq!(layout, page);
         assert!(live.remove(&ptr.as_ptr()));
-        unsafe { System.dealloc(ptr.as_ptr(), layout) };
+        unsafe { heap.heap.dealloc(ptr.as_ptr(), layout) };
     });
-    assert!(live.is_empty());
+    assert_eq!(heap.heap.blocks(), 0);
     heap.reclaim(|_, _| panic!("double free"));
 }
 
@@ -335,7 +437,7 @@ fn page_bursts_reuse_aligned_blocks_and_reclaim_once() {
 fn fragmented_slabs_return_only_when_empty() {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::collections::HashSet;
-    let heap = irq_alloc::IrqSafeAllocator::new(System);
+    let heap = irq_alloc::IrqSafeAllocator::new(Backing::new(usize::MAX, |_| {}));
     for order in 3..=10 {
         let n = 1 << order;
         let layout = Layout::from_size_align(n, n).unwrap();
@@ -364,14 +466,13 @@ fn fragmented_slabs_return_only_when_empty() {
         while !keep.is_empty() {
             release(keep.swap_remove(keep.len() / 2));
         }
-        let cached = 64.min(slabs.len());
-        let mut returned = 0;
+        // 64 empty slabs, and those of 64 slots in this CPU's magazines.
+        assert!((64.min(slabs.len())..=128).contains(&heap.heap.blocks()));
         heap.reclaim(|ptr, layout| {
-            returned += 1;
             assert!(slabs.remove(&(ptr.as_ptr() as usize / 8192)));
-            unsafe { System.dealloc(ptr.as_ptr(), layout) };
+            unsafe { heap.heap.dealloc(ptr.as_ptr(), layout) };
         });
-        assert_eq!(returned, cached);
+        assert_eq!(heap.heap.blocks(), 0);
     }
 }
 
@@ -379,7 +480,7 @@ fn fragmented_slabs_return_only_when_empty() {
 fn slab_allocations_can_be_freed_by_other_cpus() {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::Barrier;
-    let heap = irq_alloc::IrqSafeAllocator::new(System);
+    let heap = irq_alloc::IrqSafeAllocator::new(Backing::new(usize::MAX, |_| {}));
     let barrier = Barrier::new(4);
     let layout = Layout::from_size_align(257, 8).unwrap();
     let queues = [const { std::sync::Mutex::new(Vec::<usize>::new()) }; 4];
@@ -387,7 +488,12 @@ fn slab_allocations_can_be_freed_by_other_cpus() {
         for cpu in 0..4 {
             let (heap, queues, barrier) = (&heap, &queues, &barrier);
             scope.spawn(move || {
-                for _ in 0..12 {
+                // The stub has two CPUs. The others use the shared lists.
+                arch::cpu::CPU.set(cpu);
+                for round in 0..12 {
+                    if cpu == 3 && round % 4 == 3 {
+                        heap.reclaim(|p, layout| unsafe { heap.heap.dealloc(p.as_ptr(), layout) });
+                    }
                     for _ in 0..512 {
                         let p = unsafe { heap.alloc(layout) };
                         assert!(!p.is_null());
@@ -408,7 +514,8 @@ fn slab_allocations_can_be_freed_by_other_cpus() {
             });
         }
     });
-    heap.reclaim(|p, layout| unsafe { System.dealloc(p.as_ptr(), layout) });
+    heap.reclaim(|p, layout| unsafe { heap.heap.dealloc(p.as_ptr(), layout) });
+    assert_eq!(heap.heap.blocks(), 0);
 }
 
 #[test]
@@ -559,6 +666,30 @@ fn scheduler_moves_a_yielding_task_to_the_selected_cpu_once() {
     assert!(sched.start_schedule());
     assert!(!sched.start_schedule());
     CPU.set(0);
+}
+
+#[test]
+fn cpus_agree_on_a_clock_unless_one_is_offset() {
+    use std::time::Instant;
+    let epoch = Instant::now();
+    // A lagging CPU is noticed whichever one it is, as is a leading one.
+    for (slow, skew) in [(0, 0), (0, 1), (3, 1), (2, 3)] {
+        let agreement = tsc_sync::Agreement::new();
+        std::thread::scope(|scope| {
+            for cpu in 0..4 {
+                let agreement = &agreement;
+                scope.spawn(move || {
+                    let ahead = if (cpu == slow) == (skew == 3) {
+                        skew
+                    } else {
+                        0
+                    };
+                    let clock = || epoch.elapsed().as_nanos() as u64 + ahead * 5_000_000;
+                    assert_eq!(agreement.check(4, clock), skew == 0);
+                });
+            }
+        });
+    }
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! Networking syscall interfaces.
 
 use crate::{
-    net::retry,
-    process::{capabilities as cap, scheduler::wait_for_interrupt},
+    net::{retry, retry_on},
+    process::{capabilities as cap, poller::Poller, scheduler::wait_for_interrupt},
 };
 use core::net::{Ipv4Addr, SocketAddr};
 
@@ -19,7 +19,10 @@ use crate::{
         RawSocket, Shutdown, Socket, TcpStream, UdpStream,
     },
     process::thread::{Thread, ThreadContext},
-    sys::{IpProto, MsgHdr, SockAddr, SocketOptions, SocketType, AF_INET, AF_NETLINK, AF_UNIX},
+    sys::{
+        IpProto, MsgHdr, PollEvents, SockAddr, SocketOptions, SocketType, AF_INET, AF_NETLINK,
+        AF_UNIX,
+    },
 };
 
 type Regs = [u64; SYSCALL_REGS_NUM];
@@ -165,6 +168,12 @@ impl Destination {
                 .send_to(data, Some(dst)),
         }
     }
+    fn subscribe(&self, s: &dyn Socket, poller: &Poller) {
+        match self {
+            Self::Ip(_) => s.subscribe(PollEvents::OUT.bits(), poller),
+            Self::Unix(dst) => dst.subscribe(poller),
+        }
+    }
 }
 
 enum Source {
@@ -300,7 +309,8 @@ pub async fn sys_connect(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -
     let mut s = socket(thread, r[0])?;
     if let Some(local) = s.as_any_ref().downcast_ref::<UnixSocket>() {
         let target = unix_target(thread, local, r[1], r[2])?;
-        return retry(&*s, 0, true, || local.connect_to(&target))
+        let subscribe = |poller: &Poller| target.subscribe(poller);
+        return retry_on(&*s, 0, true, subscribe, || local.connect_to(&target))
             .await
             .map(|_| 0);
     }
@@ -493,7 +503,8 @@ pub fn sys_getsockname(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> 
 pub async fn sys_sendto(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {
     let s = socket(thread, r[0])?;
     let dst = Destination::parse(thread, &*s, r[4], r[5])?;
-    retry(&*s, r[3], true, || {
+    let subscribe = |poller: &Poller| dst.subscribe(&*s, poller);
+    retry_on(&*s, r[3], true, subscribe, || {
         let data = if r[2] == 0 {
             &[]
         } else {
@@ -631,6 +642,7 @@ pub async fn sys_sendmsg(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -
     };
     let dst = Destination::parse(thread, &*s, ptr, len)?;
     let data = IoVec::get_all_iovecs(thread, iov as _, count)?.concat();
+    let subscribe = |poller: &Poller| dst.subscribe(&*s, poller);
     if let Some(files) = rights {
         let local = s
             .as_any_ref()
@@ -640,12 +652,12 @@ pub async fn sys_sendmsg(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -
             Destination::Unix(peer) => Some(peer),
             _ => None,
         };
-        return retry(&*s, r[2], true, || {
+        return retry_on(&*s, r[2], true, subscribe, || {
             local.send_msg(&data, peer, Some(&files))
         })
         .await;
     }
-    retry(&*s, r[2], true, || dst.send(&*s, &data, r[2])).await
+    retry_on(&*s, r[2], true, subscribe, || dst.send(&*s, &data, r[2])).await
 }
 
 pub async fn sys_recvmsg(thread: &Arc<Thread>, _: &mut ThreadContext, r: Regs) -> KResult<usize> {

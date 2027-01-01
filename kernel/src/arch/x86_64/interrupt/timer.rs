@@ -34,18 +34,54 @@ pub fn tick_microsecond() -> Duration {
     Duration::from_micros(10000 * tick as u64)
 }
 
+// Every clock read loads this line. Nothing writes to it after boot.
+#[repr(align(64))]
+struct Clock {
+    start: spin::Once<(Duration, u64)>,
+    synchronized: AtomicBool,
+}
+
+static CLOCK: Clock = Clock {
+    start: spin::Once::new(),
+    synchronized: AtomicBool::new(false),
+};
+
 /// Measure short intervals between the 10 ms scheduler ticks. Keep a single
-/// epoch for all CPUs and clamp small TSC skews when a task migrates.
+/// epoch for all CPUs. Until the CPUs are known to agree on the TSC, clamp
+/// small skews when a task migrates. That writes to a line shared by all CPUs.
 pub fn monotonic() -> Duration {
     use crate::arch::cpu::{tsc, tsc_duration};
     use core::sync::atomic::AtomicU64;
 
-    static START: spin::Once<(Duration, u64)> = spin::Once::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let &(base, start) = START.call_once(|| (tick_microsecond(), tsc()));
-    let elapsed = tsc_duration(tsc().saturating_sub(start)).as_nanos() as u64;
+    let &(base, start) = CLOCK.start.call_once(|| (tick_microsecond(), tsc()));
+    let elapsed = tsc_duration(tsc().saturating_sub(start));
+    if CLOCK.synchronized.load(Ordering::Relaxed) {
+        return base + elapsed;
+    }
+    let elapsed = elapsed.as_nanos() as u64;
     let prev = LAST.fetch_max(elapsed, Ordering::Relaxed);
     base + Duration::from_nanos(elapsed.max(prev))
+}
+
+/// Every CPU calls this once, after all of them are up and before any of
+/// them runs tasks. Keep the clamp if the counters disagree, or if this is
+/// real hardware whose counter may change its rate with the CPU frequency.
+pub fn synchronize_clock() {
+    use crate::arch::{
+        cpu::{has_steady_tsc, tsc},
+        tsc_sync::Agreement,
+    };
+
+    static AGREEMENT: Agreement = Agreement::new();
+    let agreed = AGREEMENT.check(CPU_NUM.get().copied().unwrap_or(1), tsc);
+    if cpu_id() == *BSP_ID.get().unwrap_or(&0) as usize {
+        let steady = has_steady_tsc();
+        CLOCK
+            .synchronized
+            .store(agreed && steady, Ordering::Relaxed);
+        kinfo!("synchronize_clock(): CPUs agree on the TSC: {agreed}, steady rate: {steady}.");
+    }
 }
 
 /// Return whether the interrupted user thread has exhausted its slice.

@@ -1,0 +1,44 @@
+[package]
+name = "neoos-next"
+version = "0.1.0"
+edition = "2021"
+description = "NeXT driver SDK and native extension ABI for NeoOS"
+publish = false
+
+[workspace]
+
+[features]
+examples = []
+cli = []
+
+[[bin]]
+name = "nextctl"
+path = "src/nextctl.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "echo"
+required-features = ["examples"]
+
+[[example]]
+name = "boot_time"
+required-features = ["examples"]
+
+[[example]]
+name = "reject"
+required-features = ["examples"]
+
+[[example]]
+name = "perf"
+required-features = ["examples"]
+
+[[example]]
+name = "activity"
+required-features = ["examples"]
+
+[profile.release]
+codegen-units = 1
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = "symbols"

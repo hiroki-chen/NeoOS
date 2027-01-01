@@ -14,6 +14,7 @@ pub const SETPCAP: u64 = 1 << 8;
 pub const NET_BIND_SERVICE: u64 = 1 << 10;
 pub const NET_ADMIN: u64 = 1 << 12;
 pub const NET_RAW: u64 = 1 << 13;
+pub const SYS_MODULE: u64 = 1 << 16;
 pub const SYS_PTRACE: u64 = 1 << 19;
 pub const SYS_ADMIN: u64 = 1 << 21;
 pub const SYS_BOOT: u64 = 1 << 22;

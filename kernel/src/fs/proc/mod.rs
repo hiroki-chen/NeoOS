@@ -160,6 +160,10 @@ impl ProcFileSystem {
             ns.map_or_else(mounts, |ns| ns.tree.read().render(false))
         });
         fs.mount_point.generated_file("meminfo", meminfo::render);
+        fs.mount_point
+            .generated_file("next", crate::drivers::next::list);
+        fs.mount_point
+            .generated_file("next_tracepoints", crate::drivers::next::trace::list);
         fs.mount_point.generated_file("uptime", system::uptime);
         fs.mount_point.generated_file("loadavg", system::loadavg);
         fs.mount_point.generated_file("stat", system::stat);

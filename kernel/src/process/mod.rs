@@ -29,6 +29,7 @@ pub mod event;
 pub(crate) mod execution;
 pub(crate) mod fd;
 mod init;
+pub(crate) mod poller;
 pub mod posix_timer;
 pub(crate) use init::Embedded;
 pub mod ld;
@@ -133,6 +134,8 @@ pub struct Process {
     pub children: Vec<(u64, Weak<Mutex<Process>>)>,
     /// Signal queue.
     pub sig_queue: VecDeque<(SigInfo, i64)>,
+    /// Calls polling a signalfd. They wait for signals that are blocked.
+    pub(crate) signal_pollers: Mutex<poller::Pollers>,
     /// Signal actions.
     pub actions: [SigAction; 0x41],
 }
@@ -629,7 +632,11 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
 
 pub fn register(process: &Arc<Mutex<Process>>, id: u64) {
     let mut table = KERNEL_PROCESS_LIST.write();
-    process.lock().process_id = id;
+    {
+        let mut p = process.lock();
+        p.process_id = id;
+        p.execution.set_pid(id);
+    }
     table.insert(id, process.clone());
     // Create /proc.
     PROC_FS.add_new(id, Arc::downgrade(process));

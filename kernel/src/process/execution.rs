@@ -6,8 +6,11 @@ use crate::arch::{
     cpu::{cpu_id, MAX_CPU_NUM},
     interrupt::ipi::request_tlb_flush,
 };
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use neoos_next::trace::CONTENDED;
 use x86_64::instructions::tlb::flush_all;
+
+crate::tracepoint!(static KERNEL_TURN = "kernel_turn");
 
 // All contenders poll this line. Keep new arrivals and writes to
 // the active CPU set from invalidating it on every trap.
@@ -35,12 +38,24 @@ pub(crate) struct Execution {
     users: [AtomicU64; MAX_CPU_NUM.div_ceil(64)],
     generation: AtomicU64,
     syscall_epoch: AtomicU64,
+    pid: AtomicU64,
+    trace_start: AtomicU64,
+    trace_acquired: AtomicU64,
+    trace_contended: AtomicBool,
     pub(crate) futexes: crate::sync::futex::Futexes,
     #[cfg(feature = "turn_stats")]
     stats: TurnStats,
 }
 
 impl Execution {
+    pub(super) fn set_pid(&self, id: u64) {
+        self.pid.store(id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn pid(&self) -> u64 {
+        self.pid.load(Ordering::Relaxed)
+    }
+
     // The process lock serializes signals, stop notifications and changes
     // to the parent, process group or session with the user-entry snapshot.
     pub(crate) fn invalidate_syscalls(&self) {
@@ -60,17 +75,27 @@ impl Execution {
     // FIFO ordering prevents a CPU doing repeated syscalls from starving
     // a sibling returning from a trap. The scheduler polls with IRQs off.
     fn enter(&self) {
-        #[cfg(feature = "turn_stats")]
-        let before = crate::arch::cpu::tsc();
+        let tracing = KERNEL_TURN.enabled();
+        let timing = tracing || cfg!(feature = "turn_stats");
+        let before = if timing { crate::arch::cpu::tsc() } else { 0 };
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "turn_stats")]
         let contended = self.serving.0.load(Ordering::Acquire) != ticket;
-        while self.serving.0.load(Ordering::Acquire) != ticket {
-            core::hint::spin_loop();
+        if contended {
+            while self.serving.0.load(Ordering::Acquire) != ticket {
+                core::hint::spin_loop();
+            }
+        }
+        if !timing {
+            return;
+        }
+        let now = crate::arch::cpu::tsc();
+        if tracing {
+            self.trace_start.store(before, Ordering::Relaxed);
+            self.trace_acquired.store(now, Ordering::Relaxed);
+            self.trace_contended.store(contended, Ordering::Relaxed);
         }
         #[cfg(feature = "turn_stats")]
         {
-            let now = crate::arch::cpu::tsc();
             self.stats
                 .waited
                 .fetch_add(now.wrapping_sub(before), Ordering::Relaxed);
@@ -89,11 +114,33 @@ impl Execution {
             self.stats.held.fetch_add(elapsed, Ordering::Relaxed);
             self.stats.count.fetch_add(1, Ordering::Relaxed);
         }
+        // Snapshot under the ticket but dispatch after releasing it. A
+        // newly enabled probe rejects acquisitions preceding its start.
+        let sample = KERNEL_TURN.enabled().then(|| {
+            let acquired = self.trace_acquired.load(Ordering::Relaxed);
+            let held = crate::arch::cpu::tsc().saturating_sub(acquired);
+            (
+                self.trace_start.load(Ordering::Relaxed),
+                acquired,
+                held,
+                self.trace_contended.load(Ordering::Relaxed),
+            )
+        });
         // Only the current ticket holder advances the counter.
         let current = self.serving.0.load(Ordering::Relaxed);
         self.serving
             .0
             .store(current.wrapping_add(1), Ordering::Release);
+        if let Some((start, acquired, held, contended)) = sample {
+            KERNEL_TURN.emit(
+                self.pid(),
+                start,
+                acquired,
+                held,
+                if contended { CONTENDED } else { 0 },
+                0,
+            );
+        }
     }
 
     /// Approximate concurrent snapshot. Totals include every acquisition,

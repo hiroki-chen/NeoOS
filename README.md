@@ -150,6 +150,7 @@ selected disk.** Stop QEMU and back up the QCOW2 file before rebuilding it.
 | `cargo kcheck` | Check the UEFI loader and kernel |
 | `cargo kbuild` | Stage the boot files under `test/esp/efi/boot` |
 | `cargo x npkg --work-dir build/npkg` | Build the portable package manager for existing NeoOS disks |
+| `make -C next` | Build the Rust NeXT extension examples and the guest tool `nextctl` |
 | `cargo krun --release --forward 18080:8080` | Forward localhost port 18080 to guest TCP port 8080 on Linux |
 | `cargo kdebug --reuse-disk` | Pause QEMU for GDB on localhost port 1234 |
 | `tail -f test/kernel.log` | Follow kernel messages and panic traces |
@@ -164,6 +165,9 @@ to [processes](kernel/src/process/), [filesystems](kernel/src/fs/) and
 [networking](kernel/src/net/).
 The [Rust userspace](userspace/) includes PID 1, the shared syscall interface
 and the console login, sudo, su and passwd implementations.
+The [NeXT Rust SDK](next/README.md) supports runtime loading of trusted
+kernel extensions, character drivers and trace programs on x86-64.
+Use `nextctl trace list` to discover the running kernel's tracepoints.
 
 See the [development guide](doc/development.md) for disk formats, networking,
 debugging and tests. The [procfs guide](doc/procfs.md) describes process and

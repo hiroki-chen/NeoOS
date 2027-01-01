@@ -2,7 +2,7 @@
 
 use core::{
     arch::x86_64::{_fxrstor64, _fxsave64},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
@@ -48,6 +48,16 @@ pub fn tsc_duration(cycles: u64) -> core::time::Duration {
     let hz = *TSC_HZ.get().expect("uncalibrated TSC");
     let nanos = (cycles % hz) as u128 * 1_000_000_000 / hz as u128;
     core::time::Duration::new(cycles / hz, nanos as u32)
+}
+
+/// Whether the TSC rate is independent of the CPU frequency. Hypervisors
+/// scale the counter themselves, but often hide the CPUID bit from a guest
+/// that could migrate to another host.
+pub fn has_steady_tsc() -> bool {
+    cpuid()
+        .get_advanced_power_mgmt_info()
+        .is_some_and(|info| info.has_invariant_tsc())
+        || cpu_feature_info().is_ok_and(|info| info.has_hypervisor())
 }
 
 /// How many cores are available after AP initialization.
@@ -310,18 +320,44 @@ pub fn die() -> ! {
     }
 }
 
-// Until all APs have initialized their own TSC_AUX, use the boot-time
-// APIC ID. CPUID otherwise causes a VM exit on every scheduler lookup.
-pub(super) static TSC_AUX_READY: AtomicBool = AtomicBool::new(false);
+/// How to read this CPU's index from TSC_AUX: 0 until every CPU has set its
+/// own, then 1 with RDTSCP or 2 with RDPID, which takes a tenth of the time.
+static TSC_AUX: AtomicU8 = AtomicU8::new(0);
 
+/// Called once all CPUs have run init_cpu().
+pub(super) fn enable_tsc_aux() {
+    let rdpid = cpuid()
+        .get_extended_feature_info()
+        .is_some_and(|info| info.has_rdpid());
+    TSC_AUX.store(1 + rdpid as u8, Ordering::Release);
+}
+
+/// Before TSC_AUX is ready, this uses the boot-time APIC ID. Reading it
+/// takes CPUID, which causes a VM exit.
 #[inline]
 pub fn cpu_id() -> usize {
-    if TSC_AUX_READY.load(Ordering::Acquire) {
-        let mut id = 0;
-        unsafe { core::arch::x86_64::__rdtscp(&mut id) };
-        return id as usize;
+    local_cpu().unwrap_or_else(|| (core::arch::x86_64::__cpuid(1).ebx >> 24) as usize)
+}
+
+/// This CPU's index, or None while it would still cost a VM exit. Memory
+/// allocation runs too often during boot to pay for one on each call.
+#[inline]
+pub fn local_cpu() -> Option<usize> {
+    match TSC_AUX.load(Ordering::Acquire) {
+        0 => None,
+        1 => {
+            let mut id = 0;
+            unsafe { core::arch::x86_64::__rdtscp(&mut id) };
+            Some(id as usize)
+        }
+        _ => {
+            let id: usize;
+            unsafe {
+                core::arch::asm!("rdpid {}", out(reg) id, options(nomem, nostack, preserves_flags))
+            };
+            Some(id)
+        }
     }
-    (core::arch::x86_64::__cpuid(1).ebx >> 24) as usize
 }
 
 pub fn cpu_frequency() -> u16 {

@@ -14,6 +14,7 @@ use rcore_fs::vfs::{self, FileType, FsError, INode, Metadata, PollStatus, Timesp
 
 use crate::{
     error::{fserror_to_kerror, Errno, KResult},
+    process::poller::{Poller, Pollers},
     sync::mutex::SpinLock as Mutex,
     sys::{poll_mask, PollEvents},
 };
@@ -62,6 +63,7 @@ struct State {
     space_events: u64,
     readers: Waiters,
     writers: Waiters,
+    pollers: Pollers,
     next_id: u64,
 }
 
@@ -116,7 +118,7 @@ impl PipeEnd {
                 state
             })
         };
-        let (wait, initial_writers, wake_readers, wake_writers) = {
+        let (wait, initial_writers, wake_readers, wake_writers, polled) = {
             let mut s = state.lock();
             if nonblocking && writer && !reader && s.read_ends == 0 {
                 return Err(Errno::ENXIO);
@@ -139,7 +141,8 @@ impl PipeEnd {
             } else {
                 missing_writer
             };
-            (wait, missing_writer, wake_readers, wake_writers)
+            let polled = s.pollers.take(PollEvents::HUP);
+            (wait, missing_writer, wake_readers, wake_writers, polled)
         };
         let end = Arc::new(Self {
             state,
@@ -151,6 +154,7 @@ impl PipeEnd {
         });
         wake_all(wake_readers);
         wake_all(wake_writers);
+        drop(polled);
         if let Some(epoch) = wait.filter(|_| !nonblocking) {
             end.transfer(writer, false, |s| {
                 let current = if writer { s.read_epoch } else { s.write_epoch };
@@ -264,7 +268,13 @@ impl PipeEnd {
             return None;
         }
         let mut state = self.state.try_lock()?;
-        if !state.waiters(!write).others.is_empty() {
+        // Only the ordinary path can wake several tasks.
+        let events = if write {
+            PollEvents::IN
+        } else {
+            PollEvents::OUT
+        };
+        if !state.waiters(!write).others.is_empty() || state.pollers.waiting(events) {
             return None;
         }
         let n = if write {
@@ -311,8 +321,16 @@ impl PipeEnd {
                 }
                 Ok(n) if n > 0 => {
                     let wake = mem::take(state.waiters(!writer));
+                    let polled = if writer {
+                        state.pollers.take(PollEvents::IN)
+                    } else if state.writable() {
+                        state.pollers.take(PollEvents::OUT)
+                    } else {
+                        Default::default()
+                    };
                     drop(state);
                     wake_all(wake);
+                    drop(polled);
                     Poll::Ready(Ok(n))
                 }
                 result => Poll::Ready(result),
@@ -384,6 +402,10 @@ impl super::epoll::EdgeSource for PipeEnd {
         }
         (poll_mask(mask, status, hup), sequence)
     }
+
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        self.state.lock().pollers.add(poller, events);
+    }
 }
 
 fn wake_all(waiters: Waiters) {
@@ -415,21 +437,30 @@ impl Drop for PipeEnd {
         let mut state = self.state.lock();
         let mut readers = Waiters::default();
         let mut writers = Waiters::default();
+        let mut hung_up = false;
         if self.reader {
             state.read_ends -= 1;
             if state.read_ends == 0 {
                 writers = mem::take(&mut state.writers);
+                hung_up = true;
             }
         }
         if self.writer {
             state.write_ends -= 1;
             if state.write_ends == 0 {
                 readers = mem::take(&mut state.readers);
+                hung_up = true;
             }
         }
+        let polled = if hung_up {
+            state.pollers.take(PollEvents::HUP)
+        } else {
+            Default::default()
+        };
         drop(state);
         wake_all(readers);
         wake_all(writers);
+        drop(polled);
     }
 }
 

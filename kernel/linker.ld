@@ -9,6 +9,11 @@ SECTIONS {
   .rodata ALIGN(4K):
   {
     *(.rodata .rodata.*)
+    /* One pointer per tracepoint site, including sites not yet executed. */
+    . = ALIGN(8);
+    __next_sites_start = .;
+    KEEP(*(.next.sites))
+    __next_sites_end = .;
   }
 
   . = ALIGN(8);

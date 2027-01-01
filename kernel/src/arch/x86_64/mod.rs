@@ -10,6 +10,7 @@ pub mod mm;
 pub mod pit;
 pub mod signal;
 pub mod timer;
+mod tsc_sync;
 
 // Some constants.
 pub const PAGE_SIZE: usize = 0x1000;

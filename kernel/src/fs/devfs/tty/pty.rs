@@ -145,7 +145,7 @@ pub fn open(inode: Arc<dyn INode>, process: &mut Process, noctty: bool) -> KResu
                 .ok_or(Errno::ENOSPC)?;
             let tty = Arc::new(TtyInode {
                 number: Some(n),
-                input: Mutex::new(Input {
+                input: Line::new(Input {
                     locked: true,
                     uid: process.creds.uid.effective as usize,
                     gid: process.creds.gid.effective as usize,
@@ -516,7 +516,7 @@ impl Pty {
         let (tty, master) = self.endpoint();
         let state = tty.input.lock();
         if master {
-            state.opened && state.slaves == 0
+            state.slaves_closed()
         } else {
             state.hung_up
         }
@@ -553,7 +553,7 @@ impl Pty {
                     buf[prefix..prefix + n].copy_from_slice(&data);
                     return Ok(n + prefix);
                 }
-                if state.opened && state.slaves == 0 {
+                if state.slaves_closed() {
                     return Err(Errno::EIO);
                 }
             }
@@ -624,7 +624,7 @@ impl Input {
             .extend(self.echo.drain(..).take(MAX_INPUT - self.output.len()));
     }
 
-    fn room_for_input(&self) -> bool {
+    pub(super) fn room_for_input(&self) -> bool {
         self.bytes.len() + self.records.len() < MAX_INPUT
             && (!self.modes().contains(LocalModes::ECHO) || self.output.len() + 2 <= MAX_INPUT)
     }
@@ -644,11 +644,7 @@ impl INode for Pty {
         let (tty, master) = self.endpoint();
         let state = tty.input.lock();
         Ok(if master {
-            PollStatus {
-                read: !state.output.is_empty() || state.packet_status != 0,
-                write: !state.stopped(true) && state.room_for_input(),
-                error: false,
-            }
+            state.master_status()
         } else {
             state.terminal_status()
         })

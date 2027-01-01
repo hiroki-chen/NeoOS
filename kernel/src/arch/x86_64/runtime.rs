@@ -35,7 +35,7 @@ pub fn kmain() -> ! {
 }
 
 pub fn cpu_idle() -> ! {
-    use crate::arch::interrupt::timer::MONOTONIC_TICK;
+    use crate::arch::interrupt::timer::{monotonic, MONOTONIC_TICK};
     use core::sync::atomic::Ordering;
 
     let cpu = cpu_id();
@@ -52,6 +52,7 @@ pub fn cpu_idle() -> ! {
             fs::devfs::tty::TTY.service();
             net::service_io();
             process::alarm::service();
+            process::poller::expire(monotonic());
             process::scheduler::notify_waiters();
         }
         // Every 25 scheduler ticks (~250 ms), outside interrupt context.
