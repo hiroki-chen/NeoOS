@@ -782,7 +782,7 @@ impl Image {
                 }
                 None
             } else if mode == meta::S_IFLNK {
-                check(links == 1 && count == 1)?;
+                check(links == count)?;
                 let target = map.base.symlinks.get(&id).ok_or(Errno::EINVAL)?;
                 let mut attr = key(id, meta::APFS_TYPE_XATTR);
                 attr.extend((meta::SYMLINK_XATTR.len() as u16).to_le_bytes());

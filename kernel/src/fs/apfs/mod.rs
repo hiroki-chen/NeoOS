@@ -1409,7 +1409,7 @@ impl INode for AppleFileSystemInode {
         if !Arc::ptr_eq(&self.volumn, &inode.volumn) {
             return Err(FsError::NotSameFs);
         }
-        if inode.kind != DrecFlags::DT_REG {
+        if !matches!(inode.kind, DrecFlags::DT_REG | DrecFlags::DT_LNK) {
             return Err(FsError::IsDir);
         }
         let now = realtime().map_err(|_| FsError::DeviceError)?.as_nanos() as u64;
@@ -1440,7 +1440,7 @@ impl INode for AppleFileSystemInode {
         parent.mod_time = now;
         parent.change_time = now;
         map.dir_record_map
-            .insert(key, JDrecVal::new(inode.id, now, DrecFlags::DT_REG.bits()));
+            .insert(key, JDrecVal::new(inode.id, now, inode.kind.bits()));
         self.apfs.changed(&[self.id, inode.id]);
         Ok(())
     }

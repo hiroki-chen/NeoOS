@@ -262,6 +262,43 @@ fn contents(inode: &Arc<dyn INode>) -> Vec<u8> {
 
 #[test]
 #[ignore = "requires a fresh 128 or 400 MiB Linux mkapfs image named untitled"]
+fn hard_link_to_symlink_survives_replay_and_checkpoint() {
+    use super::apfs::AppleFileSystemInode;
+
+    let disk = Disk::new();
+    let root = disk.mount(true).root_inode();
+    let source = root
+        .as_any_ref()
+        .downcast_ref::<AppleFileSystemInode>()
+        .unwrap()
+        .symlink("original", "missing", 1000, 100)
+        .unwrap();
+    root.link("alias", &source).unwrap();
+    root.sync_all().unwrap();
+    let recovered = disk.mount(true);
+    let check = |root: Arc<dyn INode>| {
+        let a = root.find("original").unwrap().metadata().unwrap();
+        let alias = root.find("alias").unwrap();
+        let b = alias.metadata().unwrap();
+        assert_eq!(
+            (b.inode, b.nlinks, b.type_),
+            (a.inode, 2, FileType::SymLink)
+        );
+        assert_eq!(contents(&alias), b"missing");
+    };
+    check(recovered.root_inode());
+    recovered.sync().unwrap();
+    check(disk.mount(false).root_inode());
+    let root = recovered.root_inode();
+    root.unlink("original").unwrap();
+    recovered.sync().unwrap();
+    let alias = disk.mount(false).root_inode().find("alias").unwrap();
+    assert_eq!(alias.metadata().unwrap().nlinks, 1);
+    assert_eq!(contents(&alias), b"missing");
+}
+
+#[test]
+#[ignore = "requires a fresh 128 or 400 MiB Linux mkapfs image named untitled"]
 fn native_mount_and_reclaim() {
     let disk = Disk::new();
     let root = disk.mount(true).root_inode();

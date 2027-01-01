@@ -887,7 +887,16 @@ impl AppleFileSystem {
                     node.set_metadata(&meta)?;
                 }
                 RESIZE => file()?.resize(arg as usize)?,
-                LINK => dir()?.link(name()?, &inode(arg, DrecFlags::DT_REG)?)?,
+                LINK => {
+                    // The link record stores the source inode number. Its
+                    // symlink target is already in the catalog at replay.
+                    let kind = if volume.fs_map.read().symlinks.contains_key(&arg) {
+                        DrecFlags::DT_LNK
+                    } else {
+                        DrecFlags::DT_REG
+                    };
+                    dir()?.link(name()?, &inode(arg, kind)?)?;
+                }
                 UNLINK => dir()?.unlink(name()?)?,
                 MOVE => {
                     let (from, to) = name()?.split_once('\0').ok_or(FsError::InvalidParam)?;
