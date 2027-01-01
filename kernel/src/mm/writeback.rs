@@ -1,4 +1,4 @@
-//! Explicit writeback of file-backed MAP_SHARED pages.
+//! Writeback of file-backed MAP_SHARED pages.
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::ops::Range;
 use x86_64::VirtAddr;
@@ -45,7 +45,37 @@ pub(crate) fn sync(
         }
     }
 
-    // Threads sharing a page table run on the same CPU. This syscall never
+    write_pages(space, spans, wait, invalidate)
+}
+
+/// Unmapping is allowed to cross holes. Write dirty shared pages back to
+/// the inode before dropping their only translation. No sync barrier.
+pub(crate) fn before_unmap(space: &AddressSpace, range: Range<u64>) -> KResult<()> {
+    let spans = {
+        let vm = space.lock();
+        vm.arena
+            .overlapping(range.clone())
+            .filter_map(|area| {
+                let file = area.backing.callback().shared_file()?;
+                if file.mode != FileMapMode::SharedWritable {
+                    return None;
+                }
+                let start = area.range.start.max(range.start);
+                let end = area.range.end.min(range.end);
+                Some((start..end, file.clone()))
+            })
+            .collect()
+    };
+    write_pages(space, spans, false, false)
+}
+
+fn write_pages(
+    space: &AddressSpace,
+    spans: Vec<(Range<u64>, FileArenaCallback)>,
+    wait: bool,
+    invalidate: bool,
+) -> KResult<()> {
+    // The caller has quiesced peers sharing the page table. This syscall never
     // yields. Only hold the VM lock to inspect a PTE or copy a resident page,
     // never across inode operations, which can block or trigger a checkpoint.
     let mut buffer = Vec::new();
@@ -57,7 +87,10 @@ pub(crate) fn sync(
                 let frame = {
                     let mut vm = space.lock();
                     let table = vm.page_table();
-                    let entry = table.get_entry(page)?;
+                    let Ok(entry) = table.get_entry(page) else {
+                        // No PTE has been allocated for this part of the file.
+                        continue;
+                    };
                     if !entry.present() || !entry.dirty() {
                         continue;
                     }
@@ -144,7 +177,7 @@ fn invalidate_aliases(
         }
         for addr in range.step_by(PAGE_SIZE) {
             let mut vm = space.lock();
-            source.discard_page(vm.page_table(), VirtAddr::new(addr))?;
+            source.discard_page(vm.page_table(), VirtAddr::new(addr));
         }
     }
     Ok(())

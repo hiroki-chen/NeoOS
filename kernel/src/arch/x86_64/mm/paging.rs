@@ -15,13 +15,17 @@ use x86_64::{
     },
     PhysAddr, VirtAddr,
 };
+#[cfg(feature = "apfs")]
+use {
+    crate::drivers::block::CachedPage,
+    alloc::{collections::BTreeMap, sync::Arc},
+};
 
 use crate::{
     arch::{KERNEL_PM4, PAGE_SIZE, PHYSICAL_MEMORY_PM4},
     error::{Errno, KResult},
     memory::{add_frame_range, allocate_frame, deallocate_frame, phys_to_virt},
-    mm::AccessType,
-    process::thread::current,
+    mm::ArenaFlags,
 };
 
 struct PTFrameAllocator;
@@ -52,47 +56,6 @@ impl FrameDeallocator<Size4KiB> for PTFrameAllocator {
             panic!();
         }
     }
-}
-
-/// Handles the page fault by the current thread. This page faul handler is invoked by the user process.
-pub fn handle_page_fault(addr: u64, errno: u64) -> bool {
-    let thread = match current() {
-        Ok(thread) => thread,
-        Err(errno) => {
-            kerror!(
-                "handle_page_fault(): cannot get the current thread. Errno: {:?}",
-                errno
-            );
-            return false;
-        }
-    };
-
-    ktrace!(
-        "handle_page_fault(): page fault @ {:#x} handled by {:#x}",
-        addr,
-        thread.id()
-    );
-
-    let mut access_type = AccessType::default();
-    if errno & 0x1 != 0 {
-        access_type |= AccessType::PRESENT;
-    }
-    if errno & 0x2 != 0 {
-        access_type |= AccessType::WRITE;
-    }
-    if errno & 0x4 != 0 {
-        access_type |= AccessType::USER;
-    }
-    if errno & 0x8 != 0 {
-        access_type |= AccessType::RESERVED_WRITE;
-    }
-    if errno & 0x10 != 0 {
-        access_type |= AccessType::INSTRUCTION;
-    }
-
-    let space = thread.vm();
-    let mut vm = space.lock();
-    vm.do_handle_page_fault(addr, access_type)
 }
 
 pub trait EntryBehaviors: Debug {
@@ -143,6 +106,19 @@ pub trait EntryBehaviors: Debug {
 }
 
 pub trait PageTableBehaviors {
+    /// Resident pages (total and file-backed), counted per virtual mapping.
+    fn resident_counts(&self) -> (usize, usize);
+    fn map_anon(&mut self, addr: VirtAddr, frame: PhysAddr, flags: &ArenaFlags);
+    fn map_file(&mut self, addr: VirtAddr, frame: PhysAddr, flags: &ArenaFlags);
+    /// Return only privately owned frames to the caller for deallocation.
+    fn unmap_file(&mut self, addr: VirtAddr) -> Option<PhysAddr>;
+    #[cfg(feature = "apfs")]
+    fn cached(&self, addr: VirtAddr) -> Option<Arc<CachedPage>>;
+    #[cfg(feature = "apfs")]
+    fn map_cached(&mut self, addr: VirtAddr, page: Arc<CachedPage>, flags: &ArenaFlags);
+    #[cfg(feature = "apfs")]
+    fn privatize(&mut self, range: core::ops::Range<u64>) -> KResult<()>;
+
     /// Remaps the kernel memory space. This ensures that the user-space applications can access
     /// kernel-space memory regions.
     fn remap_kernel(&mut self);
@@ -163,6 +139,22 @@ pub trait PageTableBehaviors {
 
     fn get_entry(&mut self, addr: VirtAddr) -> KResult<&mut dyn EntryBehaviors> {
         self.get_entry_with(addr, Box::new(|_| {}))
+    }
+
+    /// Return the next 4 KiB leaf-table span, clipped to a user VMA.
+    /// A non-present PTE still has a table. Only a missing parent
+    /// proves that the rest of this 2 MiB span is entirely absent.
+    fn next_leaf_span(&mut self, range: core::ops::Range<u64>) -> Option<core::ops::Range<u64>> {
+        const SPAN: u64 = 512 * PAGE_SIZE as u64;
+        let mut start = range.start;
+        while start < range.end {
+            let end = (start | (SPAN - 1)).saturating_add(1).min(range.end);
+            if self.get_entry(VirtAddr::new(start)).is_ok() {
+                return Some(start..end);
+            }
+            start = end;
+        }
+        None
     }
 
     /// Get a mutable reference of the content of a page of virtual address `addr`
@@ -345,6 +337,10 @@ impl EntryBehaviors for PageEntryWrapper {
 
 /// A wrapper struct that contains the reference to the kernel page table and its frame.
 pub struct KernelPageTable {
+    pub(crate) resident: usize,
+    file_resident: usize,
+    #[cfg(feature = "apfs")]
+    cached: BTreeMap<u64, Arc<CachedPage>>,
     /// The page table itself.
     pub page_table: MappedPageTable<'static, PageTableMapper>,
     pub page_table_frame: PhysFrame,
@@ -353,6 +349,46 @@ pub struct KernelPageTable {
 }
 
 impl KernelPageTable {
+    fn map_leaf(&mut self, addr: VirtAddr, target: PhysAddr, flags: PageTableFlags) {
+        // A read-only leaf may share its upper tables with writable siblings.
+        let parents =
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
+        unsafe {
+            self.page_table
+                .map_to_with_table_flags(
+                    Page::<Size4KiB>::containing_address(addr),
+                    PhysFrame::<Size4KiB>::containing_address(target),
+                    flags,
+                    parents,
+                    &mut PTFrameAllocator,
+                )
+                .unwrap_or_else(|err| panic!("cannot map from {addr:#x} to {target:#x}: {err:?}"))
+                // map_to only installs absent leaves. x86 does not cache
+                // non-present translations. Removal and permission changes
+                // invalidate their old translations separately.
+                .ignore();
+        }
+        self.resident += 1;
+    }
+
+    fn remove_leaf(&mut self, addr: VirtAddr) -> PhysAddr {
+        let (frame, flush) = self
+            .page_table
+            .unmap(Page::<Size4KiB>::containing_address(addr))
+            .unwrap();
+        flush.flush();
+        self.resident -= 1;
+        frame.start_address()
+    }
+
+    fn leaf_flags(area: &ArenaFlags) -> PageTableFlags {
+        let mut flags = PageTableFlags::PRESENT;
+        flags.set(PageTableFlags::USER_ACCESSIBLE, area.user_accessible);
+        flags.set(PageTableFlags::NO_EXECUTE, area.non_executable);
+        flags.set(PageTableFlags::WRITABLE, area.writable);
+        flags
+    }
+
     /// Get the active page table for the kernel.
     pub fn active() -> ManuallyDrop<Self> {
         let page_table_addr = Cr3::read().0;
@@ -368,6 +404,10 @@ impl KernelPageTable {
         let page_table = unsafe { &mut *frame_to_page_table(page_table_frame) };
 
         ManuallyDrop::new(Self {
+            resident: 0,
+            file_resident: 0,
+            #[cfg(feature = "apfs")]
+            cached: BTreeMap::new(),
             page_table: MappedPageTable::new(page_table, PageTableMapper {}),
             page_table_frame,
             page_table_entry: None,
@@ -418,6 +458,64 @@ impl Drop for KernelPageTable {
 }
 
 impl PageTableBehaviors for KernelPageTable {
+    fn resident_counts(&self) -> (usize, usize) {
+        (self.resident, self.file_resident)
+    }
+
+    fn map_anon(&mut self, addr: VirtAddr, frame: PhysAddr, flags: &ArenaFlags) {
+        self.map_leaf(addr, frame, Self::leaf_flags(flags));
+    }
+
+    fn map_file(&mut self, addr: VirtAddr, frame: PhysAddr, flags: &ArenaFlags) {
+        self.map_leaf(addr, frame, Self::leaf_flags(flags));
+        self.file_resident += 1;
+    }
+
+    fn unmap_file(&mut self, addr: VirtAddr) -> Option<PhysAddr> {
+        let frame = self.remove_leaf(addr);
+        self.file_resident -= 1;
+        // Drop the pin only after the translation has been flushed. The
+        // pin itself determines ownership, independent of PTE flags.
+        #[cfg(feature = "apfs")]
+        if let Some(page) = self.cached.remove(&addr.as_u64()) {
+            debug_assert_eq!(page.frame(), frame);
+            return None;
+        }
+        Some(frame)
+    }
+
+    #[cfg(feature = "apfs")]
+    fn cached(&self, addr: VirtAddr) -> Option<Arc<CachedPage>> {
+        self.cached.get(&addr.as_u64()).cloned()
+    }
+
+    #[cfg(feature = "apfs")]
+    fn map_cached(&mut self, addr: VirtAddr, page: Arc<CachedPage>, flags: &ArenaFlags) {
+        assert!(!flags.writable);
+        self.map_file(addr, page.frame(), flags);
+        self.cached.insert(addr.as_u64(), page);
+    }
+
+    /// Materialize a private copy before mprotect grants write access.
+    /// The old frame stays pinned through the translation flush. Keep
+    /// permissions unchanged until all the requested copies succeed.
+    #[cfg(feature = "apfs")]
+    fn privatize(&mut self, range: core::ops::Range<u64>) -> KResult<()> {
+        while let Some((&addr, page)) = self.cached.range(range.clone()).next() {
+            let frame = allocate_frame()?;
+            // The allocator returned a fresh, unaliased frame.
+            unsafe {
+                (phys_to_virt(frame.as_u64()) as *mut u8)
+                    .copy_from_nonoverlapping(page.as_ptr(), PAGE_SIZE);
+            }
+            let entry = self.get_entry(VirtAddr::new(addr)).expect("pinned page");
+            entry.set_target(frame);
+            entry.update();
+            self.cached.remove(&addr);
+        }
+        Ok(())
+    }
+
     fn remap_kernel(&mut self) {
         kdebug!("remap_kernel(): remapping the kernel...");
 
@@ -444,18 +542,7 @@ impl PageTableBehaviors for KernelPageTable {
     fn map(&mut self, addr: VirtAddr, target: PhysAddr) -> &mut dyn EntryBehaviors {
         let flags =
             PageTableFlags::WRITABLE | PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        unsafe {
-            self.page_table
-                .map_to(
-                    Page::<Size4KiB>::containing_address(addr),
-                    PhysFrame::<Size4KiB>::containing_address(target),
-                    flags,
-                    &mut PTFrameAllocator,
-                )
-                .unwrap_or_else(|err| panic!("cannot map from {addr:#x} to {target:#x}: {err:?}"))
-                .flush();
-        }
-
+        self.map_leaf(addr, target, flags);
         match self.get_entry(addr) {
             Ok(e) => e,
             Err(errno) => panic!("map(): failed to get mapped entry. Errno: {:?}", errno),
@@ -463,11 +550,7 @@ impl PageTableBehaviors for KernelPageTable {
     }
 
     fn unmap(&mut self, addr: VirtAddr) {
-        self.page_table
-            .unmap(Page::<Size4KiB>::containing_address(addr))
-            .unwrap()
-            .1
-            .flush();
+        self.remove_leaf(addr);
     }
 
     fn get_entry_with(
@@ -511,6 +594,13 @@ impl PageTableBehaviors for KernelPageTable {
     }
 
     fn get_page_slice_mut<'a>(&mut self, addr: VirtAddr) -> KResult<&'a mut [u8]> {
+        #[cfg(feature = "apfs")]
+        if self
+            .cached
+            .contains_key(&addr.align_down(PAGE_SIZE as u64).as_u64())
+        {
+            return Err(Errno::EACCES);
+        }
         if let Ok(frame) = self.page_table.translate_page(page!(addr.as_u64())) {
             let virt_addr = phys_to_virt(frame.start_address().as_u64());
             let slice = unsafe { core::slice::from_raw_parts_mut(virt_addr as *mut u8, PAGE_SIZE) };
@@ -554,6 +644,10 @@ impl PageTableMoreBehaviors for KernelPageTable {
         table.zero();
         unsafe {
             Self {
+                resident: 0,
+                file_resident: 0,
+                #[cfg(feature = "apfs")]
+                cached: BTreeMap::new(),
                 page_table: MappedPageTable::new(table, PageTableMapper {}),
                 page_table_frame,
                 page_table_entry: None,
@@ -660,29 +754,6 @@ pub fn set_page_table(page_table_addr: u64) {
 #[inline(always)]
 pub fn index_at_level(level: usize, addr: u64) -> u64 {
     (addr >> (12 + (3 - level) * 9)) & 0o777
-}
-
-/// This function broadcasts the change of the page table to all the cores to allow for a synchronized
-/// page table among them. This process *may be* slow; so it is recommended that one use single flush
-/// rather than reloading the whole page table via [`Cr3`].
-///
-/// If the argument `addr` is [`None`], then we flush all.
-#[cfg(feature = "multiprocessor")]
-#[inline(always)]
-pub fn tlb_broadcast(target: Option<u8>, addr: Option<VirtAddr>) {
-    use crate::arch::interrupt::ipi::{send_ipi, IpiType};
-
-    match addr {
-        Some(addr) => send_ipi(
-            move || {
-                flush(addr);
-            },
-            target,
-            true,
-            IpiType::TlbFlush,
-        ),
-        None => send_ipi(|| (), target, true, IpiType::TlbFlush),
-    }
 }
 
 /// Allows a kernel page to be accessible to the user.

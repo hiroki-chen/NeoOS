@@ -192,8 +192,8 @@ impl File {
             .contains(FileOpenOption::NON_BLOCKING)
     }
 
-    /// Performs a memory mapping.
-    pub fn mmap(&self, area: &MMapArea) -> KResult<()> {
+    /// Validate the file before MAP_FIXED removes any existing pages.
+    pub fn mmap_area(&self, area: &MMapArea) -> KResult<Arena> {
         if self.ty.is_stream() {
             return Err(Errno::ENODEV);
         }
@@ -216,10 +216,7 @@ impl File {
         } else {
             FileMapMode::SharedReadOnly
         };
-        let thread = current().unwrap();
-        let space = thread.vm();
-        let mut vm = space.lock();
-        vm.add(Arena {
+        Ok(Arena {
             range: area.start_vaddr as u64..area.end_vaddr as u64,
             flags: prot.into(),
             backing: Backing::File(Box::new(FileArenaCallback {
@@ -230,12 +227,9 @@ impl File {
                 file_end: (area.offset + (area.end_vaddr - area.start_vaddr)) as _,
                 frame_allocator: KernelFrameAllocator,
             })),
-            // Heap ?!
             ty: ArenaType::Heap,
             name: self.path.to_string().into(),
-        });
-
-        Ok(())
+        })
     }
 
     pub fn set_option(&self, option: FileOpenOption) {

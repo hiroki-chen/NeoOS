@@ -9,7 +9,7 @@
 
 use core::{
     fmt::Debug,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     task::Waker,
     time::Duration,
 };
@@ -53,6 +53,7 @@ use crate::{
 
 use super::{
     event::EventBus,
+    execution::Execution,
     ld::InitInfo,
     register,
     scheduler::{Task, FIFO_SCHEDULER},
@@ -123,6 +124,10 @@ pub struct Thread {
     /// The page fault handler cannot acquire the process lock. Keep a
     /// separate reference which can be switched on a vfork child's exec.
     vm: RcuLock<VmBinding>,
+    pub(crate) execution: Arc<Execution>,
+    /// A blocked wait follows its registration across FUTEX_REQUEUE.
+    pub(crate) futex_bucket: Arc<AtomicUsize>,
+    pub(crate) retired: AtomicBool,
     cpu: Arc<AtomicUsize>,
     /// Need schedule?
     pub need_schedule: bool,
@@ -186,10 +191,9 @@ impl Thread {
         }
     }
 
-    /// Commit only after all fallible loading has succeeded. Threads sharing
-    /// a VM run on one CPU, so no peer can be in a poll or start a new one
-    /// until the caller yields. Release the locks before dropping their
-    /// futures: e.g. a futex waiter's destructor takes the process lock.
+    /// Commit after all fallible loading succeeds. The execution turn
+    /// excludes other syscalls, and the caller has stopped remote users.
+    /// Collect peers here but drop their futures outside process locks.
     pub fn finish_exec(&self, process: &mut Process, space: &AddressSpace) -> Vec<Arc<Thread>> {
         let mut peers = Vec::new();
         let tid = self.id();
@@ -235,9 +239,23 @@ impl Thread {
         peers
     }
 
-    pub(crate) fn cancel_for_exec(&self) {
-        let task = self.inner.lock().task.upgrade().expect("scheduled sibling");
-        task.cancel_local();
+    pub(crate) fn cancel_peers(&self, peers: Vec<Arc<Thread>>) {
+        if peers.is_empty() {
+            return;
+        }
+        for peer in &peers {
+            peer.retired.store(true, Ordering::Release);
+        }
+        // No new user entries are possible. A sibling returning from a
+        // trap must be allowed to finish its poll before we join it.
+        self.execution.outside(|| {
+            for peer in peers {
+                let task = peer.inner.lock().task.upgrade();
+                if let Some(task) = task {
+                    task.cancel();
+                }
+            }
+        });
     }
 
     /// Prepares the user stack. Returns the stack top.
@@ -313,6 +331,7 @@ impl Thread {
         if let Some(addr) = parent_tid {
             crate::syscall::write_user_record(self, addr, id as u32)?;
         }
+        let mut process = self.parent.lock();
         let child = Self {
             id: id.into(),
             parent: self.parent.clone(),
@@ -322,14 +341,16 @@ impl Thread {
                 clear_child_tid,
                 ..Default::default()
             })),
+            retired: AtomicBool::new(false),
+            futex_bucket: Default::default(),
+            execution: self.execution.clone(),
             vm: RcuLock::new(VmBinding {
                 space: self.vm(),
                 borrowed: false,
             }),
-            cpu: Arc::new(AtomicUsize::new(cpu_id())),
+            cpu: Arc::new(AtomicUsize::new(process.workers.claim())),
             need_schedule: false,
         };
-        let mut process = self.parent.lock();
         let child = child.register()?;
         process.threads.push(id);
         Ok(child)
@@ -341,23 +362,27 @@ impl Thread {
         ctx.regs.rax = 0;
 
         let id = find_available_tid()?;
+        self.execution.quiesce();
         let mut lock = self.parent.lock();
         // Only a suspended single-threaded parent can lend its image.
-        // Ordinary forks and multithreaded callers keep a private copy.
+        // Other forks get their own mappings with lazy private pages.
         let borrow = vfork && lock.threads.len() == 1;
         let vm = if borrow {
             lock.vm.clone()
         } else {
             Arc::new(Mutex::new(lock.vm.lock().clone()))
         };
+        let execution = Arc::new(Execution::default());
         let forked_process = Arc::new(Mutex::new(Process {
             process_id: id,
+            execution: execution.clone(),
             process_group_id: lock.process_group_id,
             session: lock.session.clone(),
             detached: lock.detached,
             execed: false,
             creds: lock.creds.clone(),
             cpu: Default::default(),
+            workers: Default::default(),
             real_timer: None,
             timers: Default::default(),
             threads: Vec::new(),
@@ -376,7 +401,6 @@ impl Thread {
             job_status: None,
             name: lock.name.clone(),
             event_bus: EventBus::new(),
-            futexes: Default::default(),
             parent: (lock.process_id, Arc::downgrade(&self.parent)),
             children: Vec::new(),
             sig_queue: VecDeque::new(),
@@ -405,11 +429,15 @@ impl Thread {
                 thread_context: Some(ThreadContext {
                     user_context: Box::new(ctx),
                     fp_state: Box::new(FpState::new()),
+                    last_wait_woken: false,
                 }),
                 sigaltstack,
                 // A forked process has its own address space and TID.
                 clear_child_tid: 0,
             })),
+            retired: AtomicBool::new(false),
+            futex_bucket: Default::default(),
+            execution,
             vm: RcuLock::new(VmBinding {
                 space: vm,
                 borrowed: borrow,
@@ -539,16 +567,19 @@ impl Thread {
         // Get stdio files.
         let stdio = init_stdio();
 
+        let execution = Arc::new(Execution::default());
         let thread = Thread {
             id: AtomicU64::new(0),
             parent: Arc::new(Mutex::new(Process {
                 process_id: DEBUG_PROC_ID,
+                execution: execution.clone(),
                 process_group_id: 0,
                 session: crate::fs::devfs::tty::Session::new(super::INIT_PID),
                 detached: false,
                 execed: false,
                 creds: Default::default(),
                 cpu: Default::default(),
+                workers: Default::default(),
                 real_timer: None,
                 timers: Default::default(),
                 threads: Vec::new(),
@@ -567,7 +598,6 @@ impl Thread {
                 stopped: false,
                 job_status: None,
                 event_bus: EventBus::new(),
-                futexes: Default::default(),
                 parent: (0, Weak::new()),
                 children: Vec::new(),
                 sig_queue: VecDeque::new(),
@@ -582,10 +612,14 @@ impl Thread {
                 thread_context: Some(ThreadContext {
                     user_context: Box::new(context),
                     fp_state: Box::new(FpState::new()),
+                    last_wait_woken: false,
                 }),
                 sigaltstack: SigStack::default(),
                 clear_child_tid: 0, // NULL by default.
             })),
+            retired: AtomicBool::new(false),
+            futex_bucket: Default::default(),
+            execution,
             vm: RcuLock::new(VmBinding {
                 space: vm,
                 borrowed: false,
@@ -642,6 +676,8 @@ pub struct ThreadInner {
 pub struct ThreadContext {
     user_context: Box<Context>,
     fp_state: Box<FpState>,
+    // A hint for bounded futex handoffs. No user address survives a poll.
+    pub(crate) last_wait_woken: bool,
 }
 
 impl ThreadContext {
@@ -652,6 +688,51 @@ impl ThreadContext {
         let elapsed = crate::arch::cpu::tsc().saturating_sub(start);
         self.fp_state.fxsave();
         elapsed
+    }
+
+    /// Stay in the active set for demand faults and short, synchronous
+    /// syscalls. Interrupts and all other traps reacquire the kernel turn.
+    fn run_user<'a>(
+        &mut self,
+        thread: &'a Thread,
+        mut fast: crate::syscall::FastSyscalls<'a>,
+    ) -> u64 {
+        use crate::{
+            arch::{
+                interrupt::{PAGE_FAULT_INTERRUPT, SYSCALL},
+                mm::paging::get_pf_addr,
+            },
+            mm::{fault::FaultRun, AccessType},
+            process::usage,
+        };
+        let mut cycles = self.switch();
+        loop {
+            if self.get_trapno() == SYSCALL {
+                let Some(result) = fast.try_call(thread, &self.user_context, self.last_wait_woken)
+                else {
+                    break;
+                };
+                self.user_context.regs.rax = result;
+                cycles = cycles.saturating_add(self.switch());
+                continue;
+            }
+            if self.get_trapno() != PAGE_FAULT_INTERRUPT {
+                break;
+            }
+            let space = thread.vm();
+            let mut run = FaultRun::new(&space);
+            while self.get_trapno() == PAGE_FAULT_INTERRUPT {
+                let addr = get_pf_addr();
+                let access = AccessType::from_bits_truncate(self.user_context.errno);
+                let before = usage::read_count();
+                let Some(resident) = run.resolve(addr, access) else {
+                    return cycles;
+                };
+                usage::record_fault(before, resident);
+                cycles = cycles.saturating_add(self.switch());
+            }
+        }
+        cycles
     }
 
     pub fn get_trapno(&self) -> usize {
@@ -721,11 +802,24 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
 
     let thread_future = async move {
         let mut running_cpu = cpu_id();
-        while !thread.parent.lock().exited() {
+        loop {
+            let fast = {
+                let process = thread.parent.lock();
+                if process.exited() {
+                    break;
+                }
+                crate::syscall::FastSyscalls::new(&process)
+            };
             let mut ctx = thread.take();
-            // Perform a context switch.
-            let user_cycles = ctx.switch();
+            // Leave the active set before blocking on the process lock
+            // or dispatching a slow syscall. Always acknowledge hardware IRQs,
+            // even when an exec or group exit retired us during the trap.
+            let user_cycles = thread.execution.user(|| ctx.run_user(&thread, fast));
             thread.parent.lock().cpu.charge_user(user_cycles);
+            if thread.retired.load(Ordering::Acquire) {
+                crate::arch::interrupt::dispatcher::finish_interrupt(ctx.get_trapno());
+                break;
+            }
 
             // syscall / trap: anyway, a context switch happens here.
             if !trap_dispatcher_user(&thread, &mut ctx, &mut should_yield, &mut exited).await {
@@ -754,6 +848,9 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
                 break;
             }
             if should_yield || thread.cpu.load(Ordering::Acquire) != running_cpu {
+                if should_yield {
+                    thread.parent.lock().cpu.preempt();
+                }
                 should_yield = false;
                 // Suspend execution until is ready.
                 ktrace!("spawn(): thread {:#x} yields the CPU.", thread.id());

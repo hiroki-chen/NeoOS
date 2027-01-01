@@ -355,6 +355,7 @@ pub fn force_fault(thread: &Thread, signal: Signal) {
         process.actions[signo] = SigAction::default();
     }
     const SI_KERNEL: i32 = 128;
+    process.execution.invalidate_syscalls();
     process
         .sig_queue
         .push_front((SigInfo::new(signo as i32, SI_KERNEL), thread.id() as i64));
@@ -397,6 +398,7 @@ pub fn send_signal_locked(process: &mut Process, dest: i64, info: SigInfo) {
             old.signo == info.signo && *tid == dest && old.code != SI_TIMER && info.code != SI_TIMER
         });
     if queue {
+        process.execution.invalidate_syscalls();
         if signo == Signal::SIGKILL as usize {
             process.sig_queue.push_front((info, dest));
         } else {
@@ -448,7 +450,7 @@ pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
             return false;
         }
         drop(process);
-        crate::process::exit_process(&thread.parent, info.signo);
+        crate::process::exit_process(thread, info.signo);
         return true;
     }
     if action.sa_flags.contains(SignalActionFlags::RESETHAND) {
@@ -456,7 +458,7 @@ pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
     }
     if install_handler(thread, ctx, action, info).is_none() {
         drop(process);
-        crate::process::exit_process(&thread.parent, Signal::SIGSEGV as i32);
+        crate::process::exit_process(thread, Signal::SIGSEGV as i32);
         return true;
     }
     false

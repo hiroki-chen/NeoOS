@@ -5,8 +5,7 @@ use crate::process::{
     Process,
 };
 use crate::{
-    arch::interrupt::timer::tick_microsecond, process::scheduler::wait_for_interrupt,
-    sys::FcntlCommand,
+    arch::interrupt::timer::monotonic, process::scheduler::wait_for_interrupt, sys::FcntlCommand,
 };
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use bitflags::bitflags;
@@ -86,7 +85,9 @@ impl Oflags {
 
 fn deadline(timeout: u64) -> Option<Duration> {
     let ms = timeout as i32;
-    (ms >= 0).then(|| tick_microsecond() + Duration::from_millis(ms as u64))
+    // A timeout measured from the previous scheduler tick can expire
+    // almost 10 ms early relative to the caller's CLOCK_MONOTONIC.
+    (ms >= 0).then(|| monotonic() + Duration::from_millis(ms as u64))
 }
 
 pub(crate) fn readiness(process: &crate::process::Process, file: &FileObject, events: u16) -> u16 {
@@ -651,7 +652,7 @@ pub async fn sys_poll(
             };
             ready += usize::from(fd.revents != 0);
         }
-        if ready > 0 || until.is_some_and(|end| tick_microsecond() >= end) {
+        if ready > 0 || until.is_some_and(|end| monotonic() >= end) {
             if count > 0 {
                 let output = thread.vm().lock().get_mut_slice::<Pollfd>(addr, count)?;
                 for (out, fd) in output.iter_mut().zip(fds) {
@@ -1670,7 +1671,7 @@ pub async fn sys_epoll_pwait(
             output.clone_from_slice(&result);
             return Ok(result.len());
         }
-        if until.is_some_and(|end| tick_microsecond() >= end) {
+        if until.is_some_and(|end| monotonic() >= end) {
             return Ok(0);
         }
         wait_for_interrupt().await;

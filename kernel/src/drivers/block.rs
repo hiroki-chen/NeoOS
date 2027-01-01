@@ -33,7 +33,16 @@ use super::{
 pub(crate) static STATUS_POLLS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+#[derive(Clone, Copy, Default)]
+pub struct DiskStats {
+    pub reads: u64,
+    pub read_sectors: u64,
+    pub writes: u64,
+    pub written_sectors: u64,
+}
+
 pub trait BlockDriver: Driver {
+    fn statistics(&self) -> DiskStats;
     fn sectors(&self) -> usize;
     fn transfer_size(&self) -> usize;
     fn flush(&self) -> bool;
@@ -87,6 +96,7 @@ impl Provider for AhciProvider {
 
 pub struct AhciDriver {
     inner: Mutex<AHCI<AhciProvider>>,
+    stats: Mutex<DiskStats>,
 }
 
 impl Driver for AhciDriver {
@@ -104,6 +114,9 @@ impl Driver for AhciDriver {
 }
 
 impl BlockDriver for AhciDriver {
+    fn statistics(&self) -> DiskStats {
+        *self.stats.lock()
+    }
     fn transfer_size(&self) -> usize {
         self.inner.lock().transfer_size()
     }
@@ -115,11 +128,24 @@ impl BlockDriver for AhciDriver {
     }
     fn read_block(&self, bid: usize, buf: &mut [u8]) -> bool {
         let bytes = self.inner.lock().read_block(bid, buf);
+        if bytes != 0 {
+            crate::process::usage::disk_read(bytes);
+            let mut stats = self.stats.lock();
+            stats.reads += 1;
+            stats.read_sectors += (bytes / BLOCK_SIZE) as u64;
+        }
         bytes != 0
     }
 
     fn write_block_with(&self, bid: usize, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> bool {
-        self.inner.lock().write_block_with(bid, len, fill)
+        if !self.inner.lock().write_block_with(bid, len, fill) {
+            return false;
+        }
+        crate::process::usage::disk_write(len);
+        let mut stats = self.stats.lock();
+        stats.writes += 1;
+        stats.written_sectors += (len / BLOCK_SIZE) as u64;
+        true
     }
 }
 
@@ -133,6 +159,7 @@ pub fn init_ahci(header: usize, size: usize) -> KResult<Arc<AhciDriver>> {
         Some(ahci) => {
             let ahci = Arc::new(AhciDriver {
                 inner: Mutex::new(ahci),
+                stats: Mutex::new(DiskStats::default()),
             });
             DRIVERS.write().push(ahci.clone());
             BLOCK_DRIVERS.write().push(ahci.clone());

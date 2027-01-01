@@ -7,11 +7,13 @@
 
 mod areas;
 pub mod callback;
+pub(crate) mod fault;
 pub(crate) mod writeback;
 
 use alloc::{
     borrow::Cow,
     boxed::Box,
+    collections::BTreeMap,
     string::{String, ToString},
     sync::Arc,
 };
@@ -110,23 +112,43 @@ impl Future for FutureWithPageTable {
         self: Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Self::Output> {
-        let cpu = cpu_id();
-        let previous = x86_64::registers::control::Cr3::read()
-            .0
-            .start_address()
-            .as_u64();
-        let cr3 = self.thread.vm().lock().page_table().cr3();
-        let old = unsafe { CURRENT_THREAD_PER_CPU[cpu].replace(self.thread.clone()) };
-        set_page_table(cr3);
-        let mut task = self.future.lock();
-        self.thread.parent.lock().cpu.resume(cpu);
-        let result = task.as_mut().poll(cx);
-        self.thread.parent.lock().cpu.pause();
-        // Release the active image before requeueing a detached vfork
-        // child on another CPU, or dropping the last owner of an exited VM.
-        set_page_table(previous);
-        unsafe { CURRENT_THREAD_PER_CPU[cpu] = old };
-        result
+        self.thread.execution.poll(|| {
+            if self
+                .thread
+                .retired
+                .load(core::sync::atomic::Ordering::Acquire)
+            {
+                return core::task::Poll::Ready(());
+            }
+            let cpu = cpu_id();
+            let previous = x86_64::registers::control::Cr3::read()
+                .0
+                .start_address()
+                .as_u64();
+            let (cr3, resident) = {
+                let space = self.thread.vm();
+                let mut vm = space.lock();
+                let table = vm.page_table();
+                (table.cr3(), table.resident + vm.inherited.len())
+            };
+            let old = unsafe { CURRENT_THREAD_PER_CPU[cpu].replace(self.thread.clone()) };
+            set_page_table(cr3);
+            let mut task = self.future.lock();
+            self.thread.parent.lock().cpu.resume(cpu, resident);
+            let result = task.as_mut().poll(cx);
+            {
+                let mut process = self.thread.parent.lock();
+                if result.is_pending() {
+                    process.cpu.suspend();
+                }
+                process.cpu.pause();
+            }
+            // Release the active image before requeueing a detached vfork
+            // child on another CPU, or dropping the last owner of an exited VM.
+            set_page_table(previous);
+            unsafe { CURRENT_THREAD_PER_CPU[cpu] = old };
+            result
+        })
     }
 }
 
@@ -255,10 +277,33 @@ impl Arena {
             shared.unmap(page_table, range);
             return;
         }
-        for addr in range.step_by(PAGE_SIZE) {
-            self.backing
-                .callback()
-                .unmap(page_table, x86_64::VirtAddr::new(addr));
+        self.for_each_leaf(page_table, range, |table, addr| {
+            self.backing.callback().unmap(table, addr)
+        });
+    }
+
+    // The caller handles shared-anonymous ownership separately. Keep
+    // eager mappings on their checked path, including system pages.
+    fn for_each_leaf(
+        &self,
+        table: &mut dyn PageTableBehaviors,
+        mut range: Range<u64>,
+        mut visit: impl FnMut(&mut dyn PageTableBehaviors, x86_64::VirtAddr),
+    ) {
+        let sparse = self.backing.callback().sparse();
+        while !range.is_empty() {
+            let span = if sparse {
+                let Some(span) = table.next_leaf_span(range.clone()) else {
+                    break;
+                };
+                span
+            } else {
+                range.clone()
+            };
+            range.start = span.end;
+            for addr in span.step_by(PAGE_SIZE) {
+                visit(table, x86_64::VirtAddr::new(addr));
+            }
         }
     }
 }
@@ -270,6 +315,8 @@ where
     P: PageTableBehaviors + PageTableMoreBehaviors,
 {
     arena: Areas,
+    // Private pages held without a live translation until first access.
+    inherited: BTreeMap<u64, Arc<fault::Frame>>,
     page_table: P,
     /// The heap ending point.
     heap_end: Option<u64>,
@@ -291,6 +338,7 @@ where
     pub fn new(empty_page_table: bool) -> Self {
         Self {
             arena: Areas::default(),
+            inherited: BTreeMap::new(),
             page_table: if empty_page_table {
                 P::empty()
             } else {
@@ -300,8 +348,14 @@ where
         }
     }
 
-    pub fn usage(&mut self) -> MemoryUsage {
-        let mut usage = MemoryUsage::default();
+    pub fn usage(&self) -> MemoryUsage {
+        // Reading /proc should scale with VMAs, even for large sparse files.
+        let (resident, file_resident) = self.page_table.resident_counts();
+        let mut usage = MemoryUsage {
+            resident: (resident + self.inherited.len()) as u64,
+            file_resident: file_resident as u64,
+            ..Default::default()
+        };
         for arena in self.arena.iter().filter(|a| a.ty != ArenaType::Reserved) {
             let start = page_frame_number(arena.range.start);
             let end = arena.range.end.next_multiple_of(PAGE_SIZE as u64);
@@ -313,18 +367,6 @@ where
                 usage.text += pages;
             } else if arena.flags.writable {
                 usage.data += pages;
-            }
-            let file_backed = arena.backing.callback().file_backed();
-            // Inspect present bits without touching demand-paged user data.
-            for addr in (start..end).step_by(PAGE_SIZE) {
-                if self
-                    .page_table
-                    .get_entry(x86_64::VirtAddr::new(addr))
-                    .is_ok_and(|e| e.present())
-                {
-                    usage.resident += 1;
-                    usage.file_resident += u64::from(file_backed);
-                }
             }
         }
         usage
@@ -357,11 +399,11 @@ where
         Ok(content)
     }
 
-    /// The address 0x0 - entry_point should be reserved and not touched.
-    /// To prevent this region from reading/writing, we insert a dummy arena into that address and change permission
-    /// to non-read + non-write + non-execute. Any attempt to access this region would cause error.
+    /// Reserve the low gap, leaving the mmap region free when the first
+    /// executable is a standalone loader placed just below the stack.
     pub fn set_reserved(&mut self) {
-        let end = self.arena.iter().next().unwrap().range.start;
+        let first = self.arena.iter().next().unwrap().range.start;
+        let end = first.min(self.get_limit());
         if end == 0 {
             return;
         }
@@ -422,6 +464,35 @@ where
             .map_or(base, |arena| base.max(arena.range.end))
     }
 
+    /// A non-fixed address is a hint. musl relies on a free hint being
+    /// honored when it maps an ET_EXEC main program at its link address.
+    pub fn mmap_address(&self, hint: u64, len: u64) -> KResult<u64> {
+        let available = |addr| {
+            crate::memory::check_within_user(addr, len as usize) && self.is_free(addr, len as usize)
+        };
+        let hint = page_frame_number(hint);
+        if available(hint) {
+            return Ok(hint);
+        }
+        let end = self.cur_heap_end().next_multiple_of(PAGE_SIZE as u64);
+        if available(end) {
+            return Ok(end);
+        }
+
+        // A high hint can leave the last mapping adjacent to the stack
+        // even though the lower part of the address space is still free.
+        let mut start = self.heap_end.ok_or(Errno::ENOMEM)?;
+        for area in self.arena.overlapping(start..crate::arch::USER_MEM_TOP) {
+            if area.range.start.saturating_sub(start) >= len {
+                return Ok(start);
+            }
+            start = area.range.end;
+        }
+        crate::memory::check_within_user(start, len as usize)
+            .then_some(start)
+            .ok_or(Errno::ENOMEM)
+    }
+
     /// Validate the entire request before changing any permissions. The
     /// dynamic linker may protect just the RELRO pages of a larger segment.
     pub fn protect(&mut self, range: Range<u64>, flags: ArenaFlags) -> KResult<()> {
@@ -453,6 +524,11 @@ where
             return Ok(());
         }
 
+        #[cfg(feature = "apfs")]
+        if flags.writable {
+            self.page_table.privatize(range.clone())?;
+        }
+
         for area in self.arena.overlapping(range.clone()) {
             if area.flags == flags {
                 continue;
@@ -480,6 +556,9 @@ where
 
     pub fn remove_addr(&mut self, addr: u64, len: usize) -> KResult<()> {
         let end = addr.checked_add(len as u64).ok_or(Errno::EINVAL)?;
+        self.inherited
+            .extract_if(addr..end, |_, _| true)
+            .for_each(drop);
         self.arena.remove(addr..end, |area, span| {
             area.unmap_range(&mut self.page_table, span)
         });
@@ -516,6 +595,9 @@ where
             if advice == MADV_FREE && (shared || callback.file_backed()) {
                 return Err(Errno::EINVAL);
             }
+            self.inherited
+                .extract_if(start..end, |_, _| true)
+                .for_each(drop);
             for addr in (start..end).step_by(PAGE_SIZE) {
                 let page = x86_64::VirtAddr::new(addr);
                 let table = &mut self.page_table;
@@ -528,7 +610,7 @@ where
                         }
                     }
                     Backing::Anonymous(_) => callback.unmap(table, page),
-                    Backing::File(file) => file.discard_page(table, page)?,
+                    Backing::File(file) => file.discard_page(table, page),
                     // The initial stack argument pages are eagerly mapped.
                     Backing::System(_) => table.get_page_slice_mut(page)?.fill(0),
                     Backing::Reserved(_) => unreachable!(),
@@ -609,40 +691,21 @@ where
         self.page_table.with(f)
     }
 
-    pub fn do_handle_page_fault(&mut self, addr: u64, access_type: AccessType) -> bool {
-        match self.arena.find(addr) {
-            Some(arena) => {
-                // Dispatch.
-                arena.backing.callback().do_handle_page_fault(
-                    &mut self.page_table,
-                    addr,
-                    access_type,
-                    &arena.flags,
-                )
-            }
-            None => {
-                kerror!("cannot find arena for this address @ {:#x}.", addr);
-                false
-            }
-        }
-    }
-
     pub fn clear(&mut self) {
         for arena in self.arena.iter() {
             kdebug!("clear(): dropping arena {:#x?}", arena.range);
             arena.unmap_range(&mut self.page_table, arena.range.clone());
         }
 
+        self.inherited.clear();
         self.arena.clear();
     }
 
+    /// Fork an address space. The caller must quiesce user access before
+    /// we detach private pages, including on CPUs running sibling threads.
     pub fn clone(&mut self) -> Self {
         let mut new_page_table = P::new();
-        let MemoryManager {
-            ref mut page_table,
-            ref arena,
-            ..
-        } = self;
+        let page_table = &mut self.page_table;
 
         for item in self.arena.iter() {
             if item.ty == ArenaType::Reserved {
@@ -655,21 +718,36 @@ where
                 shared.fork(item.range.clone());
                 continue;
             }
-            let page_start = page!(item.range.start);
-            let page_end = page!(item.range.end.saturating_sub(1));
-
-            for page in Page::range_inclusive(page_start, page_end) {
-                item.backing.callback().clone_and_map(
-                    &mut new_page_table,
-                    page_table,
-                    page.start_address(),
-                    &item.flags,
-                )
+            // The parent has quiesced every CPU that could access this VM.
+            // Move private frames out of the page table so neither address
+            // space can write the other's data, even on first read.
+            if matches!(item.backing, Backing::Anonymous(_)) {
+                item.for_each_leaf(page_table, item.range.clone(), |src, addr| {
+                    let Ok(entry) = src.get_entry(addr) else {
+                        return;
+                    };
+                    if !entry.present() {
+                        return;
+                    }
+                    let frame = entry.target();
+                    src.unmap(addr);
+                    let old = self
+                        .inherited
+                        .insert(addr.as_u64(), Arc::new(fault::Frame(frame)));
+                    debug_assert!(old.is_none());
+                });
+                continue;
             }
+            item.for_each_leaf(page_table, item.range.clone(), |src, addr| {
+                item.backing
+                    .callback()
+                    .clone_and_map(&mut new_page_table, src, addr, &item.flags)
+            });
         }
 
         Self {
             arena: self.arena.clone(),
+            inherited: self.inherited.clone(),
             page_table: new_page_table,
             heap_end: self.heap_end.clone(),
         }

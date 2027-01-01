@@ -7,7 +7,7 @@ use crate::{
     mm::MemoryManager,
     process::event::Event,
     signal::{send_signal, SigAction, SigInfo, Signal, SignalActionFlags},
-    sync::{futex::Futexes, mutex::SpinLockNoInterrupt as Mutex},
+    sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 use alloc::{
     borrow::Cow,
@@ -27,6 +27,7 @@ use self::thread::THREAD_TABLE;
 pub mod alarm;
 pub mod credentials;
 pub mod event;
+pub(crate) mod execution;
 mod init;
 pub mod posix_timer;
 pub(crate) use init::Embedded;
@@ -75,12 +76,14 @@ impl Future for Yield {
 pub struct Process {
     /// The process id.
     pub process_id: u64,
+    pub(crate) execution: Arc<execution::Execution>,
     /// Process group id.
     pub process_group_id: u64,
     pub session: Arc<crate::fs::devfs::tty::Session>,
     pub detached: bool,
     pub execed: bool,
     pub cpu: usage::Accounting,
+    pub(crate) workers: scheduler::WorkerCpus,
     pub real_timer: Option<alarm::Timer>,
     pub timers: posix_timer::Timers,
     pub creds: credentials::Credentials,
@@ -113,7 +116,6 @@ pub struct Process {
     pub job_status: Option<i32>,
     /// Events like exiting
     pub event_bus: Arc<Mutex<EventBus>>,
-    pub futexes: Futexes,
     /// Avoid deadlock, put pid out
     /// can be self-referenced.
     pub parent: (u64, Weak<Mutex<Process>>),
@@ -168,6 +170,7 @@ impl Process {
     }
 
     pub fn stop(&mut self, signo: i32) {
+        self.execution.invalidate_syscalls();
         self.stopped = true;
         self.job_status = Some((signo << 8) | 0x7f);
         self.notify_parent(5, signo); // CLD_STOPPED
@@ -421,7 +424,19 @@ fn adopt_children(process: &Arc<Mutex<Process>>) {
     }
 }
 
-pub fn exit_process(process: &Arc<Mutex<Process>>, status: i32) {
+pub fn exit_process(thread: &thread::Thread, status: i32) {
+    thread.execution.quiesce();
+    let process = &thread.parent;
+    let peers = {
+        let p = process.lock();
+        let table = THREAD_TABLE.read();
+        p.threads
+            .iter()
+            .filter(|&&tid| tid != thread.id())
+            .filter_map(|tid| table.get(tid).cloned())
+            .collect()
+    };
+    thread.cancel_peers(peers);
     adopt_children(process);
     let mut p = process.lock();
     alarm::cancel(&mut p);

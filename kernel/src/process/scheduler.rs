@@ -38,6 +38,37 @@ type RRTask = (Task, TaskInfo);
 static RUNNABLE: AtomicU64 = AtomicU64::new(0);
 static IDLE: [AtomicBool; MAX_CPU_NUM] = [const { AtomicBool::new(false) }; MAX_CPU_NUM];
 
+fn try_claim(cpu: usize) -> bool {
+    let idle = &IDLE[cpu];
+    idle.load(Ordering::Relaxed) && idle.swap(false, Ordering::AcqRel)
+}
+
+/// Prefer CPUs that ran a previous batch of this process's workers.
+/// Only exiting threads contribute hints. A blocked worker may wake
+/// again and needs a separate CPU from its newly created peers.
+#[derive(Default)]
+pub(crate) struct WorkerCpus([u64; MAX_CPU_NUM.div_ceil(64)]);
+
+impl WorkerCpus {
+    pub(crate) fn release(&mut self) {
+        let cpu = cpu_id();
+        self.0[cpu / 64] |= 1 << (cpu % 64);
+    }
+
+    pub(super) fn claim(&mut self) -> usize {
+        for (i, word) in self.0.iter_mut().enumerate() {
+            while *word != 0 {
+                let cpu = i * 64 + word.trailing_zeros() as usize;
+                *word &= *word - 1;
+                if try_claim(cpu) {
+                    return cpu;
+                }
+            }
+        }
+        claim_idle_cpu().unwrap_or_else(cpu_id)
+    }
+}
+
 /// Spread independent tasks over idle processors. A short-lived worker
 /// can go back to sleep before its next sibling is forked. Start scanning
 /// after the last claim so that worker's CPU doesn't collect every sibling.
@@ -49,10 +80,7 @@ pub fn claim_idle_cpu() -> Option<usize> {
     }
     // NEXT is only a hint. The atomic swap arbitrates competing claims.
     let start = NEXT.load(Ordering::Relaxed);
-    let cpu = (start..count).chain(0..start).find(|&cpu| {
-        let idle = &IDLE[cpu];
-        idle.load(Ordering::Relaxed) && idle.swap(false, Ordering::AcqRel)
-    })?;
+    let cpu = (start..count).chain(0..start).find(|&cpu| try_claim(cpu))?;
     NEXT.store((cpu + 1) % count, Ordering::Relaxed);
     Some(cpu)
 }
@@ -109,11 +137,10 @@ pub struct Task {
 }
 
 impl Task {
-    /// A sibling on this same CPU is suspended between polls. Drop its
-    /// syscall now, even if an event source still owns a copy of its waker.
-    /// Let the normal queue path retire the empty task and balance RUNNABLE.
-    pub(super) fn cancel_local(&self) {
-        assert_eq!(self.cpu.load(Ordering::Acquire), cpu_id());
+    /// The thread is retired and cannot resume in userspace. The future
+    /// lock joins a poll still finishing on a remote CPU. Release it
+    /// before dropping pending syscalls, which may take process locks.
+    pub(super) fn cancel(&self) {
         let old = core::mem::replace(&mut *self.future.lock(), Box::pin(core::future::ready(())));
         drop(old);
         self.set_waiting();

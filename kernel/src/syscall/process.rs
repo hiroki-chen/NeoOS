@@ -108,31 +108,216 @@ pub async fn sys_clone(
     Ok(tid as usize)
 }
 
-pub async fn sys_futex(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
-    const FUTEX_PRIVATE_FLAG: u32 = 128;
-    const FUTEX_WAIT: u32 = 0;
-    const FUTEX_WAKE: u32 = 1;
-    let [addr, op, value, timeout, _, _] = args;
+const FUTEX_PRIVATE_FLAG: u32 = 128;
+const FUTEX_WAIT: u32 = 0;
+const FUTEX_WAKE: u32 = 1;
+const FUTEX_REQUEUE: u32 = 3;
+const FUTEX_CMP_REQUEUE: u32 = 4;
+const FUTEX_CLOCK_REALTIME: u32 = 256;
+const FUTEX_WAIT_BITSET: u32 = 9;
+const FUTEX_WAKE_BITSET: u32 = 10;
+
+// The fast and blocking paths must agree on flags and the effective mask.
+fn futex_op(op: u32, bits: u32) -> KResult<(u32, u32)> {
+    let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    if op & FUTEX_CLOCK_REALTIME != 0 && cmd != FUTEX_WAIT_BITSET {
+        return Err(Errno::ENOSYS);
+    }
+    let mask = match cmd {
+        FUTEX_WAIT | FUTEX_WAKE => u32::MAX,
+        FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET if bits != 0 => bits,
+        FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET => return Err(Errno::EINVAL),
+        _ => return Err(Errno::ENOSYS),
+    };
+    Ok((cmd, mask))
+}
+
+/// Local to one continuous interval in Execution::user. Leaving the
+/// active set discards the validated word before a mapping can change.
+#[derive(Default)]
+pub(crate) struct FastSyscalls<'a> {
+    epoch: u64,
+    pid: u64,
+    word: Option<&'a core::sync::atomic::AtomicU32>,
+    clock: Option<Ptr<crate::sys::Timespec>>,
+}
+
+impl<'a> FastSyscalls<'a> {
+    /// Take the signal snapshot under the process lock already held at
+    /// user entry. All later calls in this run need only an epoch check.
+    pub(crate) fn new(process: &crate::process::Process) -> Self {
+        Self {
+            epoch: process.execution.syscall_epoch(),
+            pid: if process.stopped || !process.sig_queue.is_empty() {
+                0
+            } else {
+                process.process_id
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Do not block or change the syscall arguments on a miss. Signals,
+    /// stopped processes and waits that must sleep require normal dispatch.
+    pub(crate) fn try_call(
+        &mut self,
+        thread: &'a Thread,
+        ctx: &Context,
+        last_wait_woken: bool,
+    ) -> Option<u64> {
+        use core::sync::atomic::Ordering;
+
+        super::syscall_hook();
+        if self.pid == 0 || self.epoch != thread.execution.syscall_epoch() {
+            return None;
+        }
+        let [addr, op, value, timeout, _, bits] = ctx.get_syscall_params();
+        match ctx.get_syscall_number() {
+            super::SYS_GETPID => Some(self.pid),
+            super::SYS_GETTID => Some(thread.id()),
+            // The three high-resolution monotonic clocks share one source.
+            super::SYS_CLOCK_GETTIME if matches!(addr, 1 | 4 | 7) => {
+                // The output might alias a previously validated futex.
+                self.word = None;
+                super::others::try_monotonic(thread, op, &mut self.clock)
+            }
+            super::SYS_FUTEX
+                if addr.is_multiple_of(4) && crate::memory::check_within_user(addr, 4) =>
+            {
+                let (cmd, mask) = futex_op(op as u32, bits as u32).ok()?;
+                if matches!(cmd, FUTEX_WAKE | FUTEX_WAKE_BITSET) {
+                    return Some(thread.execution.futexes.wake_mask(
+                        addr,
+                        value as u32 as usize,
+                        mask,
+                    ) as u64);
+                }
+                // Validate even a stale wait's timeout in the full syscall.
+                if timeout != 0 {
+                    return None;
+                }
+                let word = match self.word {
+                    Some(word) if word.as_ptr() as u64 == addr => word,
+                    _ => {
+                        let word = crate::sync::futex::resident_word(
+                            thread,
+                            addr,
+                            cmd == FUTEX_WAIT && last_wait_woken,
+                        )?;
+                        self.word = Some(word);
+                        word
+                    }
+                };
+                let stale = || word.load(Ordering::SeqCst) != value as u32;
+                if stale() {
+                    return Some(-(Errno::EAGAIN as i64) as u64);
+                }
+                // A busy process can have many callers retrying a rapidly
+                // changing lock word. Leave those on the FIFO path unless
+                // the thread's last slow WAIT actually received a wake.
+                let idle = thread.execution.turn_idle();
+                if !idle && (cmd != FUTEX_WAIT || !last_wait_woken) {
+                    return None;
+                }
+                // When other threads are queued, give a short lock
+                // handoff more time and rejoin the FIFO on a change.
+                // An immediate retry here can starve the lock holder.
+                let spins = if idle { 12 } else { 24 };
+                for _ in 0..spins {
+                    core::hint::spin_loop();
+                    if stale() {
+                        return idle.then_some(-(Errno::EAGAIN as i64) as u64);
+                    }
+                }
+                if cmd == FUTEX_WAIT
+                    && thread.execution.futexes.try_handoff(
+                        word,
+                        value as u32,
+                        thread.id(),
+                        last_wait_woken,
+                    )
+                {
+                    return Some(0);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+pub async fn sys_futex(
+    thread: &Thread,
+    ctx: &mut ThreadContext,
+    args: [u64; SYSCALL_REGS_NUM],
+) -> KResult<usize> {
+    use crate::arch::interrupt::timer::monotonic;
+    let [addr, op, value, timeout, addr2, bits] = args;
+    let operation = op as u32 & !FUTEX_PRIVATE_FLAG;
+    if matches!(operation, FUTEX_REQUEUE | FUTEX_CMP_REQUEUE) {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        // The fourth argument is a count for these operations.
+        let (wake, moves) = (value as i32, timeout as i32);
+        if wake < 0 || moves < 0 || !addr.is_multiple_of(4) || !addr2.is_multiple_of(4) {
+            return Err(Errno::EINVAL);
+        }
+        if !crate::memory::check_within_user(addr, 4) || !crate::memory::check_within_user(addr2, 4)
+        {
+            return Err(Errno::EFAULT);
+        }
+        let compare = if operation == FUTEX_CMP_REQUEUE {
+            // Fault in the word before taking either queue lock. The kernel
+            // turn pins the mapping through the second, atomic comparison.
+            let word = &thread.vm().lock().get_slice::<AtomicU32>(addr, 1)?[0];
+            if word.load(Ordering::SeqCst) != bits as u32 {
+                return Err(Errno::EAGAIN);
+            }
+            Some((word, bits as u32))
+        } else {
+            None
+        };
+        return thread.execution.futexes.requeue(
+            addr,
+            addr2,
+            wake as usize,
+            moves as usize,
+            compare,
+        );
+    }
+    let (cmd, mask) = futex_op(op as u32, bits as u32)?;
     if !addr.is_multiple_of(4) {
         return Err(Errno::EINVAL);
     }
-    match op as u32 & !FUTEX_PRIVATE_FLAG {
-        FUTEX_WAIT => {
-            let deadline = super::select::timeout(thread, timeout, true)?;
-            crate::sync::futex::wait(thread, addr, value as u32, deadline).await
+    if matches!(cmd, FUTEX_WAKE | FUTEX_WAKE_BITSET) {
+        if !crate::memory::check_within_user(addr, 4) {
+            return Err(Errno::EFAULT);
         }
-        FUTEX_WAKE => {
-            if !crate::memory::check_within_user(addr, 4) {
-                return Err(Errno::EFAULT);
-            }
-            Ok(thread
-                .parent
-                .lock()
-                .futexes
-                .wake(addr, value as u32 as usize))
-        }
-        _ => Err(Errno::ENOSYS),
+        return Ok(thread
+            .execution
+            .futexes
+            .wake_mask(addr, value as u32 as usize, mask));
     }
+    // WAIT uses a relative interval. WAIT_BITSET supplies an absolute
+    // deadline in the same clock domain as clock_gettime.
+    let deadline = match super::select::read_timeout(thread, timeout, true)? {
+        None => None,
+        Some(d) if cmd == FUTEX_WAIT => Some(monotonic().saturating_add(d)),
+        Some(d) if op as u32 & FUTEX_CLOCK_REALTIME != 0 => {
+            let now = crate::time::realtime()?;
+            Some(monotonic().saturating_add(d.saturating_sub(now)))
+        }
+        Some(d) => Some(d),
+    };
+    // Clear the hint before suspension so cancellation leaves it clear.
+    let ordinary = cmd == FUTEX_WAIT && timeout == 0;
+    if ordinary {
+        ctx.last_wait_woken = false;
+    }
+    let result = crate::sync::futex::wait(thread, addr, value as u32, mask, deadline).await;
+    if ordinary {
+        ctx.last_wait_woken = result.is_ok();
+    }
+    result
 }
 
 /// Waits for process to change state. On success, returns the process ID of the child whose state has changed.
@@ -264,6 +449,7 @@ pub fn sys_exit(
     let mut proc = thread.parent.lock();
     let last = proc.threads.len() == 1;
     if !last {
+        proc.workers.release();
         proc.threads.retain(|&t| t != thread.id());
         proc.sig_queue
             .retain(|&(_, dest)| dest != thread.id() as i64);
@@ -272,13 +458,13 @@ pub fn sys_exit(
 
     drop(proc);
     if last {
-        exit_process(&thread.parent, i32::from(error_code as u8) << 8);
+        exit_process(thread, i32::from(error_code as u8) << 8);
     } else {
         // Only peers sharing this address space can be waiting for the TID.
         // The store may fault in a page, so do not hold the VM or process lock.
         let addr = thread.inner.lock().clear_child_tid;
         if addr != 0 && super::write_user_record(thread, addr, 0u32).is_ok() {
-            thread.parent.lock().futexes.wake(addr, 1);
+            thread.execution.futexes.wake(addr, 1);
         }
     }
 
@@ -293,7 +479,7 @@ pub fn sys_exit_group(
 ) -> KResult<usize> {
     let error_code = syscall_registers[0];
 
-    exit_process(&thread.parent, i32::from(error_code as u8) << 8);
+    exit_process(thread, i32::from(error_code as u8) << 8);
 
     Ok(0)
 }
@@ -514,7 +700,8 @@ pub fn sys_execve(
     }
     let mut envp = Ptr::new(envp).read_c_string_array(&mut remaining, MAX_ARG_STRLEN)?;
 
-    // Read the file from the disk.
+    // Stop users before acquiring locks needed by a concurrent fault.
+    thread.execution.quiesce();
     let mut proc = thread.parent.lock();
     // musl implements fexecve through procfs. Execute the original open
     // inode even if another file has since replaced it at the same path.
@@ -640,9 +827,7 @@ pub fn sys_execve(
     proc.event_bus.lock().set(Event::PROCESS_EXEC);
     drop(vm);
     drop(proc);
-    for peer in peers {
-        peer.cancel_for_exec();
-    }
+    thread.cancel_peers(peers);
 
     // Drop the old TLS bases and register contents, including the envp
     // pointer in RDX where the startup ABI expects a finalizer or NULL.

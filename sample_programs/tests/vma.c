@@ -71,7 +71,13 @@ int main(void) {
     CHECK(munmap(p + 2 * P, P) == 0);
     CHECK(mapping(p, 2, "rw-p", 0) && mapping(p + 3 * P, 2, "rw-p", 0));
     CHECK(mprotect(p, 5 * P, RW) == -1 && errno == ENOMEM);
-    CHECK(mmap(p + 2 * P, P, RW, ANON | MAP_FIXED, -1, 0) == p + 2 * P);
+    // A free hint can fill the hole. A collision must preserve the old page.
+    CHECK(mmap(p + 2 * P + 1, P, RW, ANON, -1, 0) == p + 2 * P);
+    unsigned char *other = mmap(p, P, RW, ANON, -1, 0);
+    CHECK(other != MAP_FAILED && other != p && p[0] == 7);
+    CHECK(munmap(other, P) == 0);
+    CHECK(mmap(p, P, RW, ANON | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED && errno == EEXIST);
+    CHECK(mmap(p, P, RW, MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED && errno == EBADF);
     CHECK(mapping(p, 5, "rw-p", 0) && p[0] == 7 && p[4 * P] == 9);
 
     char path[] = "vma-XXXXXX";
@@ -82,6 +88,11 @@ int main(void) {
     for (int i = 0; i < 5; ++i)
         CHECK(pwrite(fd, "abcde" + i, 1, (i + 1) * P) == 1);
     CHECK(fill(p, fd) == 0);
+    CHECK(munmap(p + 2 * P, P) == 0);
+    CHECK(mmap(p + 2 * P, P, RW, MAP_PRIVATE, fd, P) == p + 2 * P);
+    CHECK(p[2 * P] == 'a');
+    p[2 * P] = 'z';
+    CHECK(p[0] == 'a');
     CHECK(mmap(p + 2 * P, P, RW, MAP_PRIVATE | MAP_FIXED, fd, P) == p + 2 * P);
     CHECK(mapping(p + 2 * P, 1, "rw-p", P) && p[2 * P] == 'a');
     CHECK(mapping(p + 3 * P, 2, "rw-p", 4 * P));

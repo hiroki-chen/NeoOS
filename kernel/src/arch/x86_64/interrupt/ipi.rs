@@ -8,14 +8,12 @@
 //! * Notify a processor of work that cannot be done on all processors due to, e.g.,
 //! * asymmetric access to I/O channels[1] special features on some processors
 
-use alloc::{boxed::Box, sync::Arc};
-use core::sync::atomic::{AtomicUsize, Ordering};
 use num_enum::TryFromPrimitive;
 
 use crate::arch::{
     acpi::AP_STARTUP,
     apic::{ApicType, LOCAL_APIC},
-    cpu::{cpu_id, CPUS, CPU_NUM},
+    cpu::{cpu_id, CPUS},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, TryFromPrimitive)]
@@ -102,69 +100,14 @@ pub fn wake_cpu(target: usize) {
     }
 }
 
-/// This function sends the callback `cb` to `target` if `target` is not [`None`]; otherwise, all cores will receive an
-/// IPI. Also, `sync` denotes whether we should wait all cores to finish their IPI jobs. If so, we give a hint
-/// [`core::hint::spin_loop`] to the invoker and put it to wait state.
-///
-/// # Note
-///
-/// The function/closure must implement [`core::marker::Send`] and [`core::marker::Sync`] so that is can be safely shared
-/// across different threads. Rust automatically implements these two traits for closures. One should also note that the
-/// function [`apic::LocalApic::send_ipi`] for [`apic::X2Apic`] is wrong.
-pub fn send_ipi<T>(cb: T, target: Option<u8>, sync: bool, ipi_type: IpiType)
-where
-    T: Fn() + Send + Sync + 'static,
-{
-    let this_cpu = cpu_id();
-    let lock = LOCAL_APIC.read();
-    let lapic = lock.get(&cpu_id()).unwrap();
-    let cb = Arc::new(cb);
-    let finished = Arc::new(AtomicUsize::new(0x0));
-
-    let cpu_num = match target {
-        Some(_) => 0x1,
-        None => *CPU_NUM.get().unwrap(),
-    };
-
-    match target {
-        Some(target) => {
-            let finished_cloned = finished.clone();
-
-            if ipi_type == IpiType::Others {
-                CPUS.get(target as usize)
-                    .unwrap()
-                    .get()
-                    .unwrap()
-                    .push_event(Box::new(move || {
-                        cb.clone()();
-                        finished_cloned.fetch_add(0x1, Ordering::Relaxed);
-                    }));
-            }
-
-            // Send IPI via icr. Note that the offset for X2Apic is 32.
-            lapic.send_ipi(target, ipi_type as _);
-        }
-        None => {
-            for cpu in CPUS
-                .iter()
-                .filter_map(|slot| slot.get())
-                .filter(|cpu| cpu.cpu_id != this_cpu)
-            {
-                let cb_cloned = cb.clone();
-                let finished_cloned = finished.clone();
-
-                if ipi_type == IpiType::Others {
-                    cpu.push_event(Box::new(move || {
-                        cb_cloned();
-                        finished_cloned.fetch_add(0x1, Ordering::Relaxed);
-                    }));
-                }
-                lapic.send_ipi(cpu.cpu_id as _, ipi_type as _);
-            }
-        }
-    }
-
-    while sync && finished.load(Ordering::Relaxed) != cpu_num {
-        core::hint::spin_loop();
-    }
+/// Interrupt a CPU running a peer. The active-user bit, not delivery of
+/// this vector, acknowledges the stop (a concurrent trap suffices).
+pub(crate) fn request_tlb_flush(target: usize) {
+    let current = cpu_id();
+    debug_assert_ne!(target, current);
+    LOCAL_APIC
+        .read()
+        .get(&current)
+        .expect("local APIC")
+        .send_ipi(target as u8, IpiType::TlbFlush as u8);
 }

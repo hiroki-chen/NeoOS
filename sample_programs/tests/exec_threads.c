@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -19,7 +20,7 @@
 enum { LEADER, WORKER, LAST_WORKER };
 static char *program;
 static int mode, pipefd[2], word;
-static atomic_int reader_tid, waiter_tid;
+static atomic_int reader_tid, waiter_tid, runnable_tid;
 
 static void *reader(void *unused) {
     (void)unused;
@@ -36,12 +37,19 @@ static void *waiter(void *unused) {
     _exit(2);
 }
 
+static void *runnable(void *unused) {
+    (void)unused;
+    runnable_tid = syscall(SYS_gettid);
+    while (sched_yield() == 0) {}
+    _exit(6);
+}
+
 static void *replace(void *unused) {
     (void)unused;
     int pid = getpid(), tid = syscall(SYS_gettid);
     CHECK((tid == pid) == (mode == LEADER));
     if (mode != LAST_WORKER)
-        while (!reader_tid || !waiter_tid) usleep(1000);
+        while (!reader_tid || !waiter_tid || !runnable_tid) usleep(1000);
     usleep(20000);
     // A signal for the caller survives its TID change. One for a peer must
     // disappear even if that peer was the leader whose TID we take over.
@@ -49,18 +57,20 @@ static void *replace(void *unused) {
     if (mode != LAST_WORKER)
         CHECK(!syscall(SYS_tgkill, pid, waiter_tid, SIGUSR2));
     char args[96];
-    snprintf(args, sizeof args, "%d %d %d %d %d", pid, tid, reader_tid, waiter_tid, pipefd[0]);
+    snprintf(args, sizeof args, "%d %d %d %d %d %d", pid, tid, reader_tid,
+             waiter_tid, runnable_tid, pipefd[0]);
     execl(program, program, args, (char *)NULL);
     perror("thread exec");
     _exit(3);
 }
 
 static void check_image(const char *args) {
-    int pid, old[3], fd;
-    CHECK(sscanf(args, "%d %d %d %d %d", &pid, old, old+1, old+2, &fd) == 5);
+    int pid, old[4], fd;
+    CHECK(sscanf(args, "%d %d %d %d %d %d", &pid, &old[0], &old[1],
+                 &old[2], &old[3], &fd) == 6);
     CHECK(getpid() == pid && syscall(SYS_gettid) == pid);
     CHECK(!syscall(SYS_tgkill, pid, pid, 0));
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
         if (old[i] && old[i] != pid)
             CHECK(syscall(SYS_tgkill, pid, old[i], 0) == -1 && errno == ESRCH);
     CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
@@ -75,7 +85,7 @@ static void check_image(const char *args) {
         sscanf(line, "SigPnd: %llx", &pending);
     }
     CHECK(!fclose(status) && count == 1);
-    CHECK((pending & (1ULL << (SIGUSR1-1))) && !(pending & (1ULL << (SIGUSR2-1))));
+    CHECK((pending & (1ULL << (SIGUSR1 - 1))) && !(pending & (1ULL << (SIGUSR2 - 1))));
 }
 
 static void run(void) {
@@ -102,6 +112,7 @@ static void run(void) {
     CHECK(!unlink(path) && write(pipefd[1], "x", 1) == 1 && !pthread_join(worker, NULL));
     reader_tid = 0;
     CHECK(!pthread_create(&worker, NULL, reader, NULL));
+    CHECK(!pthread_create(&worker, NULL, runnable, NULL));
     if (mode == LEADER) {
         CHECK(!pthread_create(&worker, NULL, waiter, NULL));
         replace(NULL);

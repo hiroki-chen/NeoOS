@@ -79,7 +79,10 @@ delivery, nested epoll, descriptor lifetime, `epoll_pwait2`, signal mask
 restoration, interval overruns and absolute POSIX timers.
 
 Run `/bin/ipc_test` for thread creation and join, thread-local storage,
-futex timeouts, `eventfd` counters and semaphore wakeups across fork,
+relative and absolute futex timeouts, requeue and compare-and-requeue,
+masked broadcasts to disjoint sets
+of waiters on one address, interoperability between ordinary and bitset
+waits, `eventfd` counters and semaphore wakeups across fork,
 UNIX socket pairs, descriptor duplication, half-close,
 `select`, `pselect` and `ppoll`. It also checks that signal masks are restored
 when a pending signal interrupts a wait.
@@ -101,8 +104,10 @@ It checks all 16 resource numbers, unaligned buffers, inheritance, and
 descriptor allocation after lowering the soft limit in the test process.
 
 Run `/bin/msync_test` from a writable directory to check dirty page
-writeback, invalidation through a second mapping, private mappings, and
-range validation across protection changes and holes. It also checks
+writeback, invalidation through a second mapping, private mappings and
+range validation across protection changes and holes. Dirty shared pages
+are checked after `munmap` and `MAP_FIXED` replacement, including when the
+original descriptor has been closed. It also checks
 `truncate` by path and `syncfs` through a read-only descriptor.
 
 Run `/bin/direction_flag_test` to copy into untouched anonymous pages with
@@ -112,7 +117,22 @@ backward copy used by Vim's regular expression engine.
 
 Run `/bin/madvise_test` in a writable directory to check zero-fill after
 `MADV_DONTNEED`, private and shared mappings across fork, file reloads,
-and ranges containing unmapped pages.
+and ranges containing unmapped pages. A sparse three-generation fork
+checks discard, replacement and protection changes on inherited pages.
+It also checks that granting write
+access to a private mapping of `/busybox` leaves other mappings unchanged.
+
+Run `/bin/smp_test` to race four threads on their first access to private,
+shared anonymous, file-backed and inherited private pages. It checks
+that concurrent writes in the child leave the parent unchanged. It passes a token between four
+futex waiters and alternates ordinary and masked wakes while a peer
+sends a thread-directed signal. It wakes 24 distinct futex addresses in
+reverse order to check address and mask matching across hash collisions.
+It tests clock output across page boundaries
+and after a peer revokes write permission. It also checks that a peer observes
+discards, address reuse and write protection, and that a fatal fault stops
+a busy sibling. On an otherwise idle VM with at least four CPUs, use
+`/bin/smp_test --require-smp` to require at least two distinct worker CPUs.
 
 Run `/bin/shared_mmap_test` to exercise the 176128-byte anonymous shared
 mapping used by stress-ng. It checks visibility across fork, including
@@ -121,7 +141,8 @@ with `MAP_FIXED`, partial unmapping, and zeroing on reuse.
 
 Run `/bin/vma_test` in a writable directory to check local VMA merging
 through `/proc/self/maps`. It checks anonymous and file-backed ranges,
-permission changes, holes, lazy faults, and shared mapping boundaries.
+address hints, failed fixed replacements, permission changes, holes,
+lazy faults, and shared mapping boundaries.
 
 Run `time /bin/usage_test` to check CPU time across sleep, fork, wait and
 reaping. Running `time` alone should print BusyBox usage and return status 1.

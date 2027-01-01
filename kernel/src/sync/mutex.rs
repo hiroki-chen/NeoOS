@@ -92,6 +92,19 @@ impl<T, S: MutexSupport> Mutex<T, S> {
 }
 
 impl<T: ?Sized, S: MutexSupport> Mutex<T, S> {
+    /// A failed attempt drops the prologue guard and restores the IRQ state.
+    #[inline]
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T, S>> {
+        if self.lock.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = S::lock_prologue();
+        self.lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(MutexGuard { mutex: self, guard })
+    }
+
     fn get_lock(&self) {
         while self
             .lock

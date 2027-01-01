@@ -120,9 +120,6 @@ pub fn sys_arch_prctl(
 
     let code = syscall_registers[0];
     let addr = syscall_registers[1];
-    let space = thread.vm();
-    let vm = space.lock();
-
     match code {
         ARCH_SET_FS | ARCH_SET_GS if addr >= crate::arch::USER_MEM_TOP => Err(Errno::EPERM),
         ARCH_SET_FS => {
@@ -134,14 +131,14 @@ pub fn sys_arch_prctl(
             Ok(0)
         }
         ARCH_GET_FS => {
-            let ptr = vm.get_mut_ptr(addr)?;
+            let ptr = thread.vm().lock().get_mut_ptr(addr)?;
             unsafe {
                 ptr.write(ctx.get_user_context().regs.fs)?;
             }
             Ok(0)
         }
         ARCH_GET_GS => {
-            let ptr = vm.get_mut_ptr(addr)?;
+            let ptr = thread.vm().lock().get_mut_ptr(addr)?;
             unsafe {
                 ptr.write(ctx.get_user_context().regs.gs)?;
             }
@@ -208,19 +205,19 @@ pub fn sys_gettimeofday(
 
     let time = realtime()?;
 
-    let space = thread.vm();
-    let vm = space.lock();
     if tz != 0 {
+        let ptr = thread.vm().lock().get_mut_ptr(tz)?;
         unsafe {
-            vm.get_mut_ptr(tz)?.write(Timezone {
+            ptr.write(Timezone {
                 tz_minuteswest: 0,
                 tz_dsttime: 0,
             })?;
         }
     }
     if tv != 0 {
+        let ptr = thread.vm().lock().get_mut_ptr(tv)?;
         unsafe {
-            vm.get_mut_ptr(tv)?.write(Timeval {
+            ptr.write(Timeval {
                 tv_sec: time.as_secs() as _,
                 tv_usec: time.subsec_micros() as _,
             })?;
@@ -262,14 +259,47 @@ pub fn sys_clock_gettime(
         2 | 3 => thread.parent.lock().cpu.current().total(),
         id => clock_now(id)?,
     };
-    unsafe {
-        thread
-            .vm()
-            .lock()
-            .get_mut_ptr(syscall_registers[1])?
-            .write(timespec(time))?;
-    }
+    // The copy may fault on either page. Release the VM lock first so
+    // demand paging can acquire it while we hold the kernel turn.
+    let ptr = thread.vm().lock().get_mut_ptr(syscall_registers[1])?;
+    unsafe { ptr.write(timespec(time))? };
     Ok(0)
+}
+
+/// Only cache a writable, resident output within one page. The caller
+/// discards it before leaving the active set. Faults and split records
+/// go through the normal clock_gettime implementation.
+pub(super) fn try_monotonic(
+    thread: &Thread,
+    addr: u64,
+    cached: &mut Option<crate::utils::ptr::Ptr<Timespec>>,
+) -> Option<u64> {
+    use crate::arch::{mm::paging::PageTableBehaviors, PAGE_SIZE};
+
+    if !cached.as_ref().is_some_and(|p| p.as_ptr() as u64 == addr) {
+        if addr as usize % PAGE_SIZE > PAGE_SIZE - size_of::<Timespec>() {
+            return None;
+        }
+        let space = thread.vm();
+        let mut vm = space.try_lock()?;
+        let ptr = vm.get_mut_ptr(addr).ok()?;
+        let entry = vm
+            .page_table()
+            .get_entry(x86_64::VirtAddr::new(addr))
+            .ok()?;
+        if !entry.present() || !entry.user() || !entry.writable() {
+            return None;
+        }
+        *cached = Some(ptr);
+    }
+    // The page and its permissions are stable until the CPU acknowledges
+    // a quiesce request. Use the same user copy as the full syscall.
+    let ptr = cached.as_ref()?;
+    let written = unsafe { ptr.write(timespec(monotonic())) };
+    Some(match written {
+        Ok(()) => 0,
+        Err(e) => -(e as i64) as u64,
+    })
 }
 
 fn timespec(time: Duration) -> Timespec {
@@ -324,7 +354,8 @@ pub async fn sys_nanosleep(
     if request == 0 {
         return Err(Errno::EFAULT);
     }
-    let ts = unsafe { thread.vm().lock().get_ptr::<Timespec>(request)?.read()? };
+    let request = thread.vm().lock().get_ptr::<Timespec>(request)?;
+    let ts = unsafe { request.read()? };
     if ts.tv_sec > i64::MAX as u64 || ts.tv_nsec >= 1_000_000_000 {
         return Err(Errno::EINVAL);
     }
@@ -345,11 +376,8 @@ pub async fn sys_nanosleep(
         if pending_action(thread).is_some() {
             if !absolute && remaining != 0 {
                 unsafe {
-                    thread
-                        .vm()
-                        .lock()
-                        .get_mut_ptr(remaining)?
-                        .write(timespec(left))?;
+                    let ptr = thread.vm().lock().get_mut_ptr(remaining)?;
+                    ptr.write(timespec(left))?;
                 }
             }
             return Err(Errno::EINTR);

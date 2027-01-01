@@ -73,7 +73,20 @@ int main(void) {
     CHECK(msync(p, P, MS_SYNC) == 0 && byte_at(fd, P + 2) == 'k');
     CHECK(munmap(q, P) == 0);
 
-    CHECK(close(fd) == 0 && munmap(p + P, P) == 0);
+    // A linker can close its output fd before committing a shared
+    // mapping. Unmapping across a hole must still publish both ends.
+    q = mmap(NULL, 3 * P, RW, MAP_SHARED, fd, 0);
+    CHECK(q != MAP_FAILED && !munmap(q + P, P));
+    q[0] = 'm';
+    q[2 * P] = 'n';
+    unsigned char *r = mmap(NULL, P, RW, MAP_SHARED, fd, 3 * P);
+    CHECK(r != MAP_FAILED);
+    r[6] = 'r';
+    CHECK(!close(fd));
+    CHECK(mmap(r, P, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == r);
+    CHECK(!r[6] && byte_at(ro, SIZE - 1) == 'r' && !munmap(r, P));
+    CHECK(!munmap(q, 3 * P) && byte_at(ro, 0) == 'm' && byte_at(ro, 2 * P) == 'n');
+    CHECK(munmap(p + P, P) == 0);
     ERROR(msync(p, 3 * P, MS_SYNC), ENOMEM);
     p[2 * P + 6] = 'i';
     CHECK(msync(p + 2 * P, P, MS_SYNC) == 0);

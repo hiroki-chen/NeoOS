@@ -513,8 +513,6 @@ async fn do_handle_syscall(
     syscall_registers: [u64; SYSCALL_REGS_NUM],
     written: &mut usize,
 ) -> KResult<usize> {
-    syscall_hook();
-
     match syscall_number {
         SYS_PREAD64 => sys_pread(thread, ctx, syscall_registers).await,
         SYS_PWRITE64 => sys_pwrite(thread, ctx, syscall_registers),
@@ -710,7 +708,7 @@ async fn do_handle_syscall(
         SYS_SET_TID_ADDRESS => sys_set_tid_address(thread, ctx, syscall_registers),
         SYS_EXIT => sys_exit(thread, ctx, syscall_registers),
         SYS_CLONE => sys_clone(thread, ctx, syscall_registers).await,
-        SYS_FUTEX => sys_futex(thread, syscall_registers).await,
+        SYS_FUTEX => sys_futex(thread, ctx, syscall_registers).await,
         SYS_FORK => sys_fork(thread, ctx, syscall_registers),
         SYS_VFORK => sys_vfork(thread, ctx, 0).await,
         SYS_WAIT4 => sys_wait4(thread, ctx, syscall_registers).await,

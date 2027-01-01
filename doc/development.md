@@ -232,10 +232,12 @@ until the child exits or executes a new image. A single-threaded caller
 lends its address space to the child until then. Keep code between
 `vfork` and `execve` or `_exit` minimal, as writes affect the parent.
 Multithreaded callers and ordinary `fork` use a private copy.
-The scheduler looks for an idle CPU at ordinary `fork` and when a
-`vfork` child replaces the borrowed address space at exec. It rotates
-the starting CPU between claims. Threads sharing an address space stay
-on the same CPU.
+The scheduler looks for an idle CPU at ordinary `fork`, when creating a
+thread, and when a `vfork` child replaces the borrowed address space at
+exec. A new thread first tries an idle CPU where a sibling exited. The
+general idle search rotates its starting CPU between claims. When all
+CPUs are busy, new threads join the caller's queue. Use `getcpu` to see
+the current CPU. NeoOS reports a single NUMA node.
 
 ### Install on an existing disk
 
@@ -519,8 +521,98 @@ packet pairs. Pathname sockets and descriptor passing are unsupported.
 `eventfd` and `eventfd2` support nonblocking counters and semaphore mode.
 The Git HTTPS helper uses a counter to wake libcurl. Git also uses musl
 threads while receiving a pack. NeoOS implements the shared-process
-`clone` flags used by musl, per-thread TLS, and process-local `FUTEX_WAIT`
-and `FUTEX_WAKE`. An `execve` with live sibling threads returns `EBUSY`.
+`clone` flags used by musl, per-thread TLS, and process-local futex queues.
+`FUTEX_WAIT` takes a relative timeout. `FUTEX_WAIT_BITSET` takes an absolute
+monotonic deadline or a real-time deadline with `FUTEX_CLOCK_REALTIME`.
+`FUTEX_WAKE_BITSET` selects waiters whose mask intersects the wake mask.
+Ordinary waits and wakes match all bits. Both operations share one queue
+per address within the process.
+
+`FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` wake a specified number of
+waiters and transfer the next waiters to a second address. The transfer
+preserves the waiter's bit mask and deadline. musl uses this operation
+when a condition variable hands waiting threads over to its mutex.
+Node.js exercises this path during worker pool shutdown.
+
+`pthread_getschedparam` can query the calling thread or another live TID
+in the caller's PID namespace. NeoOS reports its normal scheduling class
+as `SCHED_OTHER` with static priority zero.
+
+Any thread can call `execve`. When multiple threads are alive, NeoOS
+loads the executable and its interpreter in a separate address space.
+A load error leaves the old image and all threads intact. On success
+the caller keeps the process PID, takes it as its TID, and runs alone.
+The kernel cancels the other threads' pending system calls before the
+new program starts. The caller keeps its signal mask and pending signals.
+Both exec and group exit stop remote users, mark the other threads for
+retirement, and wait for any running scheduler polls to finish. They
+release the process locks before dropping pending system calls.
+
+### Threads and page tables
+
+Threads in one process can run user code, resolve page faults and handle
+short system calls on different CPUs. The scheduler serializes the rest
+of their kernel work with a per-process ticket lock. A thread releases
+the lock when it enters user mode or suspends a system call. A blocked
+thread holds no ticket.
+
+`getpid`, `gettid`, high-resolution monotonic clock reads, futex wakes
+and untimed futex waits that find a changed word can complete while
+the CPU remains active. This includes `FUTEX_WAKE_BITSET` and
+`FUTEX_WAIT_BITSET` with a nonzero mask. Clock output must fit in one
+resident, writable user page. Timed waits, waits that need to sleep
+and pending signals use the regular syscall path. A thread snapshots
+the process signal counter under the process lock before entering user mode.
+Queuing a signal or stopping the process advances the counter, forcing
+the next syscall through normal dispatch.
+
+For an untimed `FUTEX_WAIT`, a thread can recheck the resident word
+for up to 12 pause instructions and then try a short handoff on SMP.
+When the process ticket queue is busy, only threads whose last regular
+untimed wait received a wake try this path. They check for up to 24
+pauses and rejoin the FIFO if the word changes. This keeps repeated retries
+on a rapidly changing word from crowding the futex queue. The hint
+affects only the choice of path. The ticket being served has its own
+cache line so that new arrivals do not invalidate the line other CPUs poll.
+
+Each process hashes futex addresses into 16 independently locked FIFO
+queues. A wake matches both the full address and the waiter's mask.
+Before taking the queue lock, the waiter reads the word to resolve any
+page fault. Under the lock it marks the bucket occupied and rechecks
+the word before enqueueing. A wake orders the caller's store before
+checking that flag. This pairing lets a wake skip an empty bucket
+without missing a concurrent wait. Thread exit uses the same queues
+when it clears the child TID.
+
+A broadcast can cause several threads to check their next futex page
+at the same time. After a successful regular wait, the next ordinary
+wait can retry a busy address-space lock up to 16 times, separated by
+eight pause instructions. An unavailable mapping still needs the full
+syscall.
+
+A short handoff uses the same queue and comparison. The thread stays
+on its CPU with interrupts disabled and polls a per-CPU flag without
+holding the queue lock. The limit is 256 pauses, or 1,536 after a
+successful regular wait. A wake sets the flag under that lock. If the
+loop reaches its limit, the thread takes the lock
+to check whether a wake selected it. If its entry is still present, it
+removes the entry and retries the complete wait under the process ticket.
+No temporary entry or user reference survives that transition.
+
+Before removing pages or changing permissions, the kernel sends an IPI
+to each active CPU in that address space. A CPU acknowledges by leaving
+the active set and discarding any validated user addresses, even if a
+syscall or timer beat the IPI. The caller waits
+for all acknowledgements before reclaiming frames. Returning threads
+check the address-space generation and flush stale translations before
+accessing user memory. The next scheduler poll reloads CR3 for a thread
+that was asleep.
+
+For missing pages the kernel allocates and initializes frames outside
+the VM lock. It rechecks the page table under that lock before publishing
+a mapping with its final permissions. When two CPUs fault on the same
+page, the first mapping wins. A CPU can reuse a private anonymous VMA
+lookup until it leaves the active set.
 
 ## File metadata and advisory locks
 
@@ -547,9 +639,20 @@ does not detect deadlocks.
 
 `wait4`, `getrusage`, `times` and the CPU clocks use the calibrated x86
 timestamp counter. Only time spent running a task contributes to its CPU
-time. The kernel accounts for reaped descendants once. The process and
-thread CPU clocks both report process-wide totals, including sibling threads. Resource
-counters other than CPU time are returned as zero.
+time. Overlapping polls contribute CPU time separately, so the total can
+exceed elapsed time. The kernel accounts for reaped descendants once.
+The process and thread CPU clocks both report process-wide totals,
+including sibling threads.
+`RUSAGE_THREAD` also reports process-wide totals.
+
+`getrusage` and `wait4` return peak resident memory in KiB and counts of
+minor and major faults. A resolved missing-page fault counts as major when
+it issues an AHCI read. Faults served from memory, including prefetched
+pages, count as minor. The peak across children is the largest individual
+peak. Context switches are estimated from scheduler suspensions. Timer and
+wakeup IPI preemptions count as involuntary, other suspensions as voluntary.
+Untracked fields are zero. Reading RSS via `/proc` uses counters maintained
+on map and unmap, so sampling a large sparse mapping avoids a page-table scan.
 
 `alarm`, `getitimer` and `setitimer` share one `ITIMER_REAL` timer per process.
 The scheduler delivers `SIGALRM` on expiry and coalesces missed periods.
@@ -567,6 +670,16 @@ still require work proportional to the number of pages.
 the mapping and its permissions. Subsequent faults return zeroes. Private
 file pages reload from the file. Shared anonymous data and dirty shared
 file pages survive the call. NeoOS reclaims `MADV_FREE` pages immediately.
+
+On fork, the kernel stops sibling user access and detaches resident
+private anonymous pages from the parent's page table. Both processes
+hold the same immutable frames by virtual address. On first access,
+including a read, the fault handler reuses the frame if this process is
+its last owner. Otherwise it makes a private copy. This keeps a subsequent
+write local to the process without replacing a live translation. A child
+that immediately calls exec can release untouched pages without copying
+them. Nested forks share individual frames. Discard or replacement of a
+range drops just that process's references to those pages.
 
 Run the index tests on the host using the repository's nightly toolchain.
 
@@ -590,8 +703,8 @@ still report success.
 
 ## Mapped file writeback
 
-Call `msync` before unmapping a modified `MAP_SHARED` file range. The
-start address must be page aligned. NeoOS rounds the length up to a page
+Use `msync` to publish a modified `MAP_SHARED` file range while it remains
+mapped. The start address must be page aligned. NeoOS rounds the length up to a page
 and writes only resident dirty pages, stopping at the end of the file.
 Closing the descriptor leaves the mapping usable. `MAP_PRIVATE` changes
 stay private.
@@ -600,9 +713,20 @@ stay private.
 the changes to the filesystem without requesting a storage barrier. The
 filesystem may still block while accepting writes. `MS_INVALIDATE` drops
 clean shared pages at overlapping offsets in the caller's address space
-so the next access reads the file again. Other processes have independent
-page copies. NeoOS does not yet maintain a coherent system-wide page cache
-or perform implicit writeback on unmap or exit.
+so the next access reads the file again. Invalidation is local to the caller.
+`munmap` and replacement by `MAP_FIXED` write back dirty shared pages
+in the affected range before removing the mappings. They skip holes
+and leave the mapping in place if writeback fails. This lets linkers
+publish memory-mapped output. Use `MS_SYNC` for durability. Exit and
+exec still require explicit writeback before discarding an image.
+
+File mappings allocate page-table entries on first access. Read-only mappings
+can share complete, aligned, unmodified APFS base blocks across processes.
+A mapping pins the original frame through cache eviction and disk writes.
+`fork` retains these pins and `mprotect` copies pinned pages before granting
+write access. Writable pages, partial ELF pages, holes and modified file
+ranges use private frames. Changes to the backing file do not automatically
+refresh existing mappings.
 
 ## Process resource limits
 
@@ -645,9 +769,8 @@ The network driver list uses the same publication scheme. A poll sees a
 consistent set of devices. A thread pins its address-space binding just
 long enough to clone the handle. A successful vfork child exec replaces
 the borrowed binding and releases the old one before waking the parent.
-The memory manager still serializes page-table changes. The scheduler
-publishes its per-CPU queue array once at boot and only locks the selected
-queue.
+The scheduler publishes its per-CPU queue array once at boot and only locks
+the selected queue.
 
 ## Networking
 

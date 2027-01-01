@@ -1,7 +1,6 @@
 //! This module implementes the interrupt handlers.
 
 use alloc::sync::Arc;
-use x86_64::instructions::tlb::flush_all;
 
 use crate::{
     arch::{
@@ -11,10 +10,7 @@ use crate::{
             eoi, ipi::IpiType, timer::handle_timer, BREAKPOINT_INTERRUPT, DOUBLE_FAULT_INTERRUPT,
             GENERAL_PROTECTION_INTERRUPT, IRQ_MAX, IRQ_MIN, PAGE_FAULT_INTERRUPT, TIMER_INTERRUPT,
         },
-        mm::{
-            paging::{get_pf_addr, handle_page_fault},
-            pretty_interpret,
-        },
+        mm::{paging::get_pf_addr, pretty_interpret},
     },
     drivers::IRQ_MANAGER,
     process::thread::{current, Thread, ThreadContext},
@@ -90,9 +86,8 @@ pub async fn trap_dispatcher_user(
             true
         }
         PAGE_FAULT_INTERRUPT => {
-            if !handle_page_fault(get_pf_addr(), ctx.get_user_context().errno) {
-                force_fault(thread, Signal::SIGSEGV);
-            }
+            // Resolvable faults were handled before leaving the active set.
+            force_fault(thread, Signal::SIGSEGV);
             true
         }
         super::DIVIDE_BY_ZERO_INTERRUPT
@@ -116,6 +111,15 @@ pub async fn trap_dispatcher_user(
                 panic!("__trap_dispatcher(): unrecognized type {:#x?}!", ipi)
             }
         }
+    }
+}
+
+/// A retired thread may have left user mode on an unrelated interrupt.
+pub(crate) fn finish_interrupt(trap: usize) {
+    if (IRQ_MIN..=IRQ_MAX).contains(&trap) {
+        handle_irq(trap as u8, false, None);
+    } else if (IpiType::TlbFlush as usize..=IpiType::Others as usize).contains(&trap) {
+        handle_ipi(trap as u8);
     }
 }
 
@@ -160,19 +164,15 @@ fn handle_irq(trapno: u8, user: bool, should_yield: Option<&mut bool>) -> bool {
     }
 }
 
-/// Handle an inter-processor interrupt (IPI).
-///
-/// This function takes an inter-processor interrupt number as an argument, acknowledges the interrupt using
-/// EOI (end of interrupt), and dispatches the interrupt to the appropriate handler. It matches the interrupt number
-/// with an `IpiType` using `transmute` function. If the interrupt is `TlbFlush`, it calls `flush_all` function to flush
-/// the TLB entries. If the interrupt is `WakeUp`, it does nothing. If the interrupt is `Others`, it pops the event from the
-/// current CPU's event queue using `pop_event` method of the `AbstractCpu`. Finally, it returns `true`.
+/// Acknowledge the vector even if another trap already satisfied the request.
 fn handle_ipi(ipi: u8) -> bool {
     eoi(ipi - IRQ_MIN as u8);
 
     match IpiType::try_from(ipi) {
         Ok(ipi) => match ipi {
-            IpiType::TlbFlush => flush_all(),
+            // Execution::user flushes after the change, on reacquiring
+            // the kernel turn. A late IPI needs only an acknowledgement.
+            IpiType::TlbFlush => (),
             // The sender already queued the task. Never scan run queues
             // or allocate memory in an interrupt handler.
             IpiType::WakeUp | IpiType::Sched => (),
@@ -195,7 +195,7 @@ fn dump_all(tf: &mut TrapFrame) {
 
 /// Handles page fault.
 fn page_fault(tf: &mut TrapFrame) {
-    let pf_addr = arch::mm::paging::get_pf_addr();
+    let pf_addr = get_pf_addr();
     kdebug!(
         "page_fault(): detected page fault interrupt @ {:#x}.",
         pf_addr
@@ -215,9 +215,11 @@ fn page_fault(tf: &mut TrapFrame) {
     };
 
     let space = thread.vm();
-    let mut vm = space.lock();
     let access = crate::mm::AccessType::from_bits_truncate(tf.error_code as u64);
-    if !vm.do_handle_page_fault(pf_addr, access) {
+    if crate::mm::fault::FaultRun::new(&space)
+        .resolve(pf_addr, access)
+        .is_none()
+    {
         kerror!("page_fault(): this thread cannot handle page fault!");
         kerror!("dumped context as {:#x?}", tf);
         arch::cpu::die();

@@ -4,27 +4,29 @@ use core::time::Duration;
 
 use super::fs::{readiness, write_user_record};
 use crate::{
-    arch::interrupt::{timer::tick_microsecond, SYSCALL_REGS_NUM},
+    arch::interrupt::{timer::monotonic, SYSCALL_REGS_NUM},
     error::{Errno, KResult},
     process::{scheduler::wait_for_interrupt, thread::Thread},
     signal::SigSet,
     sys::PollEvents,
 };
 
-pub(super) fn timeout(thread: &Thread, addr: u64, nanos: bool) -> KResult<Option<Duration>> {
+pub(super) fn read_timeout(thread: &Thread, addr: u64, nanos: bool) -> KResult<Option<Duration>> {
     if addr == 0 {
         return Ok(None);
     }
-    let pair = thread.vm().lock().get_slice::<i64>(addr, 2)?;
-    let (sec, sub) = (pair[0], pair[1]);
+    let bytes = thread.vm().lock().get_slice::<u8>(addr, 16)?;
+    let sec = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
+    let sub = i64::from_ne_bytes(bytes[8..].try_into().unwrap());
     let scale = if nanos { 1 } else { 1000 };
     if sec < 0 || !(0..1_000_000_000 / scale).contains(&sub) {
         return Err(Errno::EINVAL);
     }
-    Ok(Some(tick_microsecond().saturating_add(Duration::new(
-        sec as u64,
-        (sub * scale) as u32,
-    ))))
+    Ok(Some(Duration::new(sec as u64, (sub * scale) as u32)))
+}
+
+pub(super) fn timeout(thread: &Thread, addr: u64, nanos: bool) -> KResult<Option<Duration>> {
+    Ok(read_timeout(thread, addr, nanos)?.map(|d| monotonic().saturating_add(d)))
 }
 
 pub(super) fn temporary_mask(thread: &Thread, addr: u64, size: u64) -> KResult<()> {
@@ -113,7 +115,7 @@ pub(super) async fn select(
                 }
             }
         }
-        if ready != 0 || end.is_some_and(|deadline| tick_microsecond() >= deadline) {
+        if ready != 0 || end.is_some_and(|deadline| monotonic() >= deadline) {
             for (column, &addr) in args[1..4].iter().enumerate() {
                 if addr != 0 && words != 0 {
                     let output = thread.vm().lock().get_mut_slice::<u64>(addr, words)?;
@@ -123,7 +125,7 @@ pub(super) async fn select(
                 }
             }
             if let Some(deadline) = end {
-                let left = deadline.saturating_sub(tick_microsecond());
+                let left = deadline.saturating_sub(monotonic());
                 let sub = if pselect {
                     left.subsec_nanos()
                 } else {
