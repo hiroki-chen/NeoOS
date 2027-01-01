@@ -29,6 +29,7 @@ pub mod event;
 pub(crate) mod execution;
 pub(crate) mod fd;
 mod init;
+pub(crate) mod poller;
 pub mod posix_timer;
 pub(crate) use init::Embedded;
 pub mod ld;
@@ -133,6 +134,8 @@ pub struct Process {
     pub children: Vec<(u64, Weak<Mutex<Process>>)>,
     /// Signal queue.
     pub sig_queue: VecDeque<(SigInfo, i64)>,
+    /// Calls polling a signalfd. They wait for signals that are blocked.
+    pub(crate) signal_pollers: Mutex<poller::Pollers>,
     /// Signal actions.
     pub actions: [SigAction; 0x41],
 }

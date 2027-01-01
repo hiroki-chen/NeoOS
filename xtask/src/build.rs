@@ -27,6 +27,7 @@ const C_PROGRAMS: &[(&str, &str)] = &[
     ("tests/namespaces.c", "namespaces_test"),
     ("tests/seccomp.c", "seccomp_test"),
     ("tests/events.c", "events_test"),
+    ("tests/wakeups.c", "wakeups_test"),
     ("tests/pty.c", "pty_test"),
     ("tests/ipc.c", "ipc_test"),
     ("tests/smp.c", "smp_test"),

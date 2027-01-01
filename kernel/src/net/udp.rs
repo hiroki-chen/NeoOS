@@ -17,12 +17,13 @@ use smoltcp::{
 
 use crate::{
     error::{Errno, KResult},
+    process::poller::Poller,
     sync::mutex::SpinLock as Mutex,
-    sys::SocketOptions,
+    sys::{PollEvents, SocketOptions},
 };
 
 use super::{
-    convert_addr, NetNamespace, Network, Shutdown, Socket as SocketTrait, SocketType,
+    convert_addr, Direction, NetNamespace, Network, Shutdown, Socket as SocketTrait, SocketType,
     SocketWrapper, RECVBUF_LEN, SENDBUF_LEN,
 };
 
@@ -31,6 +32,8 @@ const UDP_META_LEN: usize = 32;
 struct Inner {
     ns: NetNamespace,
     sockets: [SocketWrapper; 2],
+    recv: Direction,
+    send: Direction,
     local: Option<SocketAddr>,
     peer: Option<SocketAddr>,
     nonblocking: bool,
@@ -140,6 +143,8 @@ impl UdpStream {
             inner: Arc::new(Mutex::new(Inner {
                 ns,
                 sockets,
+                recv: Direction::default(),
+                send: Direction::default(),
                 local: None,
                 peer: None,
                 nonblocking: false,
@@ -170,6 +175,20 @@ impl SocketTrait for UdpStream {
             status.write |= s.can_send();
         }
         Ok(status)
+    }
+
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        let inner = self.inner.lock();
+        let recv = inner.recv.subscribe(poller);
+        let send = (events & PollEvents::OUT.bits() != 0).then(|| inner.send.subscribe(poller));
+        let mut set = inner.ns.sets().lock();
+        for socket in &inner.sockets {
+            let s = set.get_mut::<Socket>(socket.0);
+            s.register_recv_waker(recv);
+            if let Some(send) = send {
+                s.register_send_waker(send);
+            }
+        }
     }
 
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {

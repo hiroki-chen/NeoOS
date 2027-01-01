@@ -3,6 +3,7 @@
 use crate::process::{
     capabilities as cap,
     credentials::{EXEC, READ, WRITE},
+    poller::{wait, Poller},
     Process,
 };
 use crate::{
@@ -17,7 +18,7 @@ use crate::{
     arch::{interrupt::SYSCALL_REGS_NUM, io::IoVec, PAGE_SIZE, QWORD_LEN},
     error::{fserror_to_kerror, Errno, KResult},
     fs::{
-        epoll::EpollInstance,
+        epoll::{EdgeSource, EpollInstance},
         eventfd,
         file::{do_dup, File, FileObject, FileOpenOption, FileType, Seek},
         mount::{self, writable},
@@ -131,6 +132,32 @@ pub(crate) fn readiness(process: &crate::process::Process, file: &FileObject, ev
         mask |= PollEvents::RDHUP.bits();
     }
     mask
+}
+
+/// Wake the poller on any change that could add to the result of
+/// `readiness` for these events.
+pub(crate) fn subscribe(
+    process: &crate::process::Process,
+    file: &FileObject,
+    events: u16,
+    poller: &Poller,
+) {
+    let file = match file {
+        FileObject::Epoll(e) => return e.subscribe(process, poller),
+        FileObject::Socket(s) => return s.subscribe(events, poller),
+        FileObject::File(f) => f,
+    };
+    if file.signalfd().is_some() {
+        process.signal_pollers.lock().add(poller, events);
+    } else if let Some((tty, _)) = file.terminal() {
+        tty.subscribe(events, poller);
+    } else if let Some(pipe) = file.pipe() {
+        pipe.subscribe(events, poller);
+    } else if let Some(counter) = file.eventfd() {
+        counter.subscribe(events, poller);
+    } else {
+        poller.tick();
+    }
 }
 
 /// Upon successful completion, lseek() returns the resulting offset location as measured in bytes from the beginning of the
@@ -601,6 +628,8 @@ pub fn sys_signalfd(
             return Err(Errno::EINVAL);
         };
         file.signalfd().ok_or(Errno::EINVAL)?.subscribe(mask);
+        let woken = proc.signal_pollers.lock().take(PollEvents::IN);
+        drop(woken);
         return Ok(fd as usize);
     }
     let options = Oflags::from_bits_truncate(flags);
@@ -768,7 +797,7 @@ pub async fn sys_poll(
         let input = thread.vm().lock().get_slice::<Pollfd>(addr, count)?;
         input.to_vec()
     };
-    loop {
+    let ready = wait(until, |poller| {
         let mut ready = 0;
         for fd in &mut fds {
             fd.revents = if fd.fd < 0 {
@@ -776,23 +805,28 @@ pub async fn sys_poll(
             } else {
                 let proc = thread.parent.lock();
                 match thread.files.read().get(&(fd.fd as u64)) {
-                    Some(file) => readiness(&proc, file, fd.events),
+                    Some(file) => {
+                        if let Some(poller) = poller {
+                            subscribe(&proc, file, fd.events, poller);
+                        }
+                        readiness(&proc, file, fd.events)
+                    }
                     None => PollEvents::INVAL.bits(),
                 }
             };
             ready += usize::from(fd.revents != 0);
         }
-        if ready > 0 || until.is_some_and(|end| monotonic() >= end) {
-            if count > 0 {
-                let output = thread.vm().lock().get_mut_slice::<Pollfd>(addr, count)?;
-                for (out, fd) in output.iter_mut().zip(fds) {
-                    out.revents = fd.revents;
-                }
-            }
-            return Ok(ready);
+        (ready > 0).then_some(ready)
+    })
+    .await
+    .unwrap_or(0);
+    if count > 0 {
+        let output = thread.vm().lock().get_mut_slice::<Pollfd>(addr, count)?;
+        for (out, fd) in output.iter_mut().zip(fds) {
+            out.revents = fd.revents;
         }
-        wait_for_interrupt().await;
     }
+    Ok(ready)
 }
 
 /// Only short, ready transfers from a single resident page are eligible.
@@ -1947,21 +1981,23 @@ pub async fn sys_epoll_pwait(
         .vm()
         .lock()
         .get_mut_slice::<EpollEvent>(regs[1], max as usize)?;
-    loop {
-        let result = epoll.collect(&thread.parent.lock(), max as usize);
-        if !result.is_empty() {
-            let output = thread
-                .vm()
-                .lock()
-                .get_mut_slice::<EpollEvent>(regs[1], result.len())?;
-            output.clone_from_slice(&result);
-            return Ok(result.len());
+    let result = wait(until, |poller| {
+        let process = thread.parent.lock();
+        if let Some(poller) = poller {
+            epoll.subscribe(&process, poller);
         }
-        if until.is_some_and(|end| monotonic() >= end) {
-            return Ok(0);
-        }
-        wait_for_interrupt().await;
-    }
+        Some(epoll.collect(&process, max as usize)).filter(|events| !events.is_empty())
+    })
+    .await;
+    let Some(result) = result else {
+        return Ok(0);
+    };
+    let output = thread
+        .vm()
+        .lock()
+        .get_mut_slice::<EpollEvent>(regs[1], result.len())?;
+    output.clone_from_slice(&result);
+    Ok(result.len())
 }
 
 /// The system call getdents() reads several linux_dirent structures from the directory referred to by the open file

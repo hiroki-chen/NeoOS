@@ -635,6 +635,28 @@ terminal. The last master close removes the node and queues a hangup for
 its foreground process group.
 
 `select`, `pselect6` and `ppoll` share descriptor readiness with `poll`.
+Together with `epoll_wait` they sleep until a watched object changes. Before
+sleeping, a call registers with each object and then checks all of them once
+more. Pipes, FIFOs, eventfd, signalfd, terminals, Unix sockets, TCP and UDP
+wake the registered calls directly. Blocking socket and eventfd calls wait in
+the same way. Timeouts use a separate queue, which the boot CPU checks on
+every 10 ms timer tick, so a timeout can still end up to one tick late.
+
+Raw and netlink sockets and other device files do not announce changes. A
+call that watches one of them checks again after each device interrupt or
+timer tick. This also applies to edge-triggered epoll watches on TCP, UDP
+and PTY masters, which the next read or write can rearm. A new type of
+descriptor starts with this fallback until it implements `subscribe`.
+
+The following test measures the median latency from an event to the return
+of each call, and the CPU time used by 200 idle pollers. It fails if a
+wakeup is lost.
+
+```sh
+gcc -O2 -static -pthread sample_programs/tests/wakeups.c -o /tmp/wakeups
+python3 tools/ktest.py run --program /tmp/wakeups
+```
+
 `socketpair(AF_UNIX, ...)` supports unnamed stream, datagram and sequenced
 packet pairs. Pathname sockets and descriptor passing are unsupported.
 
@@ -708,7 +730,8 @@ reuse even if another descriptor keeps the old endpoint alive. On a miss
 the kernel tries the table and VM locks separately. It releases both
 before trying the endpoint lock. Fast transfers share the ordinary edge
 counters. Pipe operations that need to block, allocate, signal a broken
-pipe or wake multiple waiters fall back before changing the queue.
+pipe or wake multiple waiters fall back before changing the queue. So do
+transfers that would wake a call in `poll`, `select` or `epoll_wait`.
 
 A plain private anonymous mmap can finish in the active set. The VM
 lock protects placement. File mappings finish validation before choosing
@@ -862,6 +885,14 @@ exceed elapsed time. The kernel accounts for reaped descendants once.
 The process and thread CPU clocks both report process-wide totals,
 including sibling threads.
 `RUSAGE_THREAD` also reports process-wide totals.
+
+The same counter drives `CLOCK_MONOTONIC`. At boot all CPUs compare their
+counters at once. If no CPU ever reads an earlier value than another has
+already published, later clock reads write no shared state. If the counters
+disagree, or on hardware without a virtual machine whose counter may follow
+the CPU frequency, every read instead updates one shared maximum so that
+time cannot run backwards. This limits the whole system to a few million
+reads per second. `synchronize_clock` in the kernel log reports the result.
 
 `getrusage` and `wait4` return peak resident memory in KiB and counts of
 minor and major faults. A resolved missing-page fault counts as major when

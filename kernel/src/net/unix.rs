@@ -4,6 +4,7 @@ use super::{Mutex, Shutdown, Socket, SocketType};
 use crate::{
     error::{Errno, KResult},
     fs::{epoll::EdgeSource, file::FileObject},
+    process::poller::{Poller, Pollers},
     sys::{poll_mask, PollEvents, SocketOptions, AF_UNIX},
 };
 use alloc::{
@@ -53,6 +54,10 @@ struct Inbox {
     closed: bool,
     eof: bool,
     only_from: Option<usize>,
+    // The owner waits here for input and connections, senders for space,
+    // and blocked clients for a place in the backlog. HUP also announces
+    // a new peer, whose inbox the owner then has to watch.
+    pollers: Pollers,
 }
 
 impl Inbox {
@@ -98,24 +103,31 @@ struct Endpoint {
 impl Endpoint {
     fn shutdown(&self, how: Shutdown) {
         let mut state = self.state.lock();
-        if how != Shutdown::Write {
+        let woken = {
             let mut inbox = self.inbox.lock();
-            inbox.closed = true;
-            inbox.data.clear();
-            inbox.records.clear();
-            inbox.controls.clear();
-            inbox.queued_fds = 0;
-        }
+            if how != Shutdown::Write {
+                inbox.closed = true;
+                inbox.data.clear();
+                inbox.records.clear();
+                inbox.controls.clear();
+                inbox.queued_fds = 0;
+            }
+            inbox.pollers.take(PollEvents::HUP)
+        };
         if how != Shutdown::Read {
             state.write_closed = true;
-            if self.kind != DGRAM {
-                if let Some(peer) = &state.peer {
-                    peer.inbox.lock().eof = true;
-                }
-            }
         }
-        super::request_poll();
+        let peer = state.peer.as_ref().map(|peer| {
+            let mut inbox = peer.inbox.lock();
+            if how != Shutdown::Read && self.kind != DGRAM {
+                inbox.eof = true;
+            }
+            inbox.pollers.take(PollEvents::HUP)
+        });
+        drop(state);
+        drop((woken, peer));
     }
+
     fn peer(&self, state: &State) -> Peer {
         Peer {
             inbox: self.inbox.clone(),
@@ -187,6 +199,15 @@ impl EdgeSource for Endpoint {
         }
         (ready, sequence)
     }
+
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        let state = self.state.lock();
+        let output = PollEvents::OUT.bits();
+        self.inbox.lock().pollers.add(poller, events & !output);
+        if let Some(peer) = &state.peer {
+            peer.inbox.lock().pollers.add(poller, events & output);
+        }
+    }
 }
 
 impl Drop for Endpoint {
@@ -211,6 +232,14 @@ pub struct Target(Weak<Endpoint>);
 impl Target {
     fn upgrade(&self) -> KResult<Arc<Endpoint>> {
         self.0.upgrade().ok_or(Errno::ECONNREFUSED)
+    }
+
+    /// Wait for space in the queue or backlog of the target.
+    pub(crate) fn subscribe(&self, poller: &Poller) {
+        if let Some(end) = self.0.upgrade() {
+            let mut inbox = end.inbox.lock();
+            inbox.pollers.add(poller, PollEvents::OUT.bits());
+        }
     }
 }
 
@@ -348,8 +377,14 @@ impl UnixSocket {
         if self.kind() == DGRAM {
             let peer = other.peer(&other.state.lock());
             let mut state = self.end.state.lock();
-            self.end.inbox.lock().only_from = Some(peer.inode);
+            let woken = {
+                let mut inbox = self.end.inbox.lock();
+                inbox.only_from = Some(peer.inode);
+                inbox.pollers.take(PollEvents::HUP)
+            };
             state.peer = Some(peer);
+            drop(state);
+            drop(woken);
             return Ok(());
         }
         if Arc::ptr_eq(&self.end, &other) {
@@ -380,14 +415,19 @@ impl UnixSocket {
         }
         server.pending.push_back(child);
         server.connections = server.connections.wrapping_add(1);
-        super::request_poll();
+        let connected = self.end.inbox.lock().pollers.take(PollEvents::HUP);
+        let accepting = other.inbox.lock().pollers.take(PollEvents::IN);
+        drop((client, server));
+        drop((connected, accepting));
         Ok(())
     }
     pub fn accept(&self) -> KResult<Box<dyn Socket>> {
         let mut state = self.end.state.lock();
         state.backlog.ok_or(Errno::EINVAL)?;
         let child = state.pending.pop_front().ok_or(Errno::EAGAIN)?;
-        super::request_poll();
+        let woken = self.end.inbox.lock().pollers.take(PollEvents::OUT);
+        drop(state);
+        drop(woken);
         Ok(Box::new(child))
     }
 
@@ -436,6 +476,7 @@ impl UnixSocket {
         let first = n.min(a.len());
         buf[..first].copy_from_slice(&a[..first]);
         buf[first..n].copy_from_slice(&b[..n - first]);
+        let mut woken = Default::default();
         if flags & 2 == 0 {
             let drain = if self.kind() == STREAM { n } else { len };
             inbox.data.drain(..drain);
@@ -445,8 +486,10 @@ impl UnixSocket {
                 inbox.controls.pop_front();
                 inbox.queued_fds -= files.len();
             }
-            super::request_poll();
+            woken = inbox.pollers.take(PollEvents::OUT);
         }
+        drop((inbox, state));
+        drop(woken);
         let size = if flags & 0x20 != 0 && self.kind() != STREAM {
             len
         } else {
@@ -537,7 +580,10 @@ impl UnixSocket {
         if n != 0 || record {
             peer.writes = peer.writes.wrapping_add(1);
         }
-        super::request_poll();
+        let woken = peer.pollers.take(PollEvents::IN);
+        drop(peer);
+        drop(state);
+        drop(woken);
         Ok(n)
     }
 }
@@ -583,6 +629,9 @@ impl Socket for UnixSocket {
     }
     fn poll(&self) -> KResult<PollStatus> {
         Ok(self.end.status(0).0)
+    }
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        self.end.subscribe(events, poller);
     }
     fn read(&self, buf: &mut [u8]) -> KResult<(usize, Option<SocketAddr>)> {
         self.receive(buf, 0).map(|(n, _)| (n, None))

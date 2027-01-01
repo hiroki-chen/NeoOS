@@ -11,6 +11,7 @@ use crate::{
     arch::{interrupt::timer::tick_microsecond, io::write_serial},
     error::{Errno, KResult},
     fs::INODE_COUNT,
+    process::poller::Poller,
     process::scheduler::wait_for_interrupt,
     process::{search_by_group_id, thread::current},
     signal::{send_signal, SigInfo, Signal, SIG_IGN},
@@ -18,7 +19,9 @@ use crate::{
     sys::{poll_mask, PollEvents},
 };
 
+mod line;
 mod pty;
+use line::Line;
 pub use pty::{open, Pty, Session};
 
 lazy_static! {
@@ -493,6 +496,18 @@ impl Input {
         }
     }
 
+    fn master_status(&self) -> PollStatus {
+        PollStatus {
+            read: !self.output.is_empty() || self.packet_status != 0,
+            write: !self.stopped(true) && self.room_for_input(),
+            error: false,
+        }
+    }
+
+    fn slaves_closed(&self) -> bool {
+        self.opened && self.slaves == 0
+    }
+
     fn readable(&self) -> bool {
         if self.modes().contains(LocalModes::ICANON) {
             !self.records.is_empty()
@@ -556,7 +571,7 @@ struct ReadTimer {
 }
 
 pub struct TtyInode {
-    input: Mutex<Input>,
+    input: Line,
     number: Option<usize>,
 }
 
@@ -575,12 +590,16 @@ impl crate::fs::epoll::EdgeSource for TtyInode {
         }
         (ready, sequence)
     }
+
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        self.input.subscribe(events, poller);
+    }
 }
 
 impl TtyInode {
     pub fn new() -> Self {
         Self {
-            input: Mutex::new(Input::default()),
+            input: Line::console(),
             number: None,
         }
     }
@@ -711,6 +730,7 @@ impl TtyInode {
     // No printing or process table locks in the hardware interrupt path.
     pub fn service(&self) {
         pty::service_hangups();
+        self.input.notify();
         let mut input = self.input.lock();
         if !input.requested_size {
             input.requested_size = true;

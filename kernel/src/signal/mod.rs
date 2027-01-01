@@ -21,6 +21,7 @@ use crate::{
         Process,
     },
     sync::mutex::SpinLockNoInterrupt as Mutex,
+    sys::PollEvents,
 };
 
 /// SIG_DFL specifies the default action for the particular signal. The default actions for various kinds of signals
@@ -438,6 +439,8 @@ pub fn send_signal_locked(process: &mut Process, dest: i64, info: SigInfo) {
         } else {
             process.sig_queue.push_back((info, dest));
         }
+        let woken = process.signal_pollers.lock().take(PollEvents::IN);
+        drop(woken);
     } else if !resumed {
         return;
     }

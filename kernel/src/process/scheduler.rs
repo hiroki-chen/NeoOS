@@ -97,6 +97,11 @@ pub fn notify_waiters() {
     }
 }
 
+/// Wake a task after the next device interrupt or scheduler timer tick.
+pub(crate) fn wake_on_interrupt(waker: &Waker) {
+    WAITERS.lock().push(waker.clone());
+}
+
 /// Sleep until the next device interrupt or scheduler timer tick.
 pub async fn wait_for_interrupt() {
     let mut registered = false;
@@ -105,7 +110,7 @@ pub async fn wait_for_interrupt() {
             return Poll::Ready(());
         }
         registered = true;
-        WAITERS.lock().push(cx.waker().clone());
+        wake_on_interrupt(cx.waker());
         Poll::Pending
     })
     .await

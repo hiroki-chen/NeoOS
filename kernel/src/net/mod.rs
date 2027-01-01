@@ -1,7 +1,6 @@
 //! The network stacks including socket.
 
-use crate::process::scheduler::wait_for_interrupt;
-use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, task::Wake, vec::Vec};
 use lazy_static::lazy_static;
 use num_enum::TryFromPrimitive;
 use rcore_fs::vfs::PollStatus;
@@ -15,15 +14,17 @@ use core::{
     any::Any,
     net::{SocketAddr, SocketAddrV4},
     sync::atomic::{AtomicBool, Ordering},
+    task::Waker,
     time::Duration,
 };
 
 use crate::{
-    arch::interrupt::timer::tick_microsecond,
+    arch::interrupt::timer::monotonic,
     drivers::NETWORK_DRIVERS,
     error::{Errno, KResult},
+    process::poller::{wait, Poller, Pollers},
     sync::mutex::SpinLock as Mutex,
-    sys::SocketOptions,
+    sys::{PollEvents, SocketOptions},
 };
 
 pub(crate) mod arp;
@@ -153,35 +154,81 @@ pub fn service_io() {
     namespace::poll();
 }
 
+/// Repeat an operation that returns EAGAIN until the socket is ready.
 pub async fn retry<T>(
     socket: &dyn Socket,
     flags: u64,
     write: bool,
+    op: impl FnMut() -> KResult<T>,
+) -> KResult<T> {
+    let events = if write {
+        PollEvents::OUT
+    } else {
+        PollEvents::IN
+    };
+    let subscribe = |poller: &Poller| socket.subscribe(events.bits(), poller);
+    retry_on(socket, flags, write, subscribe, op).await
+}
+
+/// Like `retry`, for an operation that waits for another object.
+pub(crate) async fn retry_on<T>(
+    socket: &dyn Socket,
+    flags: u64,
+    write: bool,
+    subscribe: impl Fn(&Poller),
     mut op: impl FnMut() -> KResult<T>,
 ) -> KResult<T> {
+    if flags & 0x40 != 0 || socket.nonblocking() {
+        return op();
+    }
     let timeout = if write {
         socket.write_timeout()
     } else {
         socket.timeout()
     };
-    let deadline = timeout.map(|t| tick_microsecond().saturating_add(t));
-    loop {
-        match op() {
-            Err(Errno::EAGAIN)
-                if flags & 0x40 == 0
-                    && !socket.nonblocking()
-                    && deadline.is_none_or(|end| tick_microsecond() < end) =>
-            {
-                if !write {
-                    if let Some(tcp) = socket.as_any_ref().downcast_ref::<TcpStream>() {
-                        tcp.wait_receive(deadline.is_some()).await;
-                        continue;
-                    }
-                }
-                wait_for_interrupt().await
-            }
-            result => return result,
+    let deadline = timeout.map(|t| monotonic().saturating_add(t));
+    wait(deadline, |poller| {
+        if let Some(poller) = poller {
+            subscribe(poller);
         }
+        match op() {
+            Err(Errno::EAGAIN) => None,
+            result => Some(result),
+        }
+    })
+    .await
+    .unwrap_or(Err(Errno::EAGAIN))
+}
+
+// smoltcp keeps a single waker per socket and direction. Fan it out to all
+// waiting calls, including those of other processes sharing a description.
+struct Waiting(Mutex<Pollers>);
+
+impl Wake for Waiting {
+    fn wake(self: Arc<Self>) {
+        let woken = self.0.lock().take(PollEvents::HUP);
+        drop(woken);
+    }
+}
+
+struct Direction {
+    waiting: Arc<Waiting>,
+    waker: Waker,
+}
+
+impl Default for Direction {
+    fn default() -> Self {
+        let waiting = Arc::new(Waiting(Mutex::new(Pollers::new())));
+        let waker = waiting.clone().into();
+        Self { waiting, waker }
+    }
+}
+
+impl Direction {
+    /// Register the returned waker with smoltcp under the socket-set lock.
+    fn subscribe(&self, poller: &Poller) -> &Waker {
+        self.waiting.0.lock().add(poller, 0);
+        &self.waker
     }
 }
 
@@ -266,6 +313,12 @@ pub trait Socket: Send + Sync {
     /// Polls this socket.
     fn poll(&self) -> KResult<PollStatus> {
         Err(Errno::EINVAL)
+    }
+
+    /// Wake the poller when the socket may have become ready for the events
+    /// or hung up. By default, check it after each interrupt or timer tick.
+    fn subscribe(&self, _events: u16, poller: &Poller) {
+        poller.tick();
     }
 
     /// Reads from this socket.

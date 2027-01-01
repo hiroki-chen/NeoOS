@@ -6,6 +6,7 @@ pub mod epoll {
     pub type Description = std::sync::Weak<dyn Send + Sync>;
     pub trait EdgeSource: Send + Sync {
         fn edge(&self, mask: u16) -> (u16, u64);
+        fn subscribe(&self, events: u16, poller: &crate::process::poller::Poller);
     }
 }
 

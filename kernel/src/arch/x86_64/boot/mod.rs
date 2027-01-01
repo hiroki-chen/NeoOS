@@ -10,7 +10,7 @@ use crate::{
     arch::{
         acpi::init_acpi,
         cpu::{cpu_id, init_cpu, measure_frequency, print_cpu_topology, AP_UP_NUM, CPU_NUM},
-        interrupt::init_interrupt_all,
+        interrupt::{init_interrupt_all, timer::synchronize_clock},
         mm::paging::{init_kernel_page_table, init_mm},
         timer::{init_apic_timer, TimerSource, TIMER_SOURCE},
     },
@@ -137,6 +137,7 @@ pub unsafe extern "C" fn _start(header: *const Header) -> ! {
         spin_loop();
     }
     super::cpu::enable_tsc_aux();
+    synchronize_clock();
 
     kmain();
 }
@@ -175,6 +176,7 @@ pub unsafe extern "C" fn _start_ap(ap_header: *mut ApHeader) -> ! {
     }
 
     AP_UP_NUM.fetch_add(0x1, Ordering::Release);
+    synchronize_clock();
 
     // Jump into the main routine.
     kmain();

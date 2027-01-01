@@ -1,28 +1,20 @@
 //! TCP operations make one attempt. The syscall layer waits without owning
 //! the process, interface or socket-set lock.
 use super::{
-    convert_addr, Handle, NetNamespace, Network, Shutdown, Socket as SocketTrait, SocketSets,
-    SocketType,
+    convert_addr, Direction, Handle, NetNamespace, Network, Shutdown, Socket as SocketTrait,
+    SocketSets, SocketType,
 };
 use crate::{
     arch::interrupt::timer::tick_microsecond,
     error::{Errno, KResult},
+    process::poller::Poller,
     sync::mutex::SpinLock as Mutex,
-    sys::SocketOptions,
+    sys::{PollEvents, SocketOptions},
 };
-use alloc::{
-    boxed::Box,
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-    task::Wake,
-    vec,
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::{
     any::Any,
-    future::{poll_fn, Future},
     net::{Ipv4Addr, SocketAddr},
-    task::{Poll, Waker},
     time::Duration,
 };
 
@@ -105,23 +97,11 @@ enum Phase {
     Failed(Errno),
 }
 
-// smoltcp has a single receive waker per socket. Fan it out to all
-// blocked readers, including other processes sharing this description.
-// Weak registrations cannot keep a cancelled syscall or task alive.
-struct Readers(Mutex<Vec<Weak<Waker>>>);
-impl Wake for Readers {
-    fn wake(self: Arc<Self>) {
-        let pending = core::mem::take(&mut *self.0.lock());
-        for reader in pending.into_iter().filter_map(|r| r.upgrade()) {
-            reader.wake_by_ref();
-        }
-    }
-}
-
 #[derive(Default)]
 struct Inner {
     ns: NetNamespace,
-    readers: Option<Arc<Readers>>,
+    recv: Direction,
+    send: Direction,
     phase: Phase,
     local: Option<SocketAddr>,
     peer: Option<SocketAddr>,
@@ -216,6 +196,33 @@ impl Inner {
         }
         Ok(ready)
     }
+
+    fn subscribe(&mut self, set: &mut SocketSets, events: u16, poller: &Poller) {
+        // This may replace closed listeners. Register with the new ones.
+        if matches!(self.phase, Phase::Listening(_)) && self.ready(set).is_err() {
+            return poller.tick();
+        }
+        let handles = match &self.phase {
+            Phase::Listening(handles) => handles.as_slice(),
+            Phase::Connecting(h, end) => {
+                poller.wake_at(*end);
+                core::slice::from_ref(h)
+            }
+            Phase::Connected(h) => core::slice::from_ref(h),
+            // Both are always ready.
+            Phase::New | Phase::Failed(_) => return poller.tick(),
+        };
+        // State changes, including a reset, wake both directions.
+        let recv = self.recv.subscribe(poller);
+        let send = (events & PollEvents::OUT.bits() != 0).then(|| self.send.subscribe(poller));
+        for &h in handles {
+            let s = set.get_mut::<Socket>(h);
+            s.register_recv_waker(recv);
+            if let Some(send) = send {
+                s.register_send_waker(send);
+            }
+        }
+    }
 }
 
 impl Drop for Inner {
@@ -277,44 +284,6 @@ impl TcpStream {
         }
     }
 
-    pub(super) async fn wait_receive(&self, timed: bool) {
-        let mut registration = None;
-        let mut timer = core::pin::pin!(crate::process::scheduler::wait_for_interrupt());
-        poll_fn(|cx| {
-            if registration.is_some() {
-                return Poll::Ready(());
-            }
-            let mut inner = self.inner.lock();
-            let Phase::Connected(h) = inner.phase else {
-                // accept and the handshake still need scheduler timer ticks.
-                return timer.as_mut().poll(cx);
-            };
-            let mut sets = self.ns.sets().lock();
-            let socket = sets.get_mut::<Socket>(h);
-            // Check again under the poll lock so FIN cannot arrive between
-            // the unsuccessful read and registration.
-            if inner.read_closed || socket.can_recv() || !socket.may_recv() {
-                return Poll::Ready(());
-            }
-            let readers = inner
-                .readers
-                .get_or_insert_with(|| Arc::new(Readers(Mutex::new(Vec::new()))));
-            let waiter = Arc::new(cx.waker().clone());
-            {
-                let mut list = readers.0.lock();
-                list.retain(|w| w.strong_count() != 0);
-                list.push(Arc::downgrade(&waiter));
-            }
-            registration = Some(waiter);
-            socket.register_recv_waker(&readers.clone().into());
-            if timed {
-                return timer.as_mut().poll(cx);
-            }
-            Poll::Pending
-        })
-        .await
-    }
-
     pub fn finish_connect(&self) -> KResult<()> {
         self.inner
             .lock()
@@ -340,7 +309,8 @@ impl TcpStream {
         drop(set);
         let child = Inner {
             ns: self.ns.clone(),
-            readers: None,
+            recv: Direction::default(),
+            send: Direction::default(),
             phase: Phase::Connected(h),
             local,
             peer,
@@ -385,6 +355,11 @@ impl SocketTrait for TcpStream {
             }
         }
         Ok(status)
+    }
+
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        let mut inner = self.inner.lock();
+        inner.subscribe(&mut self.ns.sets().lock(), events, poller);
     }
 
     fn read_shutdown(&self) -> bool {
@@ -495,6 +470,8 @@ impl SocketTrait for TcpStream {
                 handles.push(set.add(net, listener(local, net)?));
             }
         }
+        // Calls already waiting have to register with the new listeners.
+        inner.recv.waker.wake_by_ref();
         Ok(())
     }
 
@@ -552,9 +529,7 @@ impl SocketTrait for TcpStream {
         let h = inner.connected(&mut set)?;
         if how != Shutdown::Write {
             inner.read_closed = true;
-            if let Some(readers) = inner.readers.take() {
-                readers.wake();
-            }
+            inner.recv.waker.wake_by_ref();
         }
         if how != Shutdown::Read {
             inner.write_closed = true;

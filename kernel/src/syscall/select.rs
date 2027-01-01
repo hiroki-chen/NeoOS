@@ -2,11 +2,11 @@
 use alloc::vec;
 use core::time::Duration;
 
-use super::fs::{readiness, write_user_record};
+use super::fs::{readiness, subscribe, write_user_record};
 use crate::{
     arch::interrupt::{timer::monotonic, SYSCALL_REGS_NUM},
     error::{Errno, KResult},
-    process::{scheduler::wait_for_interrupt, thread::Thread},
+    process::{poller::wait, thread::Thread},
     signal::SigSet,
     sys::PollEvents,
 };
@@ -82,63 +82,68 @@ pub(super) async fn select(
         temporary_mask(thread, arg[0], arg[1])?;
     }
     let mut result = vec![[0u64; 3]; words];
-    loop {
+    let ready = wait(end, |poller| {
         let mut ready = 0;
-        {
-            let process = thread.parent.lock();
-            let files = thread.files.read();
-            for (i, &[read, write, except]) in sets.iter().enumerate() {
-                let mut active = read | write | except;
-                while active != 0 {
-                    let bit = active.trailing_zeros();
-                    let mask = 1u64 << bit;
-                    active &= !mask;
-                    let file = files
-                        .get(&((i * 64 + bit as usize) as u64))
-                        .ok_or(Errno::EBADF)?;
-                    let events = PollEvents::from_bits_truncate(readiness(
-                        &process,
-                        file,
-                        (PollEvents::IN | PollEvents::OUT | PollEvents::PRI).bits(),
-                    ));
-                    if read & mask != 0
-                        && events.intersects(PollEvents::IN | PollEvents::ERR | PollEvents::HUP)
-                    {
-                        result[i][0] |= mask;
-                        ready += 1;
-                    }
-                    if write & mask != 0 && events.intersects(PollEvents::OUT | PollEvents::ERR) {
-                        result[i][1] |= mask;
-                        ready += 1;
-                    }
-                    if except & mask != 0 && events.contains(PollEvents::PRI) {
-                        result[i][2] |= mask;
-                        ready += 1;
-                    }
-                }
-            }
-        }
-        if ready != 0 || end.is_some_and(|deadline| monotonic() >= deadline) {
-            for (column, &addr) in args[1..4].iter().enumerate() {
-                if addr != 0 && words != 0 {
-                    let output = thread.vm().lock().get_mut_slice::<u64>(addr, words)?;
-                    for (bits, row) in output.iter_mut().zip(&result) {
-                        *bits = row[column];
-                    }
-                }
-            }
-            if let Some(deadline) = end {
-                let left = deadline.saturating_sub(monotonic());
-                let sub = if pselect {
-                    left.subsec_nanos()
-                } else {
-                    left.subsec_micros()
+        let process = thread.parent.lock();
+        let files = thread.files.read();
+        for (i, &[read, write, except]) in sets.iter().enumerate() {
+            let mut active = read | write | except;
+            while active != 0 {
+                let bit = active.trailing_zeros();
+                let mask = 1u64 << bit;
+                active &= !mask;
+                let Some(file) = files.get(&((i * 64 + bit as usize) as u64)) else {
+                    return Some(Err(Errno::EBADF));
                 };
-                // Linux still reports readiness when the timeout is read-only.
-                let _ = write_user_record(thread, args[4], [left.as_secs(), sub as u64]);
+                if let Some(poller) = poller {
+                    let mut events = PollEvents::empty();
+                    events.set(PollEvents::IN, read & mask != 0);
+                    events.set(PollEvents::OUT, write & mask != 0);
+                    events.set(PollEvents::PRI, except & mask != 0);
+                    subscribe(&process, file, events.bits(), poller);
+                }
+                let events = PollEvents::from_bits_truncate(readiness(
+                    &process,
+                    file,
+                    (PollEvents::IN | PollEvents::OUT | PollEvents::PRI).bits(),
+                ));
+                if read & mask != 0
+                    && events.intersects(PollEvents::IN | PollEvents::ERR | PollEvents::HUP)
+                {
+                    result[i][0] |= mask;
+                    ready += 1;
+                }
+                if write & mask != 0 && events.intersects(PollEvents::OUT | PollEvents::ERR) {
+                    result[i][1] |= mask;
+                    ready += 1;
+                }
+                if except & mask != 0 && events.contains(PollEvents::PRI) {
+                    result[i][2] |= mask;
+                    ready += 1;
+                }
             }
-            return Ok(ready);
         }
-        wait_for_interrupt().await;
+        (ready != 0).then_some(Ok(ready))
+    })
+    .await
+    .unwrap_or(Ok(0))?;
+    for (column, &addr) in args[1..4].iter().enumerate() {
+        if addr != 0 && words != 0 {
+            let output = thread.vm().lock().get_mut_slice::<u64>(addr, words)?;
+            for (bits, row) in output.iter_mut().zip(&result) {
+                *bits = row[column];
+            }
+        }
     }
+    if let Some(deadline) = end {
+        let left = deadline.saturating_sub(monotonic());
+        let sub = if pselect {
+            left.subsec_nanos()
+        } else {
+            left.subsec_micros()
+        };
+        // Linux still reports readiness when the timeout is read-only.
+        let _ = write_user_record(thread, args[4], [left.as_secs(), sub as u64]);
+    }
+    Ok(ready)
 }

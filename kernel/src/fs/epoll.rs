@@ -3,7 +3,11 @@
 use super::{eventfd::EventFd, file::FileObject, pipe::PipeEnd};
 use crate::{
     error::{Errno, KResult},
-    process::{thread::Thread, Process},
+    process::{
+        poller::{Poller, Pollers},
+        thread::Thread,
+        Process,
+    },
     sync::mutex::SpinLockNoInterrupt as Mutex,
     sys::{EpollEvent, EpollFlags as Flags, EpollOp, PollEvents},
 };
@@ -43,6 +47,8 @@ fn identity(target: &Description) -> usize {
 /// drain and refill can both finish before after_io observes the queue.
 pub(crate) trait EdgeSource: Send + Sync {
     fn edge(&self, mask: u16) -> (u16, u64);
+    /// Wake the poller on any change to the results of `edge`.
+    fn subscribe(&self, events: u16, poller: &Poller);
 }
 
 // After fork the last descriptor may belong to a different process.
@@ -110,6 +116,8 @@ impl Drop for Watch {
 struct Interests {
     watches: BTreeMap<Key, Watch>,
     next: Key,
+    // Calls waiting for this set. They must also watch new descriptors.
+    pollers: Pollers,
 }
 
 #[derive(Clone)]
@@ -229,6 +237,9 @@ impl EpollInstance {
                 trigger,
             },
         );
+        let waiting = set.pollers.take(PollEvents::IN);
+        drop(set);
+        drop(waiting);
         Ok(0)
     }
 
@@ -247,6 +258,56 @@ impl EpollInstance {
 
     pub fn readable(&self, p: &Process) -> bool {
         scan(&self.set, p, &mut Vec::new(), 0, 0)
+    }
+
+    /// Register with every watched object, then `collect` or `readable`.
+    pub(crate) fn subscribe(&self, p: &Process, poller: &Poller) {
+        subscribe(&self.set, p, poller, 0);
+    }
+}
+
+// After fork or dup the description may be open under another number.
+fn watched<'a>(files: &'a BTreeMap<u64, FileObject>, key: &Key) -> Option<&'a FileObject> {
+    let matches = |file: &&FileObject| identity(&description(file)) == key.1;
+    files
+        .get(&key.0)
+        .filter(matches)
+        .or_else(|| files.values().find(matches))
+}
+
+fn subscribe(set: &Set, p: &Process, poller: &Poller, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let mut set = set.lock();
+    set.pollers.add(poller, PollEvents::IN.bits());
+    for (key, w) in &set.watches {
+        if w.disabled || w.target.strong_count() == 0 {
+            continue;
+        }
+        let flags = w.event.events;
+        let mask = flags.bits() as u16;
+        if let Trigger::Notified { source, .. } = &w.trigger {
+            if let Some(source) = source.upgrade() {
+                source.subscribe(mask, poller);
+            }
+            continue;
+        }
+        if matches!(w.trigger, Trigger::Edge(_)) {
+            // after_io can rearm this watch without an event from the object.
+            poller.tick();
+        }
+        if let Some(child) = &w.nested {
+            if let Some(child) = child.upgrade() {
+                subscribe(&child, p, poller, depth + 1);
+            }
+            continue;
+        }
+        match watched(&p.files.read(), key) {
+            Some(file) => crate::syscall::subscribe(p, file, mask, poller),
+            // A received or duplicated descriptor can make it visible.
+            None => poller.tick(),
+        }
     }
 }
 
@@ -291,13 +352,8 @@ fn scan(set: &Set, p: &Process, out: &mut Vec<EpollEvent>, max: usize, depth: us
                     0
                 }
             } else {
-                let matches = |file: &&FileObject| identity(&description(file)) == key.1;
                 let files = p.files.read();
-                let Some(file) = files
-                    .get(&key.0)
-                    .filter(matches)
-                    .or_else(|| files.values().find(matches))
-                else {
+                let Some(file) = watched(&files, &key) else {
                     continue;
                 };
                 crate::syscall::readiness(p, file, mask)

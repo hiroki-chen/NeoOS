@@ -20,11 +20,14 @@ use fs::epoll;
 mod fd;
 mod fs;
 mod pipe_tests;
+mod poll_tests;
 #[path = "../../kernel/src/sync/rcu.rs"]
 mod rcu;
 mod rcu_tests;
 #[path = "../../kernel/src/sys/mod.rs"]
 mod sys;
+#[path = "../../kernel/src/arch/x86_64/tsc_sync.rs"]
+mod tsc_sync;
 mod unix_tests;
 mod sync {
     pub use crate::mutex;
@@ -230,6 +233,10 @@ mod arch {
         pub mod timer {
             pub fn tick_microsecond() -> std::time::Duration {
                 std::time::Duration::ZERO
+            }
+            pub fn monotonic() -> std::time::Duration {
+                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                START.get_or_init(std::time::Instant::now).elapsed()
             }
         }
     }
@@ -659,6 +666,30 @@ fn scheduler_moves_a_yielding_task_to_the_selected_cpu_once() {
     assert!(sched.start_schedule());
     assert!(!sched.start_schedule());
     CPU.set(0);
+}
+
+#[test]
+fn cpus_agree_on_a_clock_unless_one_is_offset() {
+    use std::time::Instant;
+    let epoch = Instant::now();
+    // A lagging CPU is noticed whichever one it is, as is a leading one.
+    for (slow, skew) in [(0, 0), (0, 1), (3, 1), (2, 3)] {
+        let agreement = tsc_sync::Agreement::new();
+        std::thread::scope(|scope| {
+            for cpu in 0..4 {
+                let agreement = &agreement;
+                scope.spawn(move || {
+                    let ahead = if (cpu == slow) == (skew == 3) {
+                        skew
+                    } else {
+                        0
+                    };
+                    let clock = || epoch.elapsed().as_nanos() as u64 + ahead * 5_000_000;
+                    assert_eq!(agreement.check(4, clock), skew == 0);
+                });
+            }
+        });
+    }
 }
 
 #[test]

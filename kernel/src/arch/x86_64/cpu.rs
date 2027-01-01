@@ -50,6 +50,16 @@ pub fn tsc_duration(cycles: u64) -> core::time::Duration {
     core::time::Duration::new(cycles / hz, nanos as u32)
 }
 
+/// Whether the TSC rate is independent of the CPU frequency. Hypervisors
+/// scale the counter themselves, but often hide the CPUID bit from a guest
+/// that could migrate to another host.
+pub fn has_steady_tsc() -> bool {
+    cpuid()
+        .get_advanced_power_mgmt_info()
+        .is_some_and(|info| info.has_invariant_tsc())
+        || cpu_feature_info().is_ok_and(|info| info.has_hypervisor())
+}
+
 /// How many cores are available after AP initialization.
 #[cfg(feature = "multiprocessor")]
 pub static AP_UP_NUM: AtomicUsize = AtomicUsize::new(0usize);

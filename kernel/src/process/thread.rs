@@ -57,6 +57,7 @@ use super::{
     event::EventBus,
     execution::Execution,
     ld::InitInfo,
+    poller::Pollers,
     register,
     scheduler::{Task, SCHEDULER},
     Process, Yield,
@@ -455,6 +456,7 @@ impl Thread {
             exiting: false,
             children: Vec::new(),
             sig_queue: VecDeque::new(),
+            signal_pollers: Mutex::new(Pollers::new()),
             actions: lock.actions,
         }));
 
@@ -666,6 +668,7 @@ impl Thread {
                 exiting: false,
                 children: Vec::new(),
                 sig_queue: VecDeque::new(),
+                signal_pollers: Mutex::new(Pollers::new()),
                 actions: [SigAction::default(); 0x41],
             })),
             inner: Arc::new(Mutex::new(ThreadInner {

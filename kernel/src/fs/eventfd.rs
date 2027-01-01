@@ -5,7 +5,7 @@ use rcore_fs::vfs::{self, FileType, FsError, INode, Metadata, PollStatus, Timesp
 
 use crate::{
     error::{Errno, KResult},
-    process::scheduler::wait_for_interrupt,
+    process::poller::{wait, Poller, Pollers},
     sync::mutex::SpinLockNoInterrupt as Mutex,
     sys::{poll_mask, PollEvents},
 };
@@ -19,6 +19,7 @@ struct Counter {
     value: u64,
     writes: u64,
     reads: u64,
+    pollers: Pollers,
 }
 
 impl Counter {
@@ -63,6 +64,7 @@ impl EventFd {
                 value: initial.into(),
                 writes: 0,
                 reads: 0,
+                pollers: Pollers::new(),
             }),
             semaphore,
             inode: super::INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize,
@@ -70,8 +72,12 @@ impl EventFd {
     }
 
     /// Kernel buffer only. Failure cannot consume a count or an edge.
+    /// Leave it to the ordinary path to wake pollers and blocked calls.
     pub(crate) fn try_ready(&self, write: bool, bytes: &mut [u8; 8]) -> Option<()> {
         let mut counter = self.counter.try_lock()?;
+        if counter.pollers.waiting(peer(write)) {
+            return None;
+        }
         if write {
             counter.add(u64::from_ne_bytes(*bytes))
         } else {
@@ -82,20 +88,11 @@ impl EventFd {
 
     pub async fn read(&self, buf: &mut [u8], nonblocking: bool) -> KResult<usize> {
         let dst = buf.first_chunk_mut::<8>().ok_or(Errno::EINVAL)?;
-        loop {
-            {
-                let mut counter = self.counter.lock();
-                if let Some(n) = counter.take(self.semaphore) {
-                    drop(counter);
-                    *dst = n.to_ne_bytes();
-                    return Ok(8);
-                }
-            }
-            if nonblocking {
-                return Err(Errno::EAGAIN);
-            }
-            wait_for_interrupt().await;
-        }
+        let n = self
+            .transfer(false, nonblocking, |c| c.take(self.semaphore))
+            .await?;
+        *dst = n.to_ne_bytes();
+        Ok(8)
     }
 
     pub async fn write(&self, buf: &[u8], nonblocking: bool) -> KResult<usize> {
@@ -103,18 +100,40 @@ impl EventFd {
         if value == u64::MAX {
             return Err(Errno::EINVAL);
         }
-        loop {
-            {
-                let mut counter = self.counter.lock();
-                if counter.add(value).is_some() {
-                    return Ok(8);
-                }
+        self.transfer(true, nonblocking, |c| c.add(value)).await?;
+        Ok(8)
+    }
+
+    async fn transfer<T>(
+        &self,
+        write: bool,
+        nonblocking: bool,
+        attempt: impl Fn(&mut Counter) -> Option<T>,
+    ) -> KResult<T> {
+        let attempt = |poller: Option<&Poller>| {
+            let mut counter = self.counter.lock();
+            if let Some(poller) = poller {
+                counter.pollers.add(poller, peer(!write).bits());
             }
-            if nonblocking {
-                return Err(Errno::EAGAIN);
-            }
-            wait_for_interrupt().await;
+            let value = attempt(&mut counter)?;
+            let polled = counter.pollers.take(peer(write));
+            drop(counter);
+            drop(polled);
+            Some(value)
+        };
+        if nonblocking {
+            return attempt(None).ok_or(Errno::EAGAIN);
         }
+        wait(None, attempt).await.ok_or(Errno::EAGAIN)
+    }
+}
+
+/// The event a successful write or read announces to others.
+fn peer(write: bool) -> PollEvents {
+    if write {
+        PollEvents::IN
+    } else {
+        PollEvents::OUT
     }
 }
 
@@ -132,6 +151,10 @@ impl super::epoll::EdgeSource for EventFd {
             sequence = sequence.wrapping_add(counter.reads);
         }
         (poll_mask(mask, counter.status(), false), sequence)
+    }
+
+    fn subscribe(&self, events: u16, poller: &Poller) {
+        self.counter.lock().pollers.add(poller, events);
     }
 }
 
