@@ -12,10 +12,11 @@ use crate::{
         boot::_start_ap,
         cpu::{ApHeader, BSP_ID, CPU_NUM},
         interrupt::ipi::{send_init_ipi, send_startup_ipi},
-        mm::paging::{KernelPageTable, PageTableBehaviors},
+        mm::paging::KernelPageTable,
         PAGE_SIZE,
     },
     error::KResult,
+    hal::PageTableBehaviors,
     memory::{allocate_frame_contiguous, atomic_memset, phys_to_virt, read_at},
 };
 

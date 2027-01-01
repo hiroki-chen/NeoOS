@@ -15,7 +15,13 @@ use x86_64::registers::{
     model_specific::Efer,
 };
 
-use crate::{__guard_bottom, __guard_top, memory::check_within_stack};
+use crate::{__guard_bottom, __guard_top, arch::PAGE_SIZE};
+
+/// Checks whether the given address is within the kernel stack.
+#[inline(always)]
+fn check_within_stack(bp: u64) -> bool {
+    (0xFFFF_FFFF_F000_0000..=0xFFFF_FFFF_F000_0000 + 512 * PAGE_SIZE as u64).contains(&bp)
+}
 
 lazy_static! {
     pub static ref UNWIND_DEPTH: usize = option_env!("RUST_BACKTRACE")
@@ -141,6 +147,12 @@ impl Frame {
 // should be `Send` as well.
 unsafe impl Send for Frame {}
 unsafe impl Sync for Frame {}
+
+/// Log the chain of callers after a panic.
+#[inline(always)]
+pub fn backtrace() {
+    Frame::new().unwind(*UNWIND_DEPTH);
+}
 
 /// Dumps all the control registers.
 ///

@@ -12,11 +12,11 @@ use crate::{
         cpu::{cpu_id, init_cpu, measure_frequency, print_cpu_topology, AP_UP_NUM, CPU_NUM},
         interrupt::{init_interrupt_all, timer::synchronize_clock},
         mm::paging::{init_kernel_page_table, init_mm},
+        rtc::init_rtc,
+        serial::init_all_serial_ports,
         timer::{init_apic_timer, TimerSource, TIMER_SOURCE},
     },
-    drivers::{
-        keyboard::init_keyboard, pci_bus::init_pci, rtc::init_rtc, serial::init_all_serial_ports,
-    },
+    drivers::{keyboard::init_keyboard, pci_bus::init_pci},
     kmain,
     logging::init_env_logger,
     memory::{init_heap, phys_to_virt},
@@ -61,7 +61,7 @@ pub unsafe extern "C" fn _start(header: *const Header) -> ! {
     } else {
         None
     };
-    crate::random::init(firmware_seed);
+    crate::random::init("UEFI RNG", firmware_seed);
 
     // Print boot header.
     kdebug!("boot header:\n{:#x?}", header);

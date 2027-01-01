@@ -111,14 +111,12 @@ const ARCH_GET_GS: u64 = 0x1004;
 /// int syscall(SYS_arch_prctl, int code, unsigned long addr);
 /// int syscall(SYS_arch_prctl, int code, unsigned long *addr);
 /// ```
+#[cfg(target_arch = "x86_64")]
 pub fn sys_arch_prctl(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    #[cfg(not(target_arch = "x86_64"))]
-    compile_error!("arch_prctl cannot be implemented on other platforms.");
-
     let code = syscall_registers[0];
     let addr = syscall_registers[1];
     match code {
@@ -292,7 +290,10 @@ pub(super) fn try_monotonic(
     addr: u64,
     cached: &mut Option<crate::utils::ptr::Ptr<Timespec>>,
 ) -> Option<u64> {
-    use crate::arch::{mm::paging::PageTableBehaviors, PAGE_SIZE};
+    use crate::{
+        arch::PAGE_SIZE,
+        hal::{PageTableBehaviors, VirtAddr},
+    };
 
     if !cached.as_ref().is_some_and(|p| p.as_ptr() as u64 == addr) {
         if addr as usize % PAGE_SIZE > PAGE_SIZE - size_of::<Timespec>() {
@@ -301,10 +302,7 @@ pub(super) fn try_monotonic(
         let space = thread.vm();
         let mut vm = space.try_lock()?;
         let ptr = vm.get_mut_ptr(addr).ok()?;
-        let entry = vm
-            .page_table()
-            .get_entry(x86_64::VirtAddr::new(addr))
-            .ok()?;
+        let entry = vm.page_table().get_entry(VirtAddr::new(addr)).ok()?;
         if !entry.present() || !entry.user() || !entry.writable() {
             return None;
         }
@@ -457,7 +455,7 @@ pub async fn sys_reboot(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResu
         .sync()
         .map_err(crate::error::fserror_to_kerror)?;
     crate::kinfo!("init: filesystem synced, restart={restart}");
-    crate::arch::acpi::power_control(restart)?;
+    crate::arch::power::control(restart)?;
     // Hardware can take a moment to complete the request.
     let deadline = tick_microsecond() + Duration::from_secs(1);
     while tick_microsecond() < deadline {
@@ -466,7 +464,7 @@ pub async fn sys_reboot(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResu
     Err(Errno::EIO)
 }
 
-/// All three x86-64 entry points use two unsigned 64-bit words, with no padding.
+/// All three entry points use two unsigned 64-bit words, with no padding.
 pub fn sys_rlimit(thread: &Thread, syscall: u64, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
     use crate::process::{credentials::Ids, thread::THREAD_TABLE, KERNEL_PROCESS_LIST};
 

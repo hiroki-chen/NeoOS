@@ -12,6 +12,8 @@ use neoos_next::{abi, trace::*};
 use rcore_fs::vfs::{self, FsError};
 use spin::{Mutex, Once};
 
+// There are no slots without tracepoints.
+#[allow(clippy::absurd_extreme_comparisons)]
 const _: () = assert!(SLOTS <= 32);
 static PROBES: [Once<Arc<Probe>>; SLOTS] = [const { Once::new() }; SLOTS];
 

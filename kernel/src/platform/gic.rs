@@ -1,28 +1,47 @@
-//! GICv3 for one CPU and its private peripheral interrupts.
+//! GICv3 for one CPU.
 use crate::arch::{
-    irq::{Controller, Line, Source},
+    interrupt::controller::{Controller, Line, Source},
     mm,
     mmio::{read, write},
 };
 use alloc::boxed::Box;
 use core::arch::asm;
-use fdt::Fdt;
+use fdt::{node::FdtNode, Fdt};
 
 const FRAME: usize = 0x10000;
 // Distributor and redistributor registers.
 const GICD_CTLR: usize = 0;
 const GICR_TYPER: usize = 8;
 const GICR_WAKER: usize = 0x14;
-// Relative to the redistributor's SGI frame.
-const IGROUPR0: usize = 0x80;
-const ISENABLER0: usize = 0x100;
-const ICENABLER0: usize = 0x180;
+// Relative to the distributor or to the redistributor's SGI frame, which
+// holds the registers of the first 32 interrupts.
+const IGROUPR: usize = 0x80;
+const ISENABLER: usize = 0x100;
+const ICENABLER: usize = 0x180;
 const IPRIORITYR: usize = 0x400;
+/// 64 bits for each shared interrupt.
+const GICD_IROUTER: usize = 0x6000;
+const PRIORITY: u32 = 0xa0a0_a0a0;
 
 struct Gic {
+    shared: usize,
     /// SGI and PPI registers of the boot CPU.
     private: usize,
+    /// The boot CPU in the format of GICD_IROUTER.
+    affinity: u64,
     timer: u32,
+}
+
+/// The first interrupt of a device that is connected to the GIC.
+pub fn interrupt(node: FdtNode) -> Option<u64> {
+    let mut cells = node.property("interrupts")?.value.chunks_exact(4);
+    let mut cell = || Some(u32::from_be_bytes(cells.next()?.try_into().ok()?));
+    let (kind, number) = (cell()?, cell()?);
+    match kind {
+        0 if number < 988 => Some(number as u64 + 32),
+        1 if number < 16 => Some(number as u64 + 16),
+        _ => None,
+    }
 }
 
 /// INTID of the EL1 virtual timer, the third entry by definition of
@@ -36,9 +55,7 @@ fn timer_interrupt(tree: &Fdt) -> Option<u32> {
 }
 
 /// Find the redistributor of the running CPU by its affinity.
-unsafe fn redistributor(base: usize, size: usize) -> Option<usize> {
-    let mpidr: u64;
-    asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack));
+unsafe fn redistributor(base: usize, size: usize, mpidr: u64) -> Option<usize> {
     let affinity = (mpidr & 0xff_ffff) as u32 | (mpidr >> 8) as u32 & 0xff00_0000;
     let mut frame = base;
     while frame + 2 * FRAME <= base + size {
@@ -78,14 +95,17 @@ pub fn probe(tree: &Fdt) -> Option<Box<dyn Controller>> {
         wait();
         write(dist + GICD_CTLR, 1 << 4 | 1 << 1); // and group 1
         wait();
-        let frame = redistributor(redist, size)?;
+        let affinity: u64;
+        asm!("mrs {}, mpidr_el1", out(reg) affinity, options(nomem, nostack));
+        let affinity = affinity & 0xff_00ff_ffff;
+        let frame = redistributor(redist, size, affinity)?;
         write(frame + GICR_WAKER, read(frame + GICR_WAKER) & !2);
         while read(frame + GICR_WAKER) & 4 != 0 {}
         let private = frame + FRAME;
-        write(private + ICENABLER0, u32::MAX);
-        write(private + IGROUPR0, u32::MAX);
+        write(private + ICENABLER, u32::MAX);
+        write(private + IGROUPR, u32::MAX);
         for i in 0..8 {
-            write(private + IPRIORITYR + 4 * i, 0xa0a0_a0a0);
+            write(private + IPRIORITYR + 4 * i, PRIORITY);
         }
         asm!(
             "mrs {tmp}, S3_0_C12_C12_5", // ICC_SRE_EL1.SRE
@@ -99,7 +119,12 @@ pub fn probe(tree: &Fdt) -> Option<Box<dyn Controller>> {
             "isb",
             tmp = out(reg) _, mask = in(reg) 0xf0u64, one = in(reg) 1u64, options(nostack)
         );
-        Some(Box::new(Gic { private, timer }))
+        Some(Box::new(Gic {
+            shared: dist,
+            private,
+            affinity,
+            timer,
+        }))
     }
 }
 
@@ -115,8 +140,22 @@ impl Gic {
 impl Controller for Gic {
     fn enable(&self, source: Source) {
         let id = self.id(source);
-        assert!(id < 32, "shared interrupts are not supported yet");
-        unsafe { write(self.private + ISENABLER0, 1 << id) }
+        let (word, bit) = (id as usize / 32 * 4, 1 << (id % 32));
+        // SAFETY: probe() mapped all registers. Drivers enable their
+        // interrupts one after the other.
+        unsafe {
+            if id < 32 {
+                write(self.private + ISENABLER, bit);
+                return;
+            }
+            let base = self.shared;
+            write(base + IGROUPR + word, read(base + IGROUPR + word) | bit);
+            write(base + IPRIORITYR + id as usize / 4 * 4, PRIORITY);
+            let route = base + GICD_IROUTER + 8 * id as usize;
+            write(route, self.affinity as u32);
+            write(route + 4, (self.affinity >> 32) as u32);
+            write(base + ISENABLER + word, bit);
+        }
     }
 
     fn claim(&self, line: Line) -> Option<Source> {

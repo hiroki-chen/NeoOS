@@ -1,7 +1,6 @@
 use crate::{
     arch,
     arch::cpu::{cpu_id, BSP_ID},
-    debug::{Frame, UNWIND_DEPTH},
     fs,
     logging::print_banner,
     memory, net, process,
@@ -69,15 +68,15 @@ pub fn cpu_idle() -> ! {
             // every interrupt waiter on each handoff would cause a busy loop.
             service = MONOTONIC_TICK.load(Ordering::Relaxed) != tick;
         } else {
-            // Pair the final work check with STI + HLT. An RX interrupt
+            // Pair the final work check with the atomic enable and halt in wait(). An RX interrupt
             // between polling the driver and going idle must not be lost.
-            x86_64::instructions::interrupts::disable();
+            unsafe { arch::interrupt::disable() };
             if primary && net::poll_pending() {
-                x86_64::instructions::interrupts::enable();
+                arch::interrupt::enable();
                 continue;
             }
             SCHEDULER.idle(primary);
-            x86_64::instructions::interrupts::enable();
+            arch::interrupt::enable();
             service = true;
         }
     }
@@ -92,8 +91,7 @@ pub(crate) static ALLOCATOR: IrqSafeAllocator<LockedHeapWithRescue<32>> =
 pub fn panic_unwind(info: &PanicInfo<'_>) -> ! {
     // TODO: Make backtrace more meaningful.
     kerror!("{}", info);
-    let frame = Frame::new();
-    frame.unwind(*UNWIND_DEPTH);
+    arch::debug::backtrace();
     arch::cpu::die();
 }
 

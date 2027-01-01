@@ -35,7 +35,7 @@ thread_local! {
 }
 
 // An IRQ can arrive on this very CPU as soon as the line is unmasked.
-fn enable_irq(irq: u64) {
+pub fn enable_irq(irq: u64) {
     ROOT.with(|root| root.borrow().as_ref().unwrap().dispatch_irq(irq).unwrap());
 }
 

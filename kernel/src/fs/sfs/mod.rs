@@ -23,9 +23,9 @@ pub use structs::*;
 
 use bitvec::{order::Lsb0, vec::BitVec};
 
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[cfg(target_os = "none")]
 use crate::{function, ktrace, kwarn};
-#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+#[cfg(not(target_os = "none"))]
 use log::{trace as ktrace, warn as kwarn};
 
 trait DeviceExt: Device {

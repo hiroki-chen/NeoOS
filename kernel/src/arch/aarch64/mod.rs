@@ -1,109 +1,76 @@
-//! Single-core arm64 Image entry shared by the virtual and Apple boards.
-use crate::platform;
-use buddy_system_allocator::LockedHeap;
+//! AArch64 with 16 KiB pages and 47-bit addresses. One CPU so far. The boards
+//! live in crate::platform.
 use core::{
-    arch::{asm, global_asm},
-    fmt::{self, Write},
-    panic::PanicInfo,
+    arch::global_asm,
+    fmt::{self, Debug, Formatter, LowerHex},
 };
-use fdt::Fdt;
+
+pub mod abi;
+mod boot;
+pub mod cpu;
+pub mod debug;
+pub mod interrupt;
+pub mod mm;
+pub(crate) mod mmio;
+pub mod power;
+pub mod signal;
 
 global_asm!(include_str!("boot.S"));
 
-#[global_allocator]
-static HEAP: LockedHeap<32> = LockedHeap::empty();
+pub const PAGE_SIZE: usize = mm::PAGE;
+pub const PAGE_MASK: usize = !(PAGE_SIZE - 1);
+/// The kernel image is a part of the direct map.
+pub const KERNEL_BASE: u64 = PHYSICAL_MEMORY_START;
+pub const KERNEL_HEAP_SIZE: usize = 0x0100_0000;
+pub const PHYSICAL_MEMORY_START: u64 = mm::OFFSET as u64;
+/// Exclusive end of the addresses that TTBR0 translates.
+pub const USER_MEM_TOP: u64 = 1 << 47;
 
-struct Console;
-impl Write for Console {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        for byte in text.bytes() {
-            if byte == b'\n' {
-                platform::put(b'\r');
+pub const BYTE_LEN: usize = size_of::<u8>();
+pub const WORD_LEN: usize = size_of::<u16>();
+pub const DWORD_LEN: usize = size_of::<u32>();
+pub const QWORD_LEN: usize = size_of::<u64>();
+
+macro_rules! address {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[repr(transparent)]
+        pub struct $name(u64);
+
+        impl $name {
+            pub const fn new(addr: u64) -> Self {
+                Self(addr)
             }
-            platform::put(byte);
+
+            pub const fn as_u64(self) -> u64 {
+                self.0
+            }
+
+            pub const fn align_down(self, align: u64) -> Self {
+                Self(self.0 & !(align - 1))
+            }
         }
-        Ok(())
-    }
-}
 
-pub(crate) fn print(args: fmt::Arguments) {
-    let _ = Console.write_fmt(args);
-}
-
-pub(crate) fn halt() -> ! {
-    loop {
-        unsafe { asm!("wfe", options(nomem, nostack)) }
-    }
-}
-
-pub(crate) fn uptime() -> (u64, u64) {
-    let (count, hz) = (timer::counter(), timer::frequency());
-    (count / hz, count % hz * 1_000_000_000 / hz)
-}
-
-extern "C" {
-    static _start: u8;
-    static __heap_start: u8;
-    static __image_end: u8;
-}
-
-#[no_mangle]
-unsafe extern "C" fn arm_start(dtb: usize, initial_el: usize, tables: usize) -> ! {
-    mm::init(tables);
-    let heap = &raw const __heap_start as usize;
-    HEAP.lock()
-        .init(heap, &raw const __image_end as usize - heap);
-    // The loader must keep the DTB in RAM. arm_early() checked its header.
-    let tree = Fdt::new(mm::device_tree(dtb)).expect("invalid FDT");
-    platform::init_console(&tree);
-    print(format_args!(
-        "{}\nNeoOS {} / {} / EL{} -> EL1\n",
-        include_str!("../../banner.txt"),
-        env!("CARGO_PKG_VERSION"),
-        platform::NAME,
-        initial_el
-    ));
-    let image = &raw const _start as usize;
-    print(format_args!(
-        "Kernel at {image:#x}, physical {:#x}, {} KiB pages\n",
-        mm::virt_to_phys(image),
-        mm::PAGE >> 10
-    ));
-    mm::map_ram(&tree);
-    platform::boot(&tree)
-}
-
-#[no_mangle]
-unsafe extern "C" fn arm_exception(
-    vector: usize,
-    esr: u64,
-    pc: u64,
-    far: u64,
-    status: u64,
-    regs: &mut [usize; 20],
-) {
-    // Entries 4 to 7 come from EL1 and 8 to 11 from 64-bit EL0. ESR_EL1 is
-    // only current for synchronous exceptions.
-    let from_user = vector / 4 == 2;
-    match (vector / 4, vector % 4) {
-        (2, 0) if esr >> 26 == 0x15 => {
-            regs[0] = init::syscall(regs).unwrap_or_else(|e| (-(e as isize)) as usize);
+        impl Debug for $name {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                write!(f, concat!(stringify!($name), "({:#x})"), self.0)
+            }
         }
-        (1 | 2, 1) => irq::dispatch(irq::Line::Irq, from_user),
-        (1 | 2, 2) => irq::dispatch(irq::Line::Fiq, from_user),
-        _ => panic!("exception {vector} ESR={esr:#x} PC={pc:#x} FAR={far:#x} SPSR={status:#x}"),
-    }
+
+        impl LowerHex for $name {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                LowerHex::fmt(&self.0, f)
+            }
+        }
+    };
 }
 
-#[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    print(format_args!("NeoOS panic: {info}\n"));
-    halt()
-}
-
-pub(crate) mod init;
-pub(crate) mod irq;
-pub(crate) mod mm;
-pub(crate) mod mmio;
-mod table;
-pub(crate) mod timer;
+address!(
+    /// A virtual address in either half of the address space.
+    VirtAddr
+);
+address!(
+    /// A physical address. The direct map covers all of them.
+    PhysAddr
+);

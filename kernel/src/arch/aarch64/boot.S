@@ -2,6 +2,10 @@
 .equ OFFSET, 0xffff800000000000     // mm::OFFSET
 .equ TCR0, 17 | 1 << 8 | 1 << 10 | 3 << 12 | 2 << 14
 .equ TCR1, 17 << 16 | 1 << 24 | 1 << 26 | 3 << 28 | 1 << 30
+// The RES1 bits, stack alignment checks (SA, SA0) and the instructions that
+// EL0 may use: UCT, UCI and DZE. WFI and WFE trap, because Apple cores from
+// M4 on lose register state in them.
+.equ SCTLR, 0x30d00800 | 3 << 3 | 1 << 14 | 1 << 15 | 1 << 26
 .section .text.boot, "ax"
 .global _start
 _start:
@@ -30,7 +34,7 @@ boot:
     orr     x2, x2, x3
     msr     hcr_el2, x2
     isb
-    ldr     x4, =0x30d00800
+    ldr     x4, =SCTLR
     cbnz    x3, 1f
     mov     x2, #3
     msr     sctlr_el1, x4
@@ -38,6 +42,12 @@ boot:
 1:  mov     x2, #(3 << 10)
     msr     S3_5_C1_C0_0, x4    // SCTLR_EL12
 2:  msr     cnthctl_el2, x2
+    // Let EL1 and EL0 use SIMD. The layout of CPTR_EL2 depends on E2H.
+    mov     x2, #0x33ff
+    mov     x4, #(3 << 20)
+    cmp     x3, #0
+    csel    x2, x2, x4, eq
+    msr     cptr_el2, x2
     msr     cntvoff_el2, xzr
     // EL1 reads its ID registers from here.
     mrs     x2, midr_el1
@@ -103,6 +113,18 @@ el1:
     msr     vbar_el1, x2
     isb
     mov     x29, xzr
+    // What programs may use: SIMD and the virtual counter, nothing else.
+    mov     x2, #(3 << 20)
+    msr     cpacr_el1, x2
+    mov     x2, #2
+    msr     cntkctl_el1, x2
+    msr     mdscr_el1, xzr
+    msr     tpidrro_el0, xzr
+    mrs     x2, id_aa64mmfr1_el1
+    ubfx    x2, x2, #20, #4
+    cbz     x2, 1f
+    .inst   0xd500409f          // msr pan, #0: the kernel uses user addresses
+1:
 
     // The image runs at its physical address until the MMU is on. Rust code
     // needs relocated pointers even for that first step.
@@ -139,7 +161,7 @@ el1:
     ic      iallu
     dsb     nsh
     isb
-    mrs     x2, sctlr_el1
+    ldr     x2, =SCTLR
     mov     x3, #0x1005     // I, C and M
     orr     x2, x2, x3
     msr     sctlr_el1, x2
@@ -193,48 +215,3 @@ relocate:
     str     x8, [x6, x7]
     b       1b
 2:  ret
-
-.section .text.vectors, "ax"
-.balign 2048
-vectors:
-.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-    .balign 128
-    sub     sp, sp, #176
-    stp     x0, x1, [sp, #0]
-    mov     x0, #\n
-    b       exception
-.endr
-.balign 128
-exception:
-    // Rust preserves x19-x29. The soft-float target never touches SIMD.
-    stp     x2, x3, [sp, #16]
-    stp     x4, x5, [sp, #32]
-    stp     x6, x7, [sp, #48]
-    stp     x8, x9, [sp, #64]
-    stp     x10, x11, [sp, #80]
-    stp     x12, x13, [sp, #96]
-    stp     x14, x15, [sp, #112]
-    stp     x16, x17, [sp, #128]
-    stp     x18, x30, [sp, #144]
-    mrs     x1, esr_el1
-    mrs     x2, elr_el1
-    mrs     x3, far_el1
-    mrs     x4, spsr_el1
-    stp     x2, x4, [sp, #160]
-    mov     x5, sp
-    bl      arm_exception
-    ldp     x1, x3, [sp, #160]
-    msr     elr_el1, x1
-    msr     spsr_el1, x3
-    ldp     x18, x30, [sp, #144]
-    ldp     x16, x17, [sp, #128]
-    ldp     x14, x15, [sp, #112]
-    ldp     x12, x13, [sp, #96]
-    ldp     x10, x11, [sp, #80]
-    ldp     x8, x9, [sp, #64]
-    ldp     x6, x7, [sp, #48]
-    ldp     x4, x5, [sp, #32]
-    ldp     x2, x3, [sp, #16]
-    ldp     x0, x1, [sp, #0]
-    add     sp, sp, #176
-    eret

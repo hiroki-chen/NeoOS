@@ -2,6 +2,7 @@
 
 use core::{
     arch::x86_64::{_fxrstor64, _fxsave64},
+    fmt::Write,
     sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
@@ -295,6 +296,29 @@ pub fn cpuid() -> CpuId {
             edx: result.edx,
         }
     })
+}
+
+/// The entry of one CPU in /proc/cpuinfo. All of them are alike.
+pub fn describe(cpu: usize) -> String {
+    let id = cpuid();
+    let mut out = format!("processor\t: {cpu}\n");
+    if let Some(v) = id.get_vendor_info() {
+        let _ = writeln!(out, "vendor_id\t: {}", v.as_str());
+    }
+    if let Some(f) = id.get_feature_info() {
+        let _ = writeln!(
+            out,
+            "cpu family\t: {}\nmodel\t\t: {}\nstepping\t: {}",
+            f.family_id(),
+            f.model_id(),
+            f.stepping_id()
+        );
+    }
+    if let Some(b) = id.get_processor_brand_string() {
+        let _ = writeln!(out, "model name\t: {}", b.as_str().trim());
+    }
+    out.push('\n');
+    out
 }
 
 pub fn cpu_name(level: i64) -> String {

@@ -7,7 +7,7 @@ pub use core::time::Duration;
 use chrono::DateTime;
 
 use crate::{
-    arch::timer::rdtsc_timer,
+    arch::interrupt::timer::monotonic,
     drivers::rtc,
     error::{Errno, KResult},
 };
@@ -28,12 +28,12 @@ pub struct SystemTime(Duration);
 impl Instant {
     /// Constructs a tiempoint from now.
     pub fn now() -> Self {
-        Instant(rdtsc_timer())
+        Instant(monotonic())
     }
 
     /// Calculate the elaped time.
     pub fn elapsed(&self) -> Duration {
-        let now = rdtsc_timer();
+        let now = monotonic();
         Duration::from_nanos(now.as_nanos() as u64 - self.0.as_nanos() as u64)
     }
 }

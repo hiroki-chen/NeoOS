@@ -1,6 +1,80 @@
 //! x86_64 support for signal handling.
 
+use core::mem::{offset_of, size_of};
+
 use super::interrupt::Context;
+use crate::{
+    hal::UserContext,
+    signal::{SigInfo, SigSet, SigStack},
+};
+
+/// A function may use this much memory below its stack pointer.
+pub const RED_ZONE: u64 = 128;
+/// The handler has returned through the first word of its frame.
+pub const RETURN_SP: u64 = 8;
+
+/// See <https://elixir.bootlin.com/linux/latest/source/include/uapi/asm-generic/ucontext.h#L5>
+#[repr(C)]
+pub struct SigUcontext {
+    pub uc_flags: usize,
+    /// The original one should be like `SigUcontext* uc_link`, but we avoid using raw pointers due to safety reasons.
+    /// Do not use smart pointers because we need to produce `repr(C)`.
+    pub uc_link: usize,
+    pub uc_stack: SigStack,
+    pub uc_context: SigContext,
+    pub uc_mask: SigSet,
+}
+
+/// x86-64 rt_sigframe. The user's restorer invokes rt_sigreturn after ret.
+#[repr(C)]
+pub struct SigFrame {
+    pub pretcode: u64,
+    pub ucontext: SigUcontext,
+    pub info: SigInfo,
+}
+
+impl SigFrame {
+    /// Linux has no restorer of its own on this machine.
+    pub fn restorer(supplied: Option<u64>) -> Option<u64> {
+        supplied
+    }
+
+    /// Align as for a call: a multiple of 16 before the return address.
+    pub fn place(top: u64) -> Option<u64> {
+        (top.checked_sub(size_of::<Self>() as u64)? & !15).checked_sub(8)
+    }
+
+    pub fn new(
+        user: &Context,
+        restorer: u64,
+        stack: SigStack,
+        mask: SigSet,
+        info: SigInfo,
+    ) -> Self {
+        Self {
+            pretcode: restorer,
+            ucontext: SigUcontext {
+                uc_flags: 0,
+                uc_link: 0,
+                uc_stack: stack,
+                uc_context: SigContext::from_uctx(user),
+                uc_mask: mask,
+            },
+            info,
+        }
+    }
+
+    /// Call handler(signo, info, ucontext) with the frame stored at sp.
+    pub fn enter(user: &mut Context, sp: u64, signo: usize, handler: u64, _restorer: u64) {
+        user.set_sp(sp);
+        user.set_pc(handler);
+        user.regs.rdi = signo as u64;
+        user.regs.rsi = sp + offset_of!(Self, info) as u64;
+        user.regs.rdx = sp + offset_of!(Self, ucontext) as u64;
+        user.regs.rax = 0;
+        user.regs.rflags &= !(1 << 10); // System V ABI requires DF clear.
+    }
+}
 
 #[derive(Debug, Clone)]
 #[repr(C)]

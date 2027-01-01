@@ -13,9 +13,9 @@ use crate::{
     arch::{
         cpu::{cpu_id, CPU_NUM, MAX_CPU_NUM},
         interrupt::timer::monotonic,
-        mm::paging::PageTableBehaviors,
     },
     error::{Errno, KResult},
+    hal::{PageTableBehaviors, VirtAddr},
     process::{scheduler::wait_for_interrupt, thread::Thread},
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
@@ -41,7 +41,7 @@ pub(crate) fn resident_word(thread: &Thread, addr: u64, retry_busy: bool) -> Opt
     }
     let mut vm = lock?;
     let word = vm.get_slice::<AtomicU32>(addr, 1).ok()?;
-    let page = x86_64::VirtAddr::new(addr);
+    let page = VirtAddr::new(addr);
     let entry = vm.page_table().get_entry(page).ok()?;
     (entry.present() && entry.user()).then_some(&word[0])
 }

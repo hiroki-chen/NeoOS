@@ -4,16 +4,23 @@ use core::{fmt::Debug, marker::PhantomData, ops::Range};
 
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
 use rcore_fs::vfs::INode;
-use x86_64::{PhysAddr, VirtAddr};
 
 use crate::{
-    arch::{mm::paging::PageTableBehaviors, PAGE_SIZE},
+    arch::PAGE_SIZE,
     error::{fserror_to_kerror, KResult},
-    memory::{page_frame_number, FrameAlloc, KernelFrameAllocator},
+    hal::{PageTableBehaviors, PhysAddr, VirtAddr},
+    memory::{page_frame_number, phys_to_virt, FrameAlloc, KernelFrameAllocator},
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
 use super::ArenaFlags;
+
+/// The contents of a frame that was just allocated. Fill it before mapping it,
+/// because a CPU may fetch instructions from it as soon as it is mapped.
+fn unpublished(frame: PhysAddr) -> &'static mut [u8] {
+    // SAFETY: Nothing else refers to this frame yet.
+    unsafe { core::slice::from_raw_parts_mut(phys_to_virt(frame.as_u64()) as *mut u8, PAGE_SIZE) }
+}
 
 /// Store anonymous metadata inline so splits need no callback allocation.
 /// Keep the larger file metadata out of the VMA tree nodes.
@@ -359,10 +366,8 @@ impl ArenaCallback for FileArenaCallback {
         }
         // Even read-only pages may contain private loader relocations.
         let frame = self.frame_allocator.alloc().expect("fork file page");
+        unpublished(frame).copy_from_slice(src.get_page_slice_mut(addr).unwrap());
         dst.map_file(addr, frame, flags);
-        dst.get_page_slice_mut(addr)
-            .unwrap()
-            .copy_from_slice(src.get_page_slice_mut(addr).unwrap());
     }
 
     fn sparse(&self) -> bool {
@@ -417,6 +422,7 @@ where
                 .frame_allocator
                 .alloc()
                 .expect("clone_and_map(): failed to alloc frame");
+            unpublished(target).copy_from_slice(data);
             let entry = dst.map(addr, target);
 
             entry.set_execute(!flags.non_executable);
@@ -424,8 +430,6 @@ where
             entry.set_user(flags.user_accessible);
             entry.set_mmio(flags.mmio);
             entry.update();
-
-            dst.get_page_slice_mut(addr).unwrap().copy_from_slice(data);
         } else {
             // delay map
             self.map(dst, addr, flags);
@@ -437,6 +441,7 @@ where
             .frame_allocator
             .alloc()
             .expect("map(): no physical memory available!");
+        unpublished(frame).fill(0);
         let entry = page_table.map(addr, frame);
         entry.set_present(true);
         entry.set_execute(!flags.non_executable);
@@ -444,7 +449,6 @@ where
         entry.set_user(flags.user_accessible);
         entry.set_mmio(flags.mmio);
         entry.update();
-        page_table.get_page_slice_mut(addr).unwrap().fill(0);
     }
 
     fn unmap(&self, page_table: &mut dyn PageTableBehaviors, addr: VirtAddr) {
@@ -507,14 +511,12 @@ where
             .frame_allocator
             .alloc()
             .expect("failed to allocate new frame");
+        unpublished(frame).copy_from_slice(src.get_page_slice_mut(addr).unwrap());
         let entry = dst.map(addr, frame);
         entry.set_writable(flags.writable);
         entry.set_execute(!flags.non_executable);
         entry.set_user(flags.user_accessible);
         entry.update();
-        dst.get_page_slice_mut(addr)
-            .unwrap()
-            .copy_from_slice(src.get_page_slice_mut(addr).unwrap());
     }
 
     fn map(&self, _page_table: &mut dyn PageTableBehaviors, _addr: VirtAddr, _flags: &ArenaFlags) {

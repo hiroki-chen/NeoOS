@@ -2,7 +2,7 @@
 //! its original namespace even after an unshare or SCM_RIGHTS transfer.
 use super::{Handle, Mutex, Network, SocketSets, PORT_IN_USE, SOCKET_SET};
 use crate::{
-    drivers::{intel_e1000::NetworkDriver, loopback::Loopback, NETWORK_DRIVERS},
+    drivers::{loopback::Loopback, network::NetworkDriver, NETWORK_DRIVERS},
     error::{Errno, KResult},
 };
 use alloc::{

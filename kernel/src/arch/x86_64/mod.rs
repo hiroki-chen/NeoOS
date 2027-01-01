@@ -1,16 +1,25 @@
+pub mod abi;
 pub mod acpi;
 pub mod apic;
 pub mod boot;
 pub mod cpu;
+pub mod debug;
 pub mod gdt;
 pub mod hpet;
 pub mod interrupt;
-pub mod io;
 pub mod mm;
 pub mod pit;
+pub mod rtc;
+pub mod serial;
 pub mod signal;
 pub mod timer;
 mod tsc_sync;
+
+pub use x86_64::{PhysAddr, VirtAddr};
+
+pub mod power {
+    pub use super::acpi::power_control as control;
+}
 
 // Some constants.
 pub const PAGE_SIZE: usize = 0x1000;

@@ -32,10 +32,9 @@ use super::{
         },
         provider::Provider,
     },
+    network::{NetworkDriver, Statistics},
     Driver, Type, DRIVERS, IRQ_MANAGER, NETWORK_DRIVERS, NETWORK_UUID,
 };
-
-pub use super::isomorphic_drivers::net::ethernet::intel::e1000::Statistics;
 
 /// A dummy mac address.
 const MAC_ADDRESS: &[u8] = &[0x52, 0x54, 0x0, 0x12, 0x34, 0x57];
@@ -54,9 +53,6 @@ const POLL_BUDGET: usize = 64;
 const FRAME_SIZE: usize = crate::net::IP_MTU + 14;
 pub struct RxTokenIntel<'a>(&'a mut [u8]);
 pub struct TxTokenIntel<'a>(Transmit<'a, NetProvider>, &'a mut [u8]);
-
-mod interface;
-pub use interface::NetworkDriver;
 
 pub struct NetProvider;
 

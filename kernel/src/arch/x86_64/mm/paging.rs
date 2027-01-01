@@ -2,10 +2,9 @@
 
 use core::{fmt::Debug, mem::ManuallyDrop};
 
-use alloc::boxed::Box;
 use boot_header::{Header, MemoryDescriptor, MemoryType};
 use x86_64::{
-    instructions::tlb::flush,
+    instructions::tlb::{flush, flush_all},
     registers::control::{Cr0, Cr0Flags, Cr2, Cr3, Cr3Flags},
     structures::paging::{
         mapper::{CleanUp, PageTableFrameMapping},
@@ -24,9 +23,24 @@ use {
 use crate::{
     arch::{KERNEL_PM4, PAGE_SIZE, PHYSICAL_MEMORY_PM4},
     error::{Errno, KResult},
+    hal::{EntryBehaviors, PageTableBehaviors, PageTableMoreBehaviors},
     memory::{add_frame_range, allocate_frame, deallocate_frame, phys_to_virt},
     mm::ArenaFlags,
 };
+
+/// The 4 KiB frame that contains a physical address.
+macro_rules! frame {
+    ($e:expr) => {
+        PhysFrame::<Size4KiB>::containing_address(phys!($e))
+    };
+}
+
+/// The 4 KiB page that contains a virtual address.
+macro_rules! page {
+    ($e:expr) => {
+        Page::<Size4KiB>::containing_address(virt!($e))
+    };
+}
 
 struct PTFrameAllocator;
 
@@ -58,150 +72,6 @@ impl FrameDeallocator<Size4KiB> for PTFrameAllocator {
     }
 }
 
-pub trait EntryBehaviors: Debug {
-    /// Make all changes take effect.
-    ///
-    /// IMPORTANT!
-    /// This must be called after any change to ensure it become effective.
-    /// Usually it will cause a TLB/MMU flush.
-    fn update(&mut self);
-    /// A bit set by hardware when the page is accessed
-    fn accessed(&self) -> bool;
-    /// A bit set by hardware when the page is written
-    fn dirty(&self) -> bool;
-    /// Will PageFault when try to write page where writable=0
-    fn writable(&self) -> bool;
-    /// Will PageFault when try to access page where present=0
-    fn present(&self) -> bool;
-
-    fn clear_accessed(&mut self);
-    fn clear_dirty(&mut self);
-    fn set_writable(&mut self, value: bool);
-    fn set_present(&mut self, value: bool);
-
-    /// The target physics address in the entry
-    /// Can be used for other purpose if present=0
-    fn target(&self) -> PhysAddr;
-    fn set_target(&mut self, target: PhysAddr);
-
-    // For Copy-on-write
-    fn writable_shared(&self) -> bool;
-    fn readonly_shared(&self) -> bool;
-    fn set_shared(&mut self, writable: bool);
-    fn clear_shared(&mut self);
-
-    // For Swap
-    fn swapped(&self) -> bool;
-    fn set_swapped(&mut self, value: bool);
-
-    fn user(&self) -> bool;
-    fn set_user(&mut self, value: bool);
-    fn execute(&self) -> bool;
-    fn set_execute(&mut self, value: bool);
-    fn mmio(&self) -> u8;
-    fn set_mmio(&mut self, value: u8);
-
-    fn flags(&mut self) -> &mut PageTableFlags;
-    fn phys_addr(&self) -> PhysAddr;
-}
-
-pub trait PageTableBehaviors {
-    /// Resident pages (total and file-backed), counted per virtual mapping.
-    fn resident_counts(&self) -> (usize, usize);
-    fn map_anon(&mut self, addr: VirtAddr, frame: PhysAddr, flags: &ArenaFlags);
-    fn map_file(&mut self, addr: VirtAddr, frame: PhysAddr, flags: &ArenaFlags);
-    /// Return only privately owned frames to the caller for deallocation.
-    fn unmap_file(&mut self, addr: VirtAddr) -> Option<PhysAddr>;
-    #[cfg(feature = "apfs")]
-    fn cached(&self, addr: VirtAddr) -> Option<Arc<CachedPage>>;
-    #[cfg(feature = "apfs")]
-    fn map_cached(&mut self, addr: VirtAddr, page: Arc<CachedPage>, flags: &ArenaFlags);
-    #[cfg(feature = "apfs")]
-    fn privatize(&mut self, range: core::ops::Range<u64>) -> KResult<()>;
-
-    /// Remaps the kernel memory space. This ensures that the user-space applications can access
-    /// kernel-space memory regions.
-    fn remap_kernel(&mut self);
-    /// Map a page of virual address `addr` to the frame of physics address `target`
-    /// Return the page table entry of the mapped virual address
-    fn map(&mut self, addr: VirtAddr, target: PhysAddr) -> &mut dyn EntryBehaviors;
-
-    /// Unmap a page of virual address `addr`
-    fn unmap(&mut self, addr: VirtAddr);
-
-    /// Gets the page table entry of a page of virual address `addr` and performs a closure `f` on it.
-    /// If its page do not exist, return `None`
-    fn get_entry_with(
-        &mut self,
-        addr: VirtAddr,
-        f: Box<dyn Fn(&mut PageTableEntry)>,
-    ) -> KResult<&mut dyn EntryBehaviors>;
-
-    fn get_entry(&mut self, addr: VirtAddr) -> KResult<&mut dyn EntryBehaviors> {
-        self.get_entry_with(addr, Box::new(|_| {}))
-    }
-
-    /// Return the next 4 KiB leaf-table span, clipped to a user VMA.
-    /// A non-present PTE still has a table. Only a missing parent
-    /// proves that the rest of this 2 MiB span is entirely absent.
-    fn next_leaf_span(&mut self, range: core::ops::Range<u64>) -> Option<core::ops::Range<u64>> {
-        const SPAN: u64 = 512 * PAGE_SIZE as u64;
-        let mut start = range.start;
-        while start < range.end {
-            let end = (start | (SPAN - 1)).saturating_add(1).min(range.end);
-            if self.get_entry(VirtAddr::new(start)).is_ok() {
-                return Some(start..end);
-            }
-            start = end;
-        }
-        None
-    }
-
-    /// Get a mutable reference of the content of a page of virtual address `addr`
-    fn get_page_slice_mut<'a>(&mut self, addr: VirtAddr) -> KResult<&'a mut [u8]>;
-
-    /// Validates this page table by overwriting CR3.
-    ///
-    /// # Safety
-    /// This function is unsafe because we must ensure that the page table is valid; otherwise,
-    /// the page fault handler will capture PF but it does not know how to deal with it.
-    unsafe fn validate(&self);
-
-    /// Gets the starting virtual address of this page table.
-    fn cr3(&self) -> u64;
-}
-
-pub trait PageTableMoreBehaviors: Sized + PageTableBehaviors {
-    /// Creates an empty page table and remap itself.
-    fn new() -> Self {
-        let mut pt = Self::empty();
-        pt.remap_kernel();
-        pt
-    }
-
-    /// Empty.
-    fn empty() -> Self;
-
-    /// Execute function `f` with this page table activated
-    unsafe fn with<T>(&self, f: impl FnOnce() -> T) -> T {
-        let cur = get_page_table() as *const _ as u64;
-        let new = self.cr3();
-
-        kdebug!("with(): switch from {:#x} to {:#x}", cur, new);
-        if cur != new {
-            set_page_table(new);
-        }
-
-        let ans = f();
-
-        kdebug!("with(): switch back.");
-        if cur != new {
-            set_page_table(cur);
-        }
-        ans
-    }
-}
-
 /// Implements `PageTableFrameMapping`.
 pub struct PageTableMapper;
 
@@ -229,7 +99,7 @@ impl Debug for PageEntryWrapper {
     }
 }
 
-impl EntryBehaviors for PageEntryWrapper {
+impl PageEntryWrapper {
     /// Since `flags()` function only returns the copy of the flag but not a mutable reference, we need to
     /// manually convert it into mutable reference so that we can manipulate the property of the page entry.
     fn flags(&mut self) -> &mut PageTableFlags {
@@ -239,7 +109,9 @@ impl EntryBehaviors for PageEntryWrapper {
     fn phys_addr(&self) -> PhysAddr {
         self.0.addr()
     }
+}
 
+impl EntryBehaviors for PageEntryWrapper {
     fn update(&mut self) {
         let addr = self.1.start_address();
         flush(addr);
@@ -269,18 +141,6 @@ impl EntryBehaviors for PageEntryWrapper {
         !self.0.flags().contains(PageTableFlags::NO_EXECUTE)
     }
 
-    fn swapped(&self) -> bool {
-        self.0.flags().contains(PageTableFlags::BIT_11)
-    }
-
-    fn writable_shared(&self) -> bool {
-        self.0.flags().contains(PageTableFlags::BIT_10)
-    }
-
-    fn readonly_shared(&self) -> bool {
-        self.0.flags().contains(PageTableFlags::BIT_9)
-    }
-
     fn mmio(&self) -> u8 {
         0
     }
@@ -306,27 +166,12 @@ impl EntryBehaviors for PageEntryWrapper {
         self.flags().set(PageTableFlags::WRITABLE, value)
     }
 
-    fn set_shared(&mut self, writable: bool) {
-        self.flags().set(PageTableFlags::BIT_10, writable);
-        self.flags().set(PageTableFlags::BIT_9, !writable);
-    }
-
-    fn set_swapped(&mut self, value: bool) {
-        self.flags().set(PageTableFlags::BIT_11, value);
-    }
-
     fn clear_accessed(&mut self) {
         self.flags().remove(PageTableFlags::ACCESSED);
     }
 
     fn clear_dirty(&mut self) {
         self.flags().remove(PageTableFlags::DIRTY);
-    }
-
-    fn clear_shared(&mut self) {
-        self.0
-            .flags()
-            .remove(PageTableFlags::BIT_9 | PageTableFlags::BIT_10);
     }
 
     fn set_target(&mut self, target: PhysAddr) {
@@ -387,6 +232,51 @@ impl KernelPageTable {
         flags.set(PageTableFlags::NO_EXECUTE, area.non_executable);
         flags.set(PageTableFlags::WRITABLE, area.writable);
         flags
+    }
+
+    /// Gets the page table entry of a page of virtual address `addr` and performs a closure `f` on
+    /// every entry on the way to it.
+    fn walk(
+        &mut self,
+        addr: VirtAddr,
+        f: impl Fn(&mut PageTableEntry),
+    ) -> KResult<&mut PageEntryWrapper> {
+        ktrace!(
+            "get_entry(): getting entry for {:#x} with current page table located at {:#x}",
+            addr.as_u64(),
+            self.page_table_frame.start_address().as_u64()
+        );
+
+        let mut page_table = frame_to_page_table(self.page_table_frame);
+        for page_table_level in 0..4 {
+            // Get the index for level at `page_table_level`.
+            let index = index_at_level(page_table_level, addr.as_u64());
+            let entry = unsafe { &mut (&mut *page_table)[index as usize] };
+
+            // Do something with the entry.
+            f(entry);
+
+            // If this is not page table entry (PTE), continue walking.
+            if page_table_level == 3 {
+                let page = page!(addr.as_u64());
+                return Ok(self.page_table_entry.insert(PageEntryWrapper(
+                    entry,
+                    page,
+                    self.page_table_frame,
+                )));
+            }
+
+            if !entry.flags().contains(PageTableFlags::PRESENT) {
+                return Err(Errno::EEXIST);
+            }
+
+            ktrace!("get_entry(): visiting {:#x?}", entry);
+
+            // Retrive page table at the current level.
+            page_table = frame_to_page_table(entry.frame().unwrap());
+        }
+
+        Err(Errno::EEXIST)
     }
 
     /// Get the active page table for the kernel.
@@ -553,44 +443,8 @@ impl PageTableBehaviors for KernelPageTable {
         self.remove_leaf(addr);
     }
 
-    fn get_entry_with(
-        &mut self,
-        addr: VirtAddr,
-        f: Box<dyn Fn(&mut PageTableEntry)>,
-    ) -> KResult<&mut dyn EntryBehaviors> {
-        ktrace!(
-            "get_entry(): getting entry for {:#x} with current page table located at {:#x}",
-            addr.as_u64(),
-            self.page_table_frame.start_address().as_u64()
-        );
-
-        let mut page_table = frame_to_page_table(self.page_table_frame);
-        for page_table_level in 0..4 {
-            // Get the index for level at `page_table_level`.
-            let index = index_at_level(page_table_level, addr.as_u64());
-            let entry = unsafe { &mut (&mut *page_table)[index as usize] };
-
-            // Do something with the entry.
-            f(entry);
-
-            // If this is not page table entry (PTE), continue walking.
-            if page_table_level == 3 {
-                let page = page!(addr.as_u64());
-                self.page_table_entry = Some(PageEntryWrapper(entry, page, self.page_table_frame));
-                return Ok(self.page_table_entry.as_mut().unwrap());
-            }
-
-            if !entry.flags().contains(PageTableFlags::PRESENT) {
-                return Err(Errno::EEXIST);
-            }
-
-            ktrace!("get_entry(): visiting {:#x?}", entry);
-
-            // Retrive page table at the current level.
-            page_table = frame_to_page_table(entry.frame().unwrap());
-        }
-
-        Err(Errno::EEXIST)
+    fn get_entry(&mut self, addr: VirtAddr) -> KResult<&mut dyn EntryBehaviors> {
+        Ok(self.walk(addr, |_| {})?)
     }
 
     fn get_page_slice_mut<'a>(&mut self, addr: VirtAddr) -> KResult<&'a mut [u8]> {
@@ -629,7 +483,7 @@ impl PageTableBehaviors for KernelPageTable {
         set_page_table(new_page_table);
     }
 
-    fn cr3(&self) -> u64 {
+    fn root(&self) -> u64 {
         self.page_table_frame.start_address().as_u64()
     }
 }
@@ -750,10 +604,45 @@ pub fn set_page_table(page_table_addr: u64) {
     }
 }
 
+/// The page table root in use on this CPU.
+#[inline]
+pub fn current_table() -> u64 {
+    Cr3::read().0.start_address().as_u64()
+}
+
+/// Forget all translations of the current address space on this CPU.
+#[inline]
+pub fn flush_user() {
+    flush_all();
+}
+
 /// Extract the page entry index for `level`.
 #[inline(always)]
 pub fn index_at_level(level: usize, addr: u64) -> u64 {
     (addr >> (12 + (3 - level) * 9)) & 0o777
+}
+
+/// Unlike [`virt_to_phys`], this function converts non-linear mapping into a physical address by page table walking.
+///
+/// If you have an address that does not belong to the physical mapping area (e.g., you want to determine the
+/// physical address of an instruction in the kernel space), you must ask this function for the physical address.
+///
+/// Note however, that this function can only called if you have set a valid page table.
+///
+/// # Examples
+///
+/// ```rust
+/// let inst_addr = some_function as u64;
+/// let phys_addr = get_physical_address(inst_addr);
+///
+/// println!("addr: {:#x}", phys_addr);
+/// ```
+pub fn get_physical_address(virt: u64) -> u64 {
+    KernelPageTable::active()
+        .walk(VirtAddr::new(virt), |_| {})
+        .unwrap()
+        .phys_addr()
+        .as_u64()
 }
 
 /// Allows a kernel page to be accessible to the user.
@@ -784,13 +673,10 @@ pub unsafe fn allow_user(addr: u64) {
         disable_protection(|| {
             let mut pt = KernelPageTable::active();
             let entry = pt
-                .get_entry_with(
-                    virt!(addr),
-                    Box::new(|entry| {
-                        let flags = entry.flags();
-                        entry.set_flags(flags | PageTableFlags::USER_ACCESSIBLE);
-                    }),
-                )
+                .walk(virt!(addr), |entry| {
+                    let flags = entry.flags();
+                    entry.set_flags(flags | PageTableFlags::USER_ACCESSIBLE);
+                })
                 .unwrap();
         });
     }

@@ -1,131 +1,30 @@
-//! Firmware-assisted bring-up. Expects a Linux FDT prepared by the loader.
+//! Apple Silicon, started by a boot loader that prepares a Linux device tree.
 //! Output goes to the boot framebuffer and, when /chosen/stdout-path names
-//! one, an already configured debug UART.
-use super::ramdisk::RamDisk;
-use crate::arch::{
-    halt,
-    irq::{self, Controller, Line, Source},
-    mm, print, timer,
+//! one, an already configured debug UART. There is no input device yet.
+use super::{ramdisk, screen::Screen};
+use crate::{
+    arch::interrupt::{
+        controller::{self, Controller, Line, Source},
+        timer,
+    },
+    drivers::{serial::SerialDriver, Driver, Type},
+    error::{Errno, KResult},
+    sync::mutex::SpinLockNoInterrupt as Mutex,
 };
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     arch::asm,
-    ptr::addr_of_mut,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    ops::Range,
+    sync::atomic::{AtomicU32, Ordering},
 };
-use fdt::{node::FdtNode, Fdt};
-use font8x8::legacy::BASIC_LEGACY;
+use fdt::Fdt;
 
 pub const NAME: &str = "Apple Silicon";
-static UART: AtomicUsize = AtomicUsize::new(0);
-// Only the boot CPU runs and interrupt handlers do not print.
-static mut SCREEN: Option<Screen> = None;
 
-/// Text on a 32-bit linear framebuffer. All ones is white and zero is black
-/// in both pixel formats, so they need no separate conversion.
-struct Screen {
-    base: usize,
-    width: usize,
-    height: usize,
-    stride: usize,
-    scale: usize,
-    column: usize,
-    row: usize,
-}
-
-impl Screen {
-    const GLYPH: usize = 8;
-    const LINE: usize = 10;
-
-    /// m1n1 fills in the geometry and enables the node. Without a display
-    /// it leaves the template disabled with an empty register range.
-    fn probe(node: FdtNode) -> Option<Self> {
-        let text = |name| node.property(name).and_then(|p| p.as_str());
-        let number = |name| node.property(name).and_then(|p| p.as_usize());
-        if !matches!(text("status"), None | Some("okay" | "ok"))
-            || !matches!(text("format"), Some("x8r8g8b8" | "x2r10g10b10"))
-        {
-            return None;
-        }
-        let region = node.reg()?.next()?;
-        let addr = region.starting_address as usize;
-        let mut screen = Self {
-            base: 0,
-            width: number("width")?,
-            height: number("height")?,
-            stride: number("stride")?,
-            // Keep text readable on high-density panels.
-            scale: (number("width")? / 960).max(1),
-            column: 0,
-            row: 0,
-        };
-        let valid = addr != 0
-            && addr % 4 == 0
-            && screen.stride % 4 == 0
-            && screen.width.checked_mul(4)? <= screen.stride
-            && screen.stride.checked_mul(screen.height)? <= region.size?
-            && screen.columns() != 0
-            && screen.rows() > 1;
-        if !valid {
-            return None;
-        }
-        screen.base = mm::map_framebuffer(addr, region.size?)?;
-        Some(screen)
-    }
-
-    fn columns(&self) -> usize {
-        self.width / (Self::GLYPH * self.scale)
-    }
-
-    fn rows(&self) -> usize {
-        self.height / (Self::LINE * self.scale)
-    }
-
-    fn fill(&self, x: usize, y: usize, width: usize, height: usize, pixel: u32) {
-        for y in y..y + height {
-            let line = self.base + y * self.stride;
-            for x in x..x + width {
-                // SAFETY: probe() checked the geometry against the region.
-                unsafe { ((line + x * 4) as *mut u32).write_volatile(pixel) }
-            }
-        }
-    }
-
-    fn clear_row(&self, row: usize) {
-        let height = Self::LINE * self.scale;
-        self.fill(0, row * height, self.width, height, 0);
-    }
-
-    /// Wrap to the top instead of scrolling. Reading back uncached pixels is
-    /// slow. The blank row below the newest line marks the current position.
-    fn newline(&mut self) {
-        self.column = 0;
-        self.row = (self.row + 1) % self.rows();
-        self.clear_row(self.row);
-        self.clear_row((self.row + 1) % self.rows());
-    }
-
-    fn put(&mut self, byte: u8) {
-        match byte {
-            b'\r' => return self.column = 0,
-            b'\n' => return self.newline(),
-            _ => (),
-        }
-        if self.column == self.columns() {
-            self.newline();
-        }
-        let x = self.column * Self::GLYPH * self.scale;
-        let y = self.row * Self::LINE * self.scale;
-        let glyph = BASIC_LEGACY.get(byte as usize).unwrap_or(&BASIC_LEGACY[63]);
-        for (dy, bits) in glyph.iter().enumerate() {
-            for dx in 0..Self::GLYPH {
-                let pixel = if bits >> dx & 1 != 0 { u32::MAX } else { 0 };
-                let (x, y) = (x + dx * self.scale, y + dy * self.scale);
-                self.fill(x, y, self.scale, self.scale, pixel);
-            }
-        }
-        self.column += 1;
-    }
+/// Either output is enough. A missing one must not hide the other.
+struct Console {
+    screen: Option<Mutex<Screen>>,
+    uart: Option<usize>,
 }
 
 fn find_uart(tree: &Fdt) -> Option<usize> {
@@ -138,54 +37,81 @@ fn find_uart(tree: &Fdt) -> Option<usize> {
         return None;
     }
     let region = node.reg()?.next()?;
-    let base = region.starting_address as usize;
-    if base == 0 || base % 4 != 0 || region.size? < 0x24 {
+    if region.starting_address.is_null() || region.size? < 0x24 {
         return None;
     }
-    mm::map_device(base, region.size?)
+    Some(super::map_registers(node)?.0)
 }
 
-/// Either console is enough. A missing one must not hide the other.
 pub fn init_console(tree: &Fdt) {
     let screen = tree
         .find_compatible(&["simple-framebuffer"])
         .and_then(Screen::probe);
-    if let Some(screen) = &screen {
-        screen.fill(0, 0, screen.width, screen.height, 0);
-    }
-    unsafe { *addr_of_mut!(SCREEN) = screen };
-    UART.store(find_uart(tree).unwrap_or(0), Ordering::Relaxed);
+    let (rows, columns) = screen
+        .as_ref()
+        .map_or((24, 80), |screen| (screen.rows(), screen.columns()));
+    let console = Arc::new(Console {
+        screen: screen.map(Mutex::new),
+        uart: find_uart(tree),
+    });
+    super::register_console(console, rows, columns);
 }
 
-pub fn put(byte: u8) {
-    // Draw first. The character stays visible if the UART does not respond.
-    if let Some(screen) = unsafe { &mut *addr_of_mut!(SCREEN) } {
-        screen.put(byte);
+impl Driver for Console {
+    fn dispatch(&self, _irq: Option<u64>) -> bool {
+        false
     }
-    let base = UART.load(Ordering::Relaxed);
-    if base == 0 {
-        return;
+
+    fn ty(&self) -> Type {
+        Type::Serial
     }
-    // Samsung-compatible UTRSTAT.TXBE and UTXH.
-    unsafe {
-        while ((base + 0x10) as *const u32).read_volatile() & 2 == 0 {
-            core::hint::spin_loop();
+
+    fn uuid(&self) -> &'static str {
+        "e2b6a4c7-13bc-43de-ae33-91f5604e0227"
+    }
+}
+
+impl SerialDriver for Console {
+    fn read(&self) -> u8 {
+        0
+    }
+
+    fn write(&self, bytes: &[u8]) {
+        // Draw first. The text stays visible if the UART does not respond.
+        if let Some(screen) = &self.screen {
+            let mut screen = screen.lock();
+            bytes.iter().for_each(|&byte| screen.put(byte));
         }
-        ((base + 0x20) as *mut u32).write_volatile(byte as u32);
+        let Some(base) = self.uart else { return };
+        for &byte in bytes {
+            // Samsung-compatible UTRSTAT.TXBE and UTXH.
+            // SAFETY: find_uart() mapped the registers.
+            unsafe {
+                while ((base + 0x10) as *const u32).read_volatile() & 2 == 0 {
+                    core::hint::spin_loop();
+                }
+                ((base + 0x20) as *mut u32).write_volatile(byte as u32);
+            }
+        }
     }
+
+    fn enable_irq(&self) {}
 }
 
-/// The built-in keyboard has no driver yet.
-pub fn get() -> Option<u8> {
-    None
+/// The part of a RAM range that the kernel may allocate from. Coprocessors
+/// that the firmware started keep writing logs near the start of RAM, outside
+/// of any reserved range. One GiB behind that is plenty.
+pub fn usable(ram: Range<usize>) -> Range<usize> {
+    const SKIP: usize = 512 << 20;
+    const SIZE: usize = 1 << 30;
+    let start = ram.start.saturating_add(SKIP).min(ram.end);
+    start..start.saturating_add(SIZE).min(ram.end)
 }
 
 /// Turning the machine off needs an SMC driver.
-pub fn poweroff() -> ! {
-    print(format_args!(
-        "NeoOS: finished, hold the power button to turn off\n"
-    ));
-    halt()
+pub fn power(_restart: bool) -> KResult<()> {
+    kwarn!("hold the power button to turn off");
+    Err(Errno::ENOSYS)
 }
 
 /// Timers bypass the AIC. Each core receives its own as a level-triggered
@@ -215,26 +141,11 @@ impl Controller for Fiq {
     fn complete(&self, _: Source) {}
 }
 
-pub fn boot(tree: &Fdt) -> ! {
-    let (midr, mmfr0): (u64, u64);
-    unsafe {
-        asm!("mrs {}, midr_el1", "mrs {}, id_aa64mmfr0_el1",
-             out(reg) midr, out(reg) mmfr0, options(nomem, nostack));
-    }
-    print(format_args!(
-        "{}\nMIDR_EL1 {midr:#x}, ID_AA64MMFR0_EL1 {mmfr0:#x}, timer {} Hz\n",
-        tree.root().model(),
-        timer::frequency()
-    ));
+pub fn init(tree: &Fdt) {
     // The loader may have used the other EL1 timer.
     unsafe { asm!("msr cntp_ctl_el0, xzr", "isb", options(nostack)) };
-    irq::init(Box::new(Fiq {
+    controller::init(Box::new(Fiq {
         idle: AtomicU32::new(0),
     }));
-    let Some(disk) = RamDisk::probe(tree) else {
-        print(format_args!("NeoOS: no initial RAM disk\n"));
-        halt()
-    };
-    print(format_args!("RAM disk: {} KiB\n", disk.len() >> 10));
-    super::start(disk)
+    ramdisk::probe(tree).expect("no initial RAM disk");
 }

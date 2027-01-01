@@ -9,19 +9,7 @@
 //! traits! So we can manage the device tree conveniently.
 //!
 
-use atomic_enum::atomic_enum;
-
-use crate::{arch::apic::enable_irq, drivers::Driver};
+use crate::drivers::Driver;
 
 mod manager;
 pub use manager::IrqManager;
-
-pub static IRQ_TYPE: AtomicIrqType = AtomicIrqType::new(IrqType::Pic);
-
-#[repr(u8)]
-#[derive(Eq, PartialEq, PartialOrd, Ord)]
-#[atomic_enum]
-pub enum IrqType {
-    Pic = 0,
-    Apic = 1,
-}

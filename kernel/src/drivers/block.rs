@@ -1,32 +1,22 @@
 //! This module implements block-like drivers.
 
 use alloc::sync::Arc;
-use log::debug;
 use rcore_fs::dev::{self, BlockDevice, DevError};
 
-use crate::{
-    error::{Errno, KResult},
-    memory::{allocate_frame_contiguous, deallocate_frame, phys_to_virt, virt_to_phys},
-    sync::mutex::SpinLock as Mutex,
+use super::{isomorphic_drivers::block::sequential, Driver};
+#[cfg(feature = "apfs")]
+use {
+    super::isomorphic_drivers::block::ahci::BLOCK_SIZE,
+    crate::{
+        error::{Errno, KResult},
+        fs::apfs::Device,
+        sync::mutex::SpinLock as Mutex,
+    },
 };
-
-use super::isomorphic_drivers::block::ahci::BLOCK_SIZE;
 #[cfg(feature = "apfs")]
-use crate::fs::apfs::Device;
-#[cfg(feature = "apfs")]
-mod cache;
+pub(super) mod cache;
 #[cfg(feature = "apfs")]
 pub use cache::CachedPage;
-#[cfg(feature = "apfs")]
-const _: () = assert!(cache::READ_AHEAD <= AHCI::<AhciProvider>::MIN_TRANSFER);
-
-use super::{
-    isomorphic_drivers::{
-        block::{ahci::AHCI, sequential},
-        provider::Provider,
-    },
-    Driver, Type, AHCI_UUID, BLOCK_DRIVERS, DRIVERS,
-};
 
 /// Count status polls (PxCI, PxIS and, for NCQ, PxSACT), not host VM exits.
 #[cfg(feature = "apfs_io_stats")]
@@ -59,116 +49,6 @@ pub trait BlockDriver: Driver {
     /// Fill consecutive transfers from resident kernel memory under the
     /// device lock. The producer must not block, fault or re-enter the disk.
     fn write_block_with(&self, bid: usize, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> bool;
-}
-
-struct AhciProvider;
-
-impl Provider for AhciProvider {
-    const PAGE_SIZE: usize = 0x1000;
-
-    fn alloc_dma(size: usize) -> (usize, usize) {
-        Self::try_alloc_dma(size).expect("cannot allocate AHCI DMA buffer")
-    }
-
-    fn try_alloc_dma(size: usize) -> Option<(usize, usize)> {
-        let page_num = size / Self::PAGE_SIZE;
-        // Power-of-two alignment also keeps a transfer from crossing a
-        // 4 GiB physical boundary. Try a smaller buffer on fragmentation.
-        let align = page_num.trailing_zeros() as usize;
-        let phys_addr = allocate_frame_contiguous(page_num, align).ok()?.as_u64();
-        Some((phys_to_virt(phys_addr) as usize, phys_addr as usize))
-    }
-
-    fn dealloc_dma(vaddr: usize, size: usize) {
-        let phys_addr = virt_to_phys(vaddr as u64);
-        let page_num = size / Self::PAGE_SIZE;
-
-        for i in 0..page_num {
-            if let Err(errno) = deallocate_frame(phys_addr + (i * Self::PAGE_SIZE) as u64) {
-                panic!(
-                    "failed to deallocate memory at {:#x}. Errno: {:?}",
-                    vaddr, errno
-                );
-            }
-        }
-    }
-}
-
-pub struct AhciDriver {
-    inner: Mutex<AHCI<AhciProvider>>,
-    stats: Mutex<DiskStats>,
-}
-
-impl Driver for AhciDriver {
-    fn dispatch(&self, _irq: Option<u64>) -> bool {
-        false
-    }
-
-    fn ty(&self) -> Type {
-        Type::Block
-    }
-
-    fn uuid(&self) -> &'static str {
-        AHCI_UUID
-    }
-}
-
-impl BlockDriver for AhciDriver {
-    fn statistics(&self) -> DiskStats {
-        *self.stats.lock()
-    }
-    fn transfer_size(&self) -> usize {
-        self.inner.lock().transfer_size()
-    }
-    fn sectors(&self) -> usize {
-        self.inner.lock().sectors
-    }
-    fn flush(&self) -> bool {
-        self.inner.lock().flush()
-    }
-    fn read_block(&self, bid: usize, buf: &mut [u8]) -> bool {
-        let bytes = self.inner.lock().read_block(bid, buf);
-        if bytes != 0 {
-            crate::process::usage::disk_read(bytes);
-            let mut stats = self.stats.lock();
-            stats.reads += 1;
-            stats.read_sectors += (bytes / BLOCK_SIZE) as u64;
-        }
-        bytes != 0
-    }
-
-    fn write_block_with(&self, bid: usize, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> bool {
-        if !self.inner.lock().write_block_with(bid, len, fill) {
-            return false;
-        }
-        crate::process::usage::disk_write(len);
-        let mut stats = self.stats.lock();
-        stats.writes += 1;
-        stats.written_sectors += (len / BLOCK_SIZE) as u64;
-        true
-    }
-}
-
-pub fn init_ahci(header: usize, size: usize) -> KResult<Arc<AhciDriver>> {
-    debug!(
-        "init_ahci(): initializing AHCI at {:#x} with size {:#x}",
-        header, size
-    );
-
-    match AHCI::new(header, size) {
-        Some(ahci) => {
-            let ahci = Arc::new(AhciDriver {
-                inner: Mutex::new(ahci),
-                stats: Mutex::new(DiskStats::default()),
-            });
-            DRIVERS.write().push(ahci.clone());
-            BLOCK_DRIVERS.write().push(ahci.clone());
-
-            Ok(ahci)
-        }
-        // No device!
-        None => Err(Errno::EACCES),
-    }
 }
 
 pub struct BlockDriverWrapper {
@@ -223,7 +103,7 @@ impl BlockDriverWrapper {
         let block_size = u32::from_le_bytes(sector[36..40].try_into().ok()?) as usize;
         let count = u64::from_le_bytes(sector[40..48].try_into().ok()?) as usize;
         let end = block_size.checked_mul(count)?;
-        if block_size != AhciProvider::PAGE_SIZE
+        if block_size != cache::PAGE
             || !(400 * 1024 * 1024..=crate::fs::apfs::MAX_CONTAINER).contains(&end)
         {
             return None;
@@ -278,10 +158,10 @@ impl Device for BlockDriverWrapper {
 
     fn read_checkpoint_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
         let capacity = self.capacity().ok_or(Errno::EIO)?;
-        if offset % AhciProvider::PAGE_SIZE != 0
+        if offset % cache::PAGE != 0
             || buf.is_empty()
             || buf.len() > self.checkpoint_transfer_size()
-            || buf.len() % AhciProvider::PAGE_SIZE != 0
+            || buf.len() % cache::PAGE != 0
             || offset
                 .checked_add(buf.len())
                 .is_none_or(|end| end > capacity)
@@ -295,10 +175,10 @@ impl Device for BlockDriverWrapper {
     fn write_checkpoint_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
         // Keep the recovery locator at block zero and the boot archive immutable.
         if offset == 0
-            || offset % AhciProvider::PAGE_SIZE != 0
+            || offset % cache::PAGE != 0
             || buf.is_empty()
             || buf.len() > self.checkpoint_transfer_size()
-            || buf.len() % AhciProvider::PAGE_SIZE != 0
+            || buf.len() % cache::PAGE != 0
             || offset
                 .checked_add(buf.len())
                 .is_none_or(|end| end > self.checkpoint_limit)

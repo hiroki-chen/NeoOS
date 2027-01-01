@@ -69,7 +69,7 @@ impl Network {
             Self::Ethernet
         }
     }
-    fn driver(self) -> KResult<alloc::sync::Arc<dyn crate::drivers::intel_e1000::NetworkDriver>> {
+    fn driver(self) -> KResult<alloc::sync::Arc<dyn crate::drivers::network::NetworkDriver>> {
         NETWORK_DRIVERS
             .read()
             .iter()

@@ -8,21 +8,10 @@ use bitflags::*;
 use core::ptr::{read_volatile, write_volatile};
 use volatile::Volatile;
 
-use crate::drivers::isomorphic_drivers::{
-    net::ethernet::structs::EthernetAddress, provider::Provider,
+use crate::drivers::{
+    isomorphic_drivers::{net::ethernet::structs::EthernetAddress, provider::Provider},
+    network::Statistics,
 };
-
-#[derive(Default, Clone, Copy)]
-pub struct Statistics {
-    pub rx_packets: u64,
-    pub rx_bytes: u64,
-    pub rx_errors: u64,
-    pub rx_dropped: u64,
-    pub tx_packets: u64,
-    pub tx_bytes: u64,
-    pub tx_dropped: u64,
-    pub tx_queue_len: usize,
-}
 
 pub struct E1000<P: Provider> {
     pub stats: Statistics,

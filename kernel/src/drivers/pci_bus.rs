@@ -3,16 +3,23 @@
 //!
 //! This module probes devices on the BUS and initialize them.
 
-use alloc::format;
+use alloc::{collections::BTreeMap, format, sync::Arc};
+use lazy_static::lazy_static;
 use pci::{CSpaceAccessMethod, Location, PCIDevice, PortOps, BAR};
 use x86_64::instructions::port::Port;
 
 use crate::{
-    drivers::{block::init_ahci, intel_e1000::init_network, PCI_DRIVERS},
+    drivers::{ahci::init_ahci, intel_e1000::init_network, Driver},
     error::KResult,
     function, kdebug, kinfo,
     memory::phys_to_virt,
+    sync::mutex::SpinLock as Mutex,
 };
+
+lazy_static! {
+    pub static ref PCI_DRIVERS: Mutex<BTreeMap<Location, Arc<dyn Driver>>> =
+        Mutex::new(BTreeMap::new());
+}
 
 pub const PCI_COMMAND: u16 = 0x04;
 pub const PCI_CAP_PTR: u16 = 0x34;

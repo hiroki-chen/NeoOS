@@ -1,8 +1,8 @@
-//! Interrupt dispatch, independent of the controller. Syscalls and boot code
-//! run with interrupts masked. They are taken at EL0 and in wait().
+//! Interrupt dispatch, independent of the controller. A board installs one
+//! with init().
 use super::timer;
+use crate::drivers::IRQ_MANAGER;
 use alloc::boxed::Box;
-use core::arch::asm;
 use spin::Once;
 
 /// An interrupt by meaning instead of by controller-specific number.
@@ -41,31 +41,28 @@ pub fn init(controller: Box<dyn Controller>) {
     controller.enable(Source::Timer);
 }
 
-pub fn dispatch(line: Line, from_user: bool) {
-    let controller = CONTROLLER.get().expect("interrupt without a controller");
-    while let Some(source) = controller.claim(line) {
-        match source {
-            Source::Timer => timer::tick(from_user),
-            Source::Device(id) => panic!("unexpected device interrupt {id}"),
-        }
-        controller.complete(source);
+/// Unmask the interrupt of a device that has a handler.
+pub fn enable_irq(irq: u64) {
+    if let Some(controller) = CONTROLLER.get() {
+        controller.enable(Source::Device(irq as u32));
     }
 }
 
-/// Sleep until an interrupt is pending and handle it. WFI also wakes up for
-/// masked interrupts, so none can slip in before the core goes to sleep.
-pub fn wait() {
-    unsafe {
-        // Apple cores from M4 on lose register state in WFI on bare metal.
-        // Poll there until the power states are under control.
-        #[cfg(not(feature = "apple"))]
-        asm!("dsb sy", "wfi", options(nostack));
-        asm!(
-            "msr daifclr, #{lines}",
-            "isb",
-            "msr daifset, #{lines}",
-            lines = const LINES,
-            options(nostack)
-        );
+/// Handle everything pending on this line. Returns true if the time slice of
+/// the running thread is over.
+pub(super) fn dispatch(line: Line) -> bool {
+    let controller = CONTROLLER.get().expect("interrupt without a controller");
+    let mut expired = false;
+    while let Some(source) = controller.claim(line) {
+        match source {
+            Source::Timer => expired |= timer::tick(),
+            Source::Device(id) => {
+                if let Err(errno) = IRQ_MANAGER.dispatch_irq(id as u64) {
+                    kerror!("no handler for interrupt {id}: {errno:?}");
+                }
+            }
+        }
+        controller.complete(source);
     }
+    expired
 }

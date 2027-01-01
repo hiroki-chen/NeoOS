@@ -1,37 +1,66 @@
-//! Read-only boot volume that the loader left in RAM.
-use crate::arch::mm;
+//! The read-only boot volume that the loader left in RAM.
+use crate::{
+    arch::mm,
+    drivers::{
+        block::{BlockDriver, DiskStats},
+        Driver, Type, BLOCK_DRIVERS, DRIVERS,
+    },
+};
+use alloc::sync::Arc;
 use fdt::Fdt;
-use rcore_fs::dev::{DevError, Device, Result};
 
-pub struct RamDisk(&'static [u8]);
+const SECTOR: usize = 512;
 
-impl RamDisk {
-    /// The Linux boot protocol passes the range in /chosen.
-    pub fn probe(tree: &Fdt) -> Option<Self> {
-        let chosen = tree.find_node("/chosen")?;
-        let number = |name| chosen.property(name)?.as_usize();
-        let (start, end) = (number("linux,initrd-start")?, number("linux,initrd-end")?);
-        (start < end).then_some(())?;
-        mm::loaded(start..end).map(Self)
+struct RamDisk(&'static [u8]);
+
+pub fn probe(tree: &Fdt) -> Option<()> {
+    let range = mm::initrd(tree)?;
+    let disk = Arc::new(RamDisk(mm::loaded(range)?));
+    kinfo!("RAM disk: {} KiB", disk.0.len() >> 10);
+    DRIVERS.write().push(disk.clone());
+    BLOCK_DRIVERS.write().push(disk);
+    Some(())
+}
+
+impl Driver for RamDisk {
+    fn dispatch(&self, _irq: Option<u64>) -> bool {
+        false
     }
 
-    pub fn len(&self) -> usize {
-        self.0.len()
+    fn ty(&self) -> Type {
+        Type::Block
+    }
+
+    fn uuid(&self) -> &'static str {
+        "caa66da5-6ec7-4adc-9a91-943eb9e89c03"
     }
 }
 
-impl Device for RamDisk {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        let end = offset.checked_add(buf.len()).ok_or(DevError)?;
-        buf.copy_from_slice(self.0.get(offset..end).ok_or(DevError)?);
-        Ok(buf.len())
+impl BlockDriver for RamDisk {
+    fn statistics(&self) -> DiskStats {
+        DiskStats::default()
     }
 
-    fn write_at(&self, _: usize, _: &[u8]) -> Result<usize> {
-        Err(DevError)
+    fn sectors(&self) -> usize {
+        self.0.len() / SECTOR
     }
 
-    fn sync(&self) -> Result<()> {
-        Ok(())
+    fn transfer_size(&self) -> usize {
+        128 << 10
+    }
+
+    fn flush(&self) -> bool {
+        true
+    }
+
+    fn read_block(&self, sector: usize, buf: &mut [u8]) -> bool {
+        let data = sector
+            .checked_mul(SECTOR)
+            .and_then(|start| self.0.get(start..start.checked_add(buf.len())?));
+        data.map(|data| buf.copy_from_slice(data)).is_some()
+    }
+
+    fn write_block_with(&self, _: usize, _: usize, _: &mut dyn FnMut(&mut [u8])) -> bool {
+        false
     }
 }

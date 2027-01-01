@@ -11,7 +11,7 @@ const MIB: usize = 1024 * 1024;
 /// pins its immutable bytes even after eviction or a disk overwrite.
 pub struct CachedPage {
     #[cfg(target_os = "none")]
-    frame: x86_64::PhysAddr,
+    frame: crate::hal::PhysAddr,
     #[cfg(target_os = "none")]
     len: usize,
     #[cfg(not(target_os = "none"))]
@@ -40,7 +40,7 @@ impl CachedPage {
     }
 
     #[cfg(target_os = "none")]
-    pub(crate) fn frame(&self) -> x86_64::PhysAddr {
+    pub(crate) fn frame(&self) -> crate::hal::PhysAddr {
         assert_eq!(self.len, PAGE);
         self.frame
     }

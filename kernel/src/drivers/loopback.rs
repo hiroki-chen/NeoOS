@@ -1,6 +1,6 @@
 //! An IP-only interface. No hardware, Ethernet headers, or ARP are involved.
 use super::{
-    intel_e1000::{NetworkDriver, Statistics},
+    network::{NetworkDriver, Statistics},
     Driver, Type, NETWORK_UUID,
 };
 use crate::{

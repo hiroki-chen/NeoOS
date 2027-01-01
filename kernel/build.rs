@@ -19,7 +19,6 @@ fn main() {
         );
         println!("cargo:rustc-link-arg-bin=kernel=-pie");
         println!("cargo:rustc-link-arg-bin=kernel=--no-dynamic-linker");
-        return;
     }
     if arch == "x86_64" {
         // Compile trampoline for APs.

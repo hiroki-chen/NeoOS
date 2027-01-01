@@ -7,15 +7,19 @@
 //! A signal is an asynchronous notification sent to a process or to a specific thread within the same process to
 //! notify it of an event.
 
-use core::{fmt::Debug, mem::offset_of};
+use core::fmt::Debug;
 
 use alloc::sync::Arc;
 use bitflags::bitflags;
 use num_enum::FromPrimitive;
 
 use crate::{
-    arch::signal::SigContext,
+    arch::{
+        signal::{SigFrame, RED_ZONE},
+        USER_MEM_TOP,
+    },
     error::{Errno, KResult},
+    hal::UserContext,
     process::{
         thread::{Thread, ThreadContext, THREAD_TABLE},
         Process,
@@ -236,26 +240,6 @@ pub struct SigAction {
     pub sa_flags: SignalActionFlags,
     pub sa_restorer: usize,
     pub sa_mask: SigSet,
-}
-
-/// See <https://elixir.bootlin.com/linux/latest/source/include/uapi/asm-generic/ucontext.h#L5>
-#[repr(C)]
-pub struct SigUcontext {
-    pub uc_flags: usize,
-    /// The original one should be like `SigUcontext* uc_link`, but we avoid using raw pointers due to safety reasons.
-    /// Do not use smart pointers because we need to produce `repr(C)`.
-    pub uc_link: usize,
-    pub uc_stack: SigStack,
-    pub uc_context: SigContext,
-    pub uc_mask: SigSet,
-}
-
-/// x86-64 rt_sigframe. The user's restorer invokes rt_sigreturn after ret.
-#[repr(C)]
-pub struct SigFrame {
-    pub pretcode: u64,
-    pub ucontext: SigUcontext,
-    pub info: SigInfo,
 }
 
 /// Keep the original registers and FPU state in kernel memory. A handler
@@ -512,12 +496,13 @@ fn install_handler(
     action: SigAction,
     info: SigInfo,
 ) -> Option<()> {
-    // The user stack is NX. x86-64 libc supplies its own restorer trampoline.
-    if !action.sa_flags.contains(SignalActionFlags::RESTORER)
-        || action.sa_restorer == 0
-        || action.sa_restorer >= 1 << 47
-        || action.sa_handler as usize >= 1 << 47
-    {
+    // The user stack is NX. libc supplies its own code to return through.
+    let supplied = action
+        .sa_flags
+        .contains(SignalActionFlags::RESTORER)
+        .then_some(action.sa_restorer as u64);
+    let restorer = SigFrame::restorer(supplied)?;
+    if restorer == 0 || restorer >= USER_MEM_TOP || action.sa_handler as u64 >= USER_MEM_TOP {
         return None;
     }
     let (mask, stack) = {
@@ -526,7 +511,7 @@ fn install_handler(
         (mask, inner.sigaltstack.clone())
     };
     let user = ctx.get_user_context();
-    let current = stack.at_sp(user.get_rsp());
+    let current = stack.at_sp(user.sp());
     let flags = StackFlag::from_bits_truncate(current.flags);
     let alternate = action.sa_flags.contains(SignalActionFlags::ONSTACK)
         && !flags.intersects(StackFlag::DISABLE | StackFlag::ONSTACK);
@@ -534,24 +519,14 @@ fn install_handler(
     let top = if alternate {
         stack.sp.checked_add(stack.size)? as u64
     } else {
-        user.get_rsp().checked_sub(128)?
+        user.sp().checked_sub(RED_ZONE)?
     };
-    let sp = (top.checked_sub(core::mem::size_of::<SigFrame>() as u64)? & !15).checked_sub(8)?;
+    let sp = SigFrame::place(top)?;
     if (alternate || current.on_stack()) && sp < stack.sp as u64 {
         return None;
     }
     let signo = info.signo as usize;
-    let frame = SigFrame {
-        pretcode: action.sa_restorer as u64,
-        ucontext: SigUcontext {
-            uc_flags: 0,
-            uc_link: 0,
-            uc_stack: current,
-            uc_context: SigContext::from_uctx(user),
-            uc_mask: mask,
-        },
-        info,
-    };
+    let frame = SigFrame::new(user, restorer, current, mask, info);
     let dest = thread.vm().lock().get_mut_ptr::<SigFrame>(sp).ok()?;
     unsafe {
         dest.write(frame).ok()?;
@@ -580,13 +555,7 @@ fn install_handler(
         inner.sigmask.add_signal(signo);
     }
     inner.sigmask.0 |= action.sa_mask.blockable().0;
-    let user = ctx.get_user_context();
-    user.set_rsp(sp);
-    user.set_rip(action.sa_handler as u64);
-    user.regs.rdi = signo as u64;
-    user.regs.rsi = sp + offset_of!(SigFrame, info) as u64;
-    user.regs.rdx = sp + offset_of!(SigFrame, ucontext) as u64;
-    user.regs.rax = 0;
-    user.regs.rflags &= !(1 << 10); // System V ABI requires DF clear.
+    let handler = action.sa_handler as u64;
+    SigFrame::enter(ctx.get_user_context(), sp, signo, handler, restorer);
     Some(())
 }

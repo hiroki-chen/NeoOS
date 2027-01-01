@@ -1,4 +1,4 @@
-//! Linux x86-64 ELF images. Validate both files before replacing the old VM.
+//! Linux ELF images. Validate both files before replacing the old VM.
 
 use core::{ffi::CStr, ops::Range};
 
@@ -21,9 +21,10 @@ use goblin::{
 use rcore_fs::vfs::INode;
 
 use crate::{
-    arch::{mm::paging::KernelPageTable, PAGE_SIZE},
+    arch::PAGE_SIZE,
     elf_headers::{read_exact, read_headers},
     error::{fserror_to_kerror, Errno, KResult},
+    hal::KernelPageTable,
     memory::{KernelFrameAllocator, ELF_DEFAULT_ENTRY, USER_STACK_START},
     mm::{
         callback::{Backing, FileArenaCallback, FileMapMode},
@@ -175,7 +176,7 @@ impl ElfFile {
             (AT_PHENT, SIZEOF_PHDR),
             (AT_PHNUM, self.program_headers.len()),
             (AT_PAGESZ, PAGE_SIZE),
-            (AT_CLKTCK, 100), // x86-64 USER_HZ, as in /proc/PID/stat.
+            (AT_CLKTCK, 100), // USER_HZ, as in /proc/PID/stat.
         ]);
         if let Some(phdr) = self.phdr {
             auxv.insert(AT_PHDR, (self.bias + phdr) as usize);

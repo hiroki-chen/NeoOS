@@ -94,6 +94,7 @@ use core::{
 };
 
 use alloc::collections::BTreeMap;
+use atomic_enum::atomic_enum;
 use lazy_static::lazy_static;
 use spin::RwLock;
 
@@ -101,9 +102,11 @@ use crate::{
     arch::{
         gdt::init_gdt,
         interrupt::{idt::init_idt, syscall::init_syscall},
+        mm::paging::get_pf_addr,
     },
     error::KResult,
-    irq::{IrqType, IRQ_TYPE},
+    hal::{UserContext, SYSCALL_ARGS},
+    mm::AccessType,
 };
 
 use self::{
@@ -111,6 +114,7 @@ use self::{
     syscall::__sysreturn,
 };
 
+pub use super::apic::enable_irq;
 use super::{apic::LOCAL_APIC, cpu::cpu_id};
 
 // Defines a enumeration over CPU auto-generated interrupts.
@@ -134,7 +138,19 @@ pub const IRQ_MIN: usize = 0x20;
 pub const IRQ_MAX: usize = 0x3f;
 pub const SYSCALL: usize = 0x100;
 
-pub const SYSCALL_REGS_NUM: usize = 0x6;
+pub use crate::hal::SYSCALL_ARGS as SYSCALL_REGS_NUM;
+
+/// Which controller delivers interrupts. The I/O APIC replaces the PIC once
+/// the ACPI tables have been read.
+pub static IRQ_TYPE: AtomicIrqType = AtomicIrqType::new(IrqType::Pic);
+
+#[repr(u8)]
+#[derive(Eq, PartialEq, PartialOrd, Ord)]
+#[atomic_enum]
+pub enum IrqType {
+    Pic = 0,
+    Apic = 1,
+}
 
 global_asm!(include_str!("trap.S"));
 global_asm!(include_str!("idt_vectors.S"));
@@ -244,48 +260,16 @@ pub struct Context {
 impl Context {
     /// Interrupts enabled, reserved bit 1 set, IOPL zero.
     pub const USER_RFLAGS: u64 = 0x202;
+}
 
-    /// Returns the type of the system call. This value is stored in RAX.
-    pub fn get_syscall_number(&self) -> u64 {
-        self.regs.rax
-    }
-
-    /// Returns the syscall registers.
-    pub fn get_syscall_params(&self) -> [u64; SYSCALL_REGS_NUM] {
-        [
-            self.regs.rdi,
-            self.regs.rsi,
-            self.regs.rdx,
-            self.regs.r10,
-            self.regs.r8,
-            self.regs.r9,
-        ]
-    }
-
-    /// Gets the stack pointer.
-    pub fn get_rsp(&self) -> u64 {
-        self.regs.rsp
-    }
-
-    /// Gets the instruction pointer.
-    pub fn get_rip(&self) -> u64 {
-        self.regs.rip
-    }
-
-    /// Sets the next instruction upon saving.
-    pub fn set_rip(&mut self, rip: u64) {
-        self.regs.rip = rip;
-    }
-
-    /// Sets the stack pointer upon saving.
-    pub fn set_rsp(&mut self, rsp: u64) {
-        self.regs.rsp = rsp;
-    }
-
-    /// For sync: each thread has its own areas known as the thread local storage.
-    /// This structure is stored in `FSBASE`.
-    pub fn tls(&self) -> u64 {
-        self.regs.fs
+impl UserContext for Context {
+    fn reset(&mut self, entry: u64, stack: u64) {
+        self.regs = GeneralRegisters {
+            rip: entry,
+            rsp: stack,
+            rflags: Self::USER_RFLAGS,
+            ..Default::default()
+        };
     }
 
     /// Execute this user context.
@@ -295,7 +279,7 @@ impl Context {
     /// tandem. The first user-level process created by the kernel, however, does not invoke interrupt since
     /// we are already in the kernel! Thus, we need to explicitly invoke `IRETD` (or `IRETQ` on x64) to jump back
     /// to the user mode and resume execution with the stack-stored register values.
-    pub fn start(&mut self) {
+    fn start(&mut self) {
         // Both IRETQ and SYSRETQ must return with IOPL=0, NT=VM=0 and IF=1,
         // including after fork, interrupt delivery and signal restoration.
         const PRIVILEGED: u64 = (3 << 12) | (1 << 14) | (1 << 17);
@@ -303,6 +287,65 @@ impl Context {
         unsafe {
             __sysreturn(self);
         }
+    }
+
+    fn trap(&self) -> usize {
+        self.trapno as usize
+    }
+
+    fn pc(&self) -> u64 {
+        self.regs.rip
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        self.regs.rip = pc;
+    }
+
+    fn sp(&self) -> u64 {
+        self.regs.rsp
+    }
+
+    fn set_sp(&mut self, sp: u64) {
+        self.regs.rsp = sp;
+    }
+
+    /// For sync: each thread has its own areas known as the thread local storage.
+    /// This structure is stored in `FSBASE`.
+    fn set_tls(&mut self, base: u64) {
+        self.regs.fs = base;
+    }
+
+    fn syscall(&self) -> (u64, [u64; SYSCALL_ARGS]) {
+        let args = [
+            self.regs.rdi,
+            self.regs.rsi,
+            self.regs.rdx,
+            self.regs.r10,
+            self.regs.r8,
+            self.regs.r9,
+        ];
+        (self.regs.rax, args)
+    }
+
+    fn native_syscall(&self) -> (u64, [u64; SYSCALL_ARGS]) {
+        self.syscall()
+    }
+
+    fn result(&self) -> u64 {
+        self.regs.rax
+    }
+
+    fn set_result(&mut self, value: u64) {
+        self.regs.rax = value;
+    }
+
+    fn restart_syscall(&mut self) {
+        // The SYSCALL instruction is two bytes long.
+        self.regs.rip -= 2;
+    }
+
+    fn fault(&self) -> (u64, AccessType) {
+        (get_pf_addr(), AccessType::from_bits_truncate(self.errno))
     }
 }
 
@@ -346,6 +389,17 @@ pub unsafe fn restore(flags: usize) {
 #[inline(always)]
 pub unsafe fn disable() {
     asm!("cli", options(nomem, nostack));
+}
+
+/// Enables interrupts.
+#[inline(always)]
+pub fn enable() {
+    x86_64::instructions::interrupts::enable();
+}
+
+/// Whether this trap came from the periodic clock.
+pub fn is_clock(trap: usize) -> bool {
+    trap == IRQ_MIN + TIMER_INTERRUPT || trap == ipi::IpiType::Sched as usize
 }
 
 /// Notify the CPU that we have received this IRQ.

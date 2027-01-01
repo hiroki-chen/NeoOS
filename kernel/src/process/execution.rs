@@ -6,9 +6,9 @@ use crate::arch::{
     cpu::{cpu_id, MAX_CPU_NUM},
     interrupt::ipi::request_tlb_flush,
 };
+use crate::hal::flush_user;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use neoos_next::trace::CONTENDED;
-use x86_64::instructions::tlb::flush_all;
 
 crate::tracepoint!(static KERNEL_TURN = "kernel_turn");
 
@@ -190,9 +190,9 @@ impl Execution {
             result
         });
         // No access to user memory is permitted between acknowledging
-        // and flushing. CPUs between polls reload CR3 on their next poll.
+        // and flushing. CPUs between polls reload their table on the next poll.
         if generation != self.generation.load(Ordering::Relaxed) {
-            flush_all();
+            flush_user();
         }
         result
     }

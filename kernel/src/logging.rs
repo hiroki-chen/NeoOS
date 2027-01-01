@@ -6,9 +6,9 @@ use crate::{
     arch::{
         cpu::{cpu_id, CPU_FREQUENCY},
         interrupt::timer::monotonic,
-        io::write_serial,
     },
     error::{Errno, KResult},
+    io::write_serial,
     sync::mutex::SpinLockNoInterrupt as Mutex,
     time::SystemTime,
     LOG_LEVEL,

@@ -1,8 +1,9 @@
 use alloc::sync::Arc;
 
 use crate::{
-    arch::interrupt::SYSCALL_REGS_NUM,
+    arch::{interrupt::SYSCALL_REGS_NUM, signal::RETURN_SP},
     error::{Errno, KResult},
+    hal::UserContext,
     process::{
         search_by_group_id, search_by_id, search_by_thread,
         thread::{Thread, ThreadContext},
@@ -56,7 +57,7 @@ pub fn sys_sigaltstack(
         .inner
         .lock()
         .sigaltstack
-        .at_sp(ctx.get_user_context().get_rsp());
+        .at_sp(ctx.get_user_context().sp());
     let new = if set != 0 {
         let ptr = thread.vm().lock().get_ptr::<SigStack>(set)?;
         let stack = unsafe { ptr.read()? };
@@ -83,12 +84,11 @@ pub fn sys_rt_sigreturn(
     _args: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
     let mut inner = thread.inner.lock();
-    // The handler has returned through the first word of rt_sigframe.
-    let sp = ctx.get_user_context().get_rsp();
+    let sp = ctx.get_user_context().sp();
     if !inner
         .saved_signals
         .last()
-        .is_some_and(|saved| saved.sp + 8 == sp)
+        .is_some_and(|saved| saved.sp + RETURN_SP == sp)
     {
         return Err(Errno::EINVAL);
     }
@@ -96,7 +96,7 @@ pub fn sys_rt_sigreturn(
     inner.sigmask = saved.mask;
     inner.sigaltstack = saved.stack;
     *ctx = saved.context;
-    Ok(ctx.get_user_context().regs.rax as usize)
+    Ok(ctx.get_user_context().result() as usize)
 }
 
 /// Check sender real/effective IDs against the target real/saved IDs.

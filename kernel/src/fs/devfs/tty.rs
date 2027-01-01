@@ -8,9 +8,10 @@ use lazy_static::lazy_static;
 use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, Timespec};
 
 use crate::{
-    arch::{interrupt::timer::tick_microsecond, io::write_serial},
+    arch::interrupt::timer::tick_microsecond,
     error::{Errno, KResult},
     fs::INODE_COUNT,
+    io::write_serial,
     process::poller::Poller,
     process::scheduler::wait_for_interrupt,
     process::{search_by_group_id, thread::current},
@@ -701,6 +702,17 @@ impl TtyInode {
     }
 
     // COM2 carries fixed-size little-endian winsize frames from xtask.
+    /// For a console that cannot report its size through the log port.
+    pub fn fix_size(&self, ws_row: u16, ws_col: u16) {
+        let mut input = self.input.lock();
+        input.requested_size = true;
+        input.set_size(Winsize {
+            ws_row,
+            ws_col,
+            ..Default::default()
+        });
+    }
+
     pub fn receive_sizes(&self, bytes: &[u8]) {
         let mut input = self.input.lock();
         for &ch in bytes {

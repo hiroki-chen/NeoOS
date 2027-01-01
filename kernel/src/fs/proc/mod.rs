@@ -119,12 +119,15 @@ impl ProcFileSystem {
 
     fn sysfs() -> Arc<Self> {
         let fs = Self::empty(SYS_ID);
-        use crate::process::Embedded;
         let neoos = fs.mount_point.child("neoos", None);
         if JOURNAL_FS.is_some() {
             neoos.child("apfs-journal", None);
         }
-        for (name, program) in [("sudo", Embedded::Auth), ("launcher", Embedded::Launcher)] {
+        #[cfg(target_arch = "x86_64")]
+        for (name, program) in [
+            ("sudo", crate::process::Embedded::Auth),
+            ("launcher", crate::process::Embedded::Launcher),
+        ] {
             neoos
                 .children
                 .write()

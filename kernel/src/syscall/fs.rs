@@ -15,7 +15,11 @@ use core::time::Duration;
 use rcore_fs::vfs::{FileType as Kind, FsError, INode, Timespec};
 
 use crate::{
-    arch::{interrupt::SYSCALL_REGS_NUM, io::IoVec, PAGE_SIZE, QWORD_LEN},
+    arch::{
+        abi::{self, UserStat},
+        interrupt::SYSCALL_REGS_NUM,
+        PAGE_SIZE, QWORD_LEN,
+    },
     error::{fserror_to_kerror, Errno, KResult},
     fs::{
         epoll::{EdgeSource, EpollInstance},
@@ -24,6 +28,7 @@ use crate::{
         mount::{self, writable},
         pipe, InodeOpType, AT_FDCWD,
     },
+    io::IoVec,
     process::thread::{Thread, ThreadContext},
     sys::{
         Dirent, DirentType, EpollEvent, EpollFlags, EpollOp, PollEvents, Pollfd, Stat, StatFs,
@@ -50,9 +55,9 @@ bitflags! {
         // Linux O_SYNC includes O_DSYNC. Both publish the entire journal.
         const DSYNC = 1 << 12;
         const SYNC = (1 << 20) | (1 << 12);
-        const DIRECT = 1 << 14;
-        const DIRECTORY = 1 << 16;
-        const NOFOLLOW = 1 << 17;
+        const DIRECT = abi::O_DIRECT;
+        const DIRECTORY = abi::O_DIRECTORY;
+        const NOFOLLOW = abi::O_NOFOLLOW;
         /// close on exec
         const CLOEXEC = 1 << 19;
         const PATH = 1<<21;
@@ -839,7 +844,7 @@ pub(super) fn try_ready_io(
     addr: u64,
     len: usize,
 ) -> Option<u64> {
-    use crate::arch::mm::paging::PageTableBehaviors;
+    use crate::hal::{PageTableBehaviors, VirtAddr};
 
     let mut local = [0u8; 32];
     if len == 0 || len > local.len() || addr as usize % PAGE_SIZE > PAGE_SIZE - len {
@@ -871,10 +876,7 @@ pub(super) fn try_ready_io(
             }
             let space = thread.vm();
             let mut vm = space.try_lock()?;
-            let entry = vm
-                .page_table()
-                .get_entry(x86_64::VirtAddr::new(addr))
-                .ok()?;
+            let entry = vm.page_table().get_entry(VirtAddr::new(addr)).ok()?;
             if !entry.present() || !entry.user() || (!write && !entry.writable()) {
                 return None;
             }
@@ -1368,7 +1370,7 @@ pub fn sys_newfstatat(
 
     let filename = read_path(thread, filename)?;
 
-    do_stat(thread, dfd, filename, statbuf as *mut Stat, flag)
+    do_stat(thread, dfd, filename, statbuf, flag)
 }
 
 pub fn sys_statx(thread: &Thread, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
@@ -1828,7 +1830,7 @@ pub fn sys_stat(
 
     let filename = read_path(thread, filename)?;
 
-    do_stat(thread, AT_FDCWD as _, filename, statbuf as *mut Stat, 0)
+    do_stat(thread, AT_FDCWD as _, filename, statbuf, 0)
 }
 
 /// pread() reads up to count bytes from file descriptor fd at offset offset (from the start of the file) into the buffer
@@ -1895,7 +1897,7 @@ pub fn sys_fstat(
     let stat = syscall_registers[1];
 
     let (status, _, _) = stat_fd(thread, fd)?;
-    write_user_record(thread, stat, status)
+    write_user_record(thread, stat, UserStat::from(status))
 }
 
 fn stat_fd(thread: &Thread, fd: u64) -> KResult<(Stat, Option<Arc<dyn INode>>, Option<u64>)> {
@@ -2271,11 +2273,11 @@ fn do_stat(
     thread: &Arc<Thread>,
     dfd: u64,
     filename: String,
-    statbuf: *mut Stat,
+    statbuf: u64,
     flag: u64,
 ) -> KResult<usize> {
     let (status, _, _) = stat_at(thread, dfd, &filename, flag)?;
-    write_user_record(thread, statbuf as u64, status)
+    write_user_record(thread, statbuf, UserStat::from(status))
 }
 
 fn stat_at(

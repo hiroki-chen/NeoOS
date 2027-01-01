@@ -1,7 +1,7 @@
 //! System-wide statistics. No process locks are taken during path lookup.
 use super::{mounts, String, JOURNAL_FS, JOURNAL_ID, PROC_ID, SYS_ID};
 use crate::{
-    arch::cpu::{cpuid, CPU_NUM},
+    arch::cpu::{describe, CPU_NUM},
     fs::devfs::{DEVICE_ID, DEVPTS_ID},
     process::usage::{cpu_ticks, uptime_ticks},
     time::{SystemTime, UNIX_EPOCH},
@@ -76,31 +76,7 @@ pub(super) fn stat() -> String {
 }
 
 pub(super) fn cpuinfo() -> String {
-    let id = cpuid();
-    let vendor = id.get_vendor_info();
-    let brand = id.get_processor_brand_string();
-    let features = id.get_feature_info();
-    let mut out = String::new();
-    for i in 0..cpus() {
-        let _ = writeln!(out, "processor\t: {i}");
-        if let Some(v) = &vendor {
-            let _ = writeln!(out, "vendor_id\t: {}", v.as_str());
-        }
-        if let Some(f) = &features {
-            let _ = writeln!(
-                out,
-                "cpu family\t: {}\nmodel\t\t: {}\nstepping\t: {}",
-                f.family_id(),
-                f.model_id(),
-                f.stepping_id()
-            );
-        }
-        if let Some(b) = &brand {
-            let _ = writeln!(out, "model name\t: {}", b.as_str().trim());
-        }
-        out.push('\n');
-    }
-    out
+    (0..cpus()).map(describe).collect()
 }
 
 /// The first block driver supplies /dev/sda in the mount table. Linux

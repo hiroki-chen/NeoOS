@@ -6,11 +6,11 @@ pub const PAGE: usize = 1 << 14;
 /// Size of a level 2 block. Level 1 blocks do not exist with this granule.
 pub const BLOCK: usize = 1 << 25;
 pub const LIMIT: usize = 1 << 47;
-const ENTRIES: usize = PAGE / 8;
+pub const ENTRIES: usize = PAGE / 8;
 
-const VALID: usize = 1;
-const TABLE: usize = 3; // also marks a level 3 page
-const ADDRESS: usize = LIMIT * 2 - PAGE;
+pub const VALID: usize = 1;
+pub const TABLE: usize = 3; // also marks a level 3 page
+pub const ADDRESS: usize = LIMIT * 2 - PAGE;
 
 pub const AF: usize = 1 << 10;
 pub const INNER: usize = 3 << 8;

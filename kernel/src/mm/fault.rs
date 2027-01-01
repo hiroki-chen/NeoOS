@@ -7,11 +7,11 @@ use super::{
 };
 use crate::{
     arch::PAGE_SIZE,
+    hal::{PhysAddr, VirtAddr},
     memory::{allocate_frame, deallocate_frame, page_frame_number, phys_to_virt},
     process::thread::AddressSpace,
 };
 use alloc::sync::Arc;
-use x86_64::{PhysAddr, VirtAddr};
 
 /// A frame without a live translation. Fork snapshots hold it by Arc.
 /// A failed read or a racing fault releases the unpublished frame.

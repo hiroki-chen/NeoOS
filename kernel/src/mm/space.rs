@@ -8,7 +8,7 @@ use super::{
     Arena, ArenaFlags, ArenaType, MemoryManager,
 };
 use crate::{
-    arch::mm::paging::KernelPageTable,
+    hal::KernelPageTable,
     memory::KernelFrameAllocator,
     sync::mutex::{MutexGuard, SpinLockNoInterrupt as Mutex, SpinNoInterrupt},
 };

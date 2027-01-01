@@ -10,6 +10,7 @@ use core::{
 use crate::{
     arch::interrupt::{SYSCALL, SYSCALL_REGS_NUM},
     error::{error_to_int, Errno, KResult},
+    hal::UserContext,
     process::thread::{Thread, ThreadContext},
 };
 
@@ -33,7 +34,8 @@ pub use others::*;
 pub use process::*;
 pub use signal::*;
 
-// System call numbers for x86_64.
+// System call numbers for x86_64. Other machines translate their own numbers
+// in UserContext::syscall().
 
 pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
@@ -380,19 +382,17 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
         "cannot call this function with a unmatched trap number!"
     );
 
-    let syscall_number = ctx.get_user_context().get_syscall_number();
-    let syscall_registers = ctx.get_user_context().get_syscall_params();
+    let (syscall_number, syscall_registers) = ctx.get_user_context().syscall();
 
     use crate::process::seccomp::Verdict;
-    let verdict = thread.inner.lock().filters.evaluate(
-        syscall_number,
-        ctx.get_user_context().regs.rip,
-        syscall_registers,
-    );
+    let pc = ctx.get_user_context().pc();
+    let (native, arguments) = ctx.get_user_context().native_syscall();
+    let verdict = thread.inner.lock().filters.evaluate(native, pc, arguments);
     match verdict {
         Verdict::Allow => (),
         Verdict::Deny(errno) => {
-            ctx.get_user_context().regs.rax = 0u64.wrapping_sub(errno as u64);
+            ctx.get_user_context()
+                .set_result(0u64.wrapping_sub(errno as u64));
             return false;
         }
         Verdict::KillProcess | Verdict::KillThread => {
@@ -515,15 +515,15 @@ pub async fn handle_syscall(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bo
         result
     };
     if restart {
-        // Re-execute the two-byte x86-64 SYSCALL after sigreturn, with
-        // the original syscall number and arguments still in registers.
-        ctx.get_user_context().regs.rip -= 2;
+        // Re-execute the system call after sigreturn, with the original
+        // number and arguments still in registers.
+        ctx.get_user_context().restart_syscall();
     } else {
         let ret = match result {
             Ok(ret) => ret,
             error => -error_to_int(&error) as usize,
         };
-        ctx.get_user_context().regs.rax = ret as _;
+        ctx.get_user_context().set_result(ret as _);
     }
 
     // An exited thread's numeric PID may already have been reaped and
@@ -776,6 +776,7 @@ async fn do_handle_syscall(
             syscall_registers[2],
         ),
         SYS_PRCTL => sys_prctl(thread, syscall_registers),
+        #[cfg(target_arch = "x86_64")]
         SYS_ARCH_PRCTL => sys_arch_prctl(thread, ctx, syscall_registers),
         SYS_GETRANDOM => sys_getrandom(thread, syscall_registers),
         SYS_IOPL | SYS_IOPERM => Err(Errno::EPERM),

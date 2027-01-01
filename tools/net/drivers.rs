@@ -10,16 +10,11 @@ use smoltcp::{
 };
 use std::sync::{Arc, Mutex};
 
-#[path = "../../kernel/src/drivers/intel_e1000/interface.rs"]
-mod interface;
 #[path = "../../kernel/src/drivers/loopback.rs"]
 pub mod loopback;
-
-pub mod intel_e1000 {
-    pub use super::interface::NetworkDriver;
-    pub use crate::e1000::Statistics;
-}
-use intel_e1000::{NetworkDriver, Statistics};
+#[path = "../../kernel/src/drivers/network.rs"]
+pub mod network;
+use network::{NetworkDriver, Statistics};
 pub mod isomorphic_drivers {
     pub use crate::provider;
     pub mod net {

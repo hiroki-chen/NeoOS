@@ -5,9 +5,10 @@ use neoos_next::trace as point;
 use rcore_fs::vfs::INode;
 
 use crate::{
-    arch::interrupt::{Context, SYSCALL_REGS_NUM},
+    arch::interrupt::SYSCALL_REGS_NUM,
     error::{Errno, KResult},
     fs::file::FileObject,
+    hal::{Context, UserContext},
     process::{
         event::{wait_for_event, Event},
         exit_process,
@@ -41,7 +42,7 @@ pub async fn sys_vfork(thread: &Thread, ctx: &mut ThreadContext, stack: u64) -> 
         if !crate::memory::check_within_user(stack, 1) {
             return Err(Errno::EINVAL);
         }
-        context.set_rsp(stack);
+        context.set_sp(stack);
     }
     let child = thread.fork(&context, true)?;
     let pid = thread.pid_ns.local(child.id());
@@ -72,7 +73,7 @@ pub fn sys_unshare(thread: &Thread, flags: u64) -> KResult<usize> {
     Ok(0)
 }
 
-/// Linux x86-64 clone ABI for pthreads. Shared VM, file table, filesystem
+/// Linux clone ABI for pthreads. Shared VM, file table, filesystem
 /// and signal dispositions are all represented by the same Process.
 pub async fn sys_clone(
     thread: &Thread,
@@ -99,7 +100,7 @@ pub async fn sys_clone(
             if !crate::memory::check_within_user(stack, 1) {
                 return Err(Errno::EINVAL);
             }
-            context.set_rsp(stack);
+            context.set_sp(stack);
         }
         let child = thread.fork_with_namespaces(&context, false, namespaces)?;
         let pid = thread.pid_ns.local(child.id());
@@ -124,13 +125,13 @@ pub async fn sys_clone(
     }
     let mut child = ctx.clone();
     let context = child.get_user_context();
-    context.regs.rax = 0;
-    context.set_rsp(stack);
+    context.set_result(0);
+    context.set_sp(stack);
     if flags & CLONE_SETTLS != 0 {
         if tls >= crate::arch::USER_MEM_TOP {
             return Err(Errno::EPERM);
         }
-        context.regs.fs = tls;
+        context.set_tls(tls);
     }
     let parent_tid = (flags & CLONE_PARENT_SETTID != 0).then_some(parent_tid);
     let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
@@ -258,11 +259,11 @@ impl FastSnapshot {
     /// Already back under the regular FIFO ticket. Keep address selection
     /// and removal serialized with any syscall using validated user memory.
     pub(crate) fn try_vm(&mut self, thread: &Thread, ctx: &Context) -> Option<u64> {
-        let nr = ctx.get_syscall_number();
+        let (nr, args) = ctx.syscall();
         if !matches!(nr, super::SYS_MMAP | super::SYS_MUNMAP) || !self.valid(thread) {
             return None;
         }
-        let result = super::mem::try_vm(thread, nr, ctx.get_syscall_params())?;
+        let result = super::mem::try_vm(thread, nr, args)?;
         // Only pay for a reservation after observing an untouched unmap.
         // A first touch followed by a normal unmap never enters this mode.
         self.reuse_anon = nr == super::SYS_MUNMAP;
@@ -283,8 +284,9 @@ impl<'a> FastSyscalls<'a> {
         if !self.snapshot.valid(thread) {
             return None;
         }
-        let [addr, op, value, timeout, _, bits] = ctx.get_syscall_params();
-        match ctx.get_syscall_number() {
+        let (number, args) = ctx.syscall();
+        let [addr, op, value, timeout, _, bits] = args;
+        match number {
             super::SYS_GETPID => Some(self.snapshot.pid),
             super::SYS_GETTID => Some(thread.id()),
             super::SYS_GETPPID => Some(self.snapshot.ppid),
@@ -296,7 +298,7 @@ impl<'a> FastSyscalls<'a> {
                 self.snapshot.reuse_anon,
                 &mut self.reservation,
                 nr,
-                ctx.get_syscall_params(),
+                args,
             ),
             nr @ (super::SYS_READ | super::SYS_WRITE) => {
                 // The buffer may overlap a previously validated futex word.
@@ -1016,6 +1018,9 @@ pub fn sys_execve(
 
     // Only this immutable inode can start the authentication program
     // with effective UID 0. A disk copy, name or mode bit never suffices.
+    #[cfg(not(target_arch = "x86_64"))]
+    let auth = false;
+    #[cfg(target_arch = "x86_64")]
     let auth = matches!(
         inode
             .as_any_ref()
@@ -1119,12 +1124,8 @@ pub fn sys_execve(
     thread.cancel_peers(peers);
 
     // Drop the old TLS bases and register contents, including the envp
-    // pointer in RDX where the startup ABI expects a finalizer or NULL.
-    let user = ctx.get_user_context();
-    user.regs = Default::default();
-    user.set_rip(elf_entry);
-    user.set_rsp(stack_top);
-    user.regs.rflags = Context::USER_RFLAGS;
+    // pointer where the startup ABI expects a finalizer or NULL.
+    ctx.get_user_context().reset(elf_entry, stack_top);
 
     Ok(0)
 }

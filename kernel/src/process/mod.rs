@@ -28,9 +28,12 @@ pub mod credentials;
 pub mod event;
 pub(crate) mod execution;
 pub(crate) mod fd;
+// The embedded programs are x86-64 only. Other machines start /init from disk.
+#[cfg(target_arch = "x86_64")]
 mod init;
 pub(crate) mod poller;
 pub mod posix_timer;
+#[cfg(target_arch = "x86_64")]
 pub(crate) use init::Embedded;
 pub mod ld;
 pub mod limits;

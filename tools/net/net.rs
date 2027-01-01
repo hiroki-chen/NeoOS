@@ -5,6 +5,8 @@ extern crate alloc;
 macro_rules! kdebug {
     ($($arg:tt)*) => {};
 }
+#[path = "../../kernel/src/arch/x86_64/abi.rs"]
+pub mod abi;
 #[path = "../../kernel/src/error.rs"]
 mod error;
 mod frame_tests;
@@ -171,6 +173,10 @@ mod e1000 {
     }
 }
 
+mod io {
+    #[derive(Debug)]
+    pub struct IoVec;
+}
 mod arch {
     pub const PAGE_SIZE: usize = 4096;
     pub mod cpu {
@@ -191,11 +197,9 @@ mod arch {
         pub static BSP_ID: spin::Once<u32> = spin::Once::new();
         pub static CPU_NUM: spin::Once<usize> = spin::Once::new();
     }
-    pub mod io {
-        #[derive(Debug)]
-        pub struct IoVec;
-    }
+    pub use crate::abi;
     pub mod interrupt {
+        pub use crate::irq_tests::enable_irq;
         use std::cell::Cell;
         thread_local! {pub static IRQ:Cell<usize>=const { Cell::new(1) };}
         pub unsafe fn disable_and_store() -> usize {

@@ -3,8 +3,9 @@
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
-use super::{enable_irq, Driver};
+use super::Driver;
 use crate::{
+    arch::interrupt::enable_irq,
     error::{Errno, KResult},
     sync::RcuLock,
 };

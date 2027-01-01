@@ -1,14 +1,22 @@
 //! Network driver contract shared by the hardware and loopback devices.
-use crate::{
-    drivers::{intel_e1000::Statistics, Driver},
-    error::KResult,
-    net::Network,
-};
+use crate::{drivers::Driver, error::KResult, net::Network};
 use alloc::vec::Vec;
 use smoltcp::{
     iface::SocketHandle,
     wire::{IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address},
 };
+
+#[derive(Default, Clone, Copy)]
+pub struct Statistics {
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub rx_errors: u64,
+    pub rx_dropped: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub tx_dropped: u64,
+    pub tx_queue_len: usize,
+}
 
 pub trait NetworkDriver: Driver {
     fn network(&self) -> Network {

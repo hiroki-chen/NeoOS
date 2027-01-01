@@ -271,7 +271,7 @@ impl TtyInode {
                 if p.process_group_id != state.foreground {
                     return Err(Errno::EPERM);
                 }
-                let now = crate::arch::timer::rdtsc_timer();
+                let now = crate::arch::interrupt::timer::monotonic();
                 if cmd == NEO_SUDO_SAVE {
                     state.sudo_stamp = Some(SudoStamp {
                         uid,

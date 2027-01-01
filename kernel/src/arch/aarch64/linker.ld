@@ -4,9 +4,11 @@ ENTRY(_start)
 SECTIONS {
     . = 0;
     .text : {
+        __guard_bottom = .;
         KEEP(*(.text.boot))
         KEEP(*(.text.vectors))
         *(.text .text.*)
+        __guard_top = .;
     }
     . = ALIGN(16384);
     __text_end = .;
@@ -22,24 +24,32 @@ SECTIONS {
     }
     . = ALIGN(16384);
     __rw_start = .;
-    .data : { *(.data .data.* .got .got.*) }
+    /* Everything with pointers, which boot.S relocates in place. */
+    .data : {
+        *(.data .data.* .got .got.*)
+        . = ALIGN(8);
+        __next_sites_start = .;
+        KEEP(*(.next.sites))
+        __next_sites_end = .;
+    }
     .dynamic : { *(.dynamic) }
     .bss (NOLOAD) : ALIGN(16) {
         __bss_start = .;
         *(.bss .bss.* COMMON)
-        . = ALIGN(16384);
-        __user_pages = .;
-        . += 0x200000;
+        . = ALIGN(16);
         __bss_end = .;
         . = ALIGN(16384);
-        . += 0x40000;
+        /* Reports an overflow of the real stack. */
+        . += 0x8000;
+        __emergency_stack_top = .;
+        __stack_guard = .;
+        . += 0x4000;
+        __stack_bottom = .;
+        . += 0x100000;
         __stack_top = .;
         __page_tables = .;
-        . += 0x100000;
+        . += 0x200000;
         __page_tables_end = .;
-        __heap_start = .;
-        . += 0x800000;
-        . = ALIGN(16384);
         __image_end = .;
     }
     /DISCARD/ : { *(.eh_frame* .comment .note.*) }

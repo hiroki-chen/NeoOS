@@ -37,19 +37,17 @@ use num_traits::AsPrimitive;
 
 use crate::{
     arch::{
-        mm::paging::{KernelPageTable, PageTableBehaviors},
         KERNEL_BASE, KERNEL_HEAP_SIZE, PAGE_MASK, PAGE_SIZE, PHYSICAL_MEMORY_START, USER_MEM_TOP,
     },
     error::{Errno, KResult},
+    hal::PhysAddr,
 };
 use alloc::{
     alloc::{alloc, dealloc, Layout},
-    boxed::Box,
     vec::Vec,
 };
 
 use buddy_system_allocator::Heap;
-use x86_64::{PhysAddr, VirtAddr};
 
 pub const USER_STACK_SIZE: usize = 0x0040_0000;
 pub const USER_STACK_START: usize = USER_MEM_TOP as usize - USER_STACK_SIZE;
@@ -485,12 +483,6 @@ impl Drop for KernelStack {
     }
 }
 
-/// Checks whether the given address is within the kernel stack.
-#[inline(always)]
-pub fn check_within_stack(bp: u64) -> bool {
-    (0xFFFF_FFFF_F000_0000..=0xFFFF_FFFF_F000_0000 + 512 * PAGE_SIZE as u64).contains(&bp)
-}
-
 /// Checks whether the given memory region is within the kernel memory space.
 #[inline(always)]
 pub fn check_within_kernel(addr: u64, size: usize) -> bool {
@@ -630,29 +622,6 @@ pub unsafe fn kfree(ptr: *mut u8) {
     unimplemented!()
 }
 
-/// Unlike [`virt_to_phys`], this function converts non-linear mapping into a physical address by page table walking.
-///
-/// If you have an address that does not belong to the physical mapping area (e.g., you want to determine the
-/// physical address of an instruction in the kernel space), you must ask this function for the physical address.
-///
-/// Note however, that this function can only called if you have set a valid page table.
-///
-/// # Examples
-///
-/// ```rust
-/// let inst_addr = some_function as u64;
-/// let phys_addr = get_physical_address(inst_addr);
-///
-/// println!("addr: {:#x}", phys_addr);
-/// ```
-pub fn get_physical_address(virt: u64) -> u64 {
-    KernelPageTable::active()
-        .get_entry_with(VirtAddr::new(virt), Box::new(|_| {}))
-        .unwrap()
-        .phys_addr()
-        .as_u64()
-}
-
 /// Copy a value from a packed structure at a byte offset.
 ///
 /// # Safety
@@ -710,10 +679,10 @@ where
 #[cfg(target_pointer_width = "64")]
 macro_rules! virt {
     ($e:expr) => {
-        x86_64::VirtAddr::new(($e) as u64)
+        $crate::hal::VirtAddr::new(($e) as u64)
     };
     () => {
-        x86_64::VirtAddr::new(0u64)
+        $crate::hal::VirtAddr::new(0u64)
     };
 }
 
@@ -722,37 +691,9 @@ macro_rules! virt {
 #[cfg(target_pointer_width = "64")]
 macro_rules! phys {
     ($e:expr) => {
-        x86_64::PhysAddr::new(($e) as u64)
+        $crate::hal::PhysAddr::new(($e) as u64)
     };
     () => {
-        x86_64::PhysAddr::new(0)
+        $crate::hal::PhysAddr::new(0)
     };
-}
-
-/// Fast conversion from numerics to Frames.
-#[macro_export]
-#[cfg(target_pointer_width = "64")]
-macro_rules! frame {
-    ($e:expr) => {
-        x86_64::structures::paging::frame::PhysFrame::
-            <x86_64::structures::paging::page::Size4KiB>::containing_address(phys!($e))
-    };
-    () => {
-        x86_64::structures::paging::frame::PhysFrame::
-            <x86_64::structures::paging::page::Size4KiB>::containing_address(phys!())
-    }
-}
-
-/// Fast conversion from numerics to pages.
-#[macro_export]
-#[cfg(target_pointer_width = "64")]
-macro_rules! page {
-    ($e:expr) => {
-        x86_64::structures::paging::page::Page::
-            <x86_64::structures::paging::page::Size4KiB>::containing_address(virt!($e))
-    };
-    () => {
-        x86_64::structures::paging::page::Page::
-            <x86_64::structures::paging::page::Size4KiB>::containing_address(virt!())
-    }
 }

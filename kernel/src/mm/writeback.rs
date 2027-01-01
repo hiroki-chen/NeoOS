@@ -1,7 +1,6 @@
 //! Writeback of file-backed MAP_SHARED pages.
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::ops::Range;
-use x86_64::VirtAddr;
 
 use super::{
     callback::{FileArenaCallback, FileMapMode},
@@ -11,6 +10,7 @@ use crate::{
     arch::PAGE_SIZE,
     error::{fserror_to_kerror, Errno, KResult},
     fs::InodeOpType,
+    hal::VirtAddr,
     process::thread::AddressSpace,
     utils::update_inode_time,
 };

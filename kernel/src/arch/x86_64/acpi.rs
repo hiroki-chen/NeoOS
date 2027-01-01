@@ -26,10 +26,9 @@ use crate::{
         PHYSICAL_MEMORY_START,
     },
     error::{error_to_int, Errno, KResult},
-    irq::{IrqType, IRQ_TYPE},
 };
 
-use super::interrupt::ISA_TO_GSI;
+use super::interrupt::{IrqType, IRQ_TYPE, ISA_TO_GSI};
 
 pub const AP_STARTUP: u64 = 0xf000;
 // The trampoline code assembled by nasm.

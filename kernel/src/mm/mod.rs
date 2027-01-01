@@ -20,15 +20,14 @@ use alloc::{
 };
 use bitflags::bitflags;
 use core::{future::Future, ops::Range, pin::Pin};
-use x86_64::structures::paging::{Page, Size4KiB};
 
 use crate::{
-    arch::{
-        cpu::cpu_id,
-        mm::paging::{set_page_table, EntryBehaviors, PageTableBehaviors, PageTableMoreBehaviors},
-        PAGE_SIZE,
-    },
+    arch::{cpu::cpu_id, PAGE_SIZE},
     error::{Errno, KResult},
+    hal::{
+        current_table, set_page_table, EntryBehaviors, PageTableBehaviors, PageTableMoreBehaviors,
+        VirtAddr,
+    },
     memory::page_frame_number,
     process::thread::{Thread, CURRENT_THREAD_PER_CPU},
     sync::mutex::SpinLockNoInterrupt as Mutex,
@@ -75,8 +74,8 @@ impl From<Prot> for ArenaFlags {
     fn from(value: Prot) -> Self {
         Self {
             writable: value.contains(Prot::PROT_WRITE),
-            // x86-64 needs the user bit for any access, including write-only
-            // requests. PROT_NONE leaves it clear.
+            // The hardware needs the user bit for any access, including
+            // write-only requests. PROT_NONE leaves it clear.
             user_accessible: value.intersects(Prot::PROT_READ | Prot::PROT_WRITE | Prot::PROT_EXEC),
             non_executable: !value.contains(Prot::PROT_EXEC),
             mmio: 0,
@@ -84,10 +83,10 @@ impl From<Prot> for ArenaFlags {
     }
 }
 
-/// A wrapper struct for a future that requires a specific page table (CR3 value) to run. This enables page table switching
+/// A wrapper struct for a future that requires a specific page table to run. This enables page table switching
 /// between the kernel and the user space.
 ///
-/// Resolve the thread's current CR3 on each poll. A vfork child's first
+/// Resolve the thread's current page table on each poll. A vfork child's first
 /// successful exec replaces the address space it borrowed from its parent.
 pub struct FutureWithPageTable {
     future: Mutex<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
@@ -122,18 +121,15 @@ impl Future for FutureWithPageTable {
                 return core::task::Poll::Ready(());
             }
             let cpu = cpu_id();
-            let previous = x86_64::registers::control::Cr3::read()
-                .0
-                .start_address()
-                .as_u64();
-            let (cr3, resident) = {
+            let previous = current_table();
+            let (root, resident) = {
                 let space = self.thread.vm();
                 let mut vm = space.lock();
                 let table = vm.page_table();
-                (table.cr3(), table.resident + vm.inherited.len())
+                (table.root(), table.resident + vm.inherited.len())
             };
             let old = unsafe { CURRENT_THREAD_PER_CPU[cpu].replace(self.thread.clone()) };
-            set_page_table(cr3);
+            set_page_table(root);
             let mut task = self.future.lock();
             self.thread.parent.lock().cpu.resume(cpu, resident);
             let result = task.as_mut().poll(cx);
@@ -258,14 +254,11 @@ impl Arena {
         if self.backing.callback().sparse() {
             return Ok(());
         }
-        for page in Page::<Size4KiB>::range_inclusive(
-            page!(self.range.start),
-            page!(self.range.end.saturating_sub(1)),
-        ) {
+        for addr in (page_frame_number(self.range.start)..self.range.end).step_by(PAGE_SIZE) {
             // Invoke callback and let it do something for us.
             self.backing
                 .callback()
-                .map(page_table, page.start_address(), &self.flags);
+                .map(page_table, VirtAddr::new(addr), &self.flags);
         }
 
         Ok(())
@@ -290,7 +283,7 @@ impl Arena {
         &self,
         table: &mut dyn PageTableBehaviors,
         mut range: Range<u64>,
-        mut visit: impl FnMut(&mut dyn PageTableBehaviors, x86_64::VirtAddr),
+        mut visit: impl FnMut(&mut dyn PageTableBehaviors, VirtAddr),
     ) {
         if self.backing.untouched_private(&range) {
             return;
@@ -307,7 +300,7 @@ impl Arena {
             };
             range.start = span.end;
             for addr in span.step_by(PAGE_SIZE) {
-                visit(table, x86_64::VirtAddr::new(addr));
+                visit(table, VirtAddr::new(addr));
             }
         }
     }
@@ -329,8 +322,8 @@ where
 
 impl<P: PageTableMoreBehaviors> Drop for MemoryManager<P> {
     fn drop(&mut self) {
-        // Each CPU keeps its current Thread alive until after switching CR3
-        // in FutureWithPageTable::poll. Release the last owner's arenas
+        // Each CPU keeps its current Thread alive until after switching
+        // tables in FutureWithPageTable::poll. Release the last owner's arenas
         // through their callbacks before dropping the page table itself.
         self.clear();
     }
@@ -542,7 +535,7 @@ where
             }
             let sparse = area.backing.callback().sparse();
             for addr in (start..end).step_by(PAGE_SIZE) {
-                let entry = match self.page_table.get_entry(x86_64::VirtAddr::new(addr)) {
+                let entry = match self.page_table.get_entry(VirtAddr::new(addr)) {
                     // Future faults will pick up the new arena flags.
                     Ok(e) if sparse && !e.present() => continue,
                     Err(_) if sparse => continue,
@@ -619,7 +612,7 @@ where
                 .extract_if(start..end, |_, _| true)
                 .for_each(drop);
             for addr in (start..end).step_by(PAGE_SIZE) {
-                let page = x86_64::VirtAddr::new(addr);
+                let page = VirtAddr::new(addr);
                 let table = &mut self.page_table;
                 match &area.backing {
                     Backing::Anonymous(_) if shared => {

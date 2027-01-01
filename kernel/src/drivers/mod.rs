@@ -1,18 +1,23 @@
+#[cfg(target_arch = "x86_64")]
+pub mod ahci;
 pub mod block;
+#[cfg(target_arch = "x86_64")]
 pub mod intel_e1000;
+#[cfg(target_arch = "x86_64")]
 pub mod keyboard;
 pub(crate) mod loopback;
+pub mod network;
 pub(crate) mod next;
+#[cfg(target_arch = "x86_64")]
 pub mod pci_bus;
 pub mod rtc;
 pub mod serial;
 
 mod isomorphic_drivers;
 
-use crate::sync::{mutex::SpinLock as Mutex, RcuLock};
+use crate::sync::RcuLock;
 
-use alloc::vec::Vec;
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{sync::Arc, vec::Vec};
 use lazy_static::lazy_static;
 use serial::SerialDriver;
 use spin::RwLock;
@@ -20,7 +25,7 @@ use spin::RwLock;
 use crate::{drivers::rtc::ClockDriver, irq::IrqManager};
 
 use self::block::BlockDriver;
-use self::intel_e1000::NetworkDriver;
+use self::network::NetworkDriver;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Type {
@@ -51,13 +56,11 @@ pub trait Driver: Send + Sync {
 lazy_static! {
     /// All the abstract devices.
     pub static ref DRIVERS: RwLock<Vec<Arc<dyn Driver>>> = RwLock::new(Vec::new());
-    /// Mainly 0x3f8 and 0x2f8 ports + keyboard. A thread-safe reference-counting pointer
+    /// The terminal, then the port for the kernel log.
     pub static ref SERIAL_DRIVERS: RwLock<Vec<Arc<dyn SerialDriver>>> = RwLock::new(Vec::new());
     pub static ref RTC_DRIVERS: RwLock<Vec<Arc<dyn ClockDriver>>> = RwLock::new(Vec::new());
     /// IRQ manager.
     pub static ref IRQ_MANAGER: IrqManager = IrqManager::new(true);
-    /// PCI
-    pub static ref PCI_DRIVERS: Mutex<BTreeMap<pci::Location, Arc<dyn Driver>>> = Mutex::new(BTreeMap::new());
     /// Block driver.
     pub static ref BLOCK_DRIVERS: RwLock<Vec<Arc<dyn BlockDriver>>> = RwLock::new(Vec::new());
     /// Each network poll sees one complete list, even during registration.

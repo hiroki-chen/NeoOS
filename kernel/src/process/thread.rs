@@ -11,7 +11,6 @@ use core::{
     fmt::Debug,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     task::Waker,
-    time::Duration,
 };
 
 use alloc::{
@@ -29,9 +28,7 @@ use spin::RwLock;
 use crate::{
     arch::{
         cpu::{cpu_id, FpState, MAX_CPU_NUM},
-        interrupt::{dispatcher::trap_dispatcher_user, Context},
-        mm::paging::KernelPageTable,
-        pit::countdown,
+        interrupt::dispatcher::trap_dispatcher_user,
         PAGE_SIZE,
     },
     elf::{ElfFile, ElfRole},
@@ -41,6 +38,7 @@ use crate::{
         file::{File, FileObject, FileOpenOption, FileType},
         ROOT_INODE,
     },
+    hal::{Context, KernelPageTable, UserContext},
     memory::{KernelFrameAllocator, USER_STACK_SIZE, USER_STACK_START},
     mm::{
         callback::{Backing, SystemArenaCallback, UserArenaCallback},
@@ -66,24 +64,6 @@ use super::{
 // For testing. pid_t is a *signed* integer. So we do not want to make it overflow to negative.
 const DEBUG_THREAD_ID: u64 = 0xbeef;
 const DEBUG_PROC_ID: u64 = 0xdead;
-
-/// A naked function that is used to test if ring switch works. If it works, this function would trigger general
-/// protection fault (0xd) indicating that `hlt` is privileged instruction so that the user-level application is
-/// expected to abort immediately.
-///
-/// Since we haven't implemented filesystem, we cannot load the program from the filesystem. So, the solution for
-/// the time being is, to simply load the instruction from the memory and make that memory user-accessible.
-#[unsafe(naked)]
-#[allow(unused)]
-unsafe extern "C" fn __debug_thread_invalid() {
-    core::arch::naked_asm!("hlt")
-}
-
-#[unsafe(naked)]
-#[allow(unused)]
-unsafe extern "C" fn __debug_thread() {
-    core::arch::naked_asm!("int3; lea rax, [rip]; jmp rax")
-}
 
 /// An enum representing the state of a thread.
 ///
@@ -157,21 +137,6 @@ fn find_available_tid() -> KResult<u64> {
         }
     }
     Err(Errno::EBUSY)
-}
-
-/// Put the current core into sleeping state and wake it up after `duration` time.
-///
-/// Note, however, that this operation can be interrupted by, e.g., a syscall. The target of this function is to ensure
-/// a sleep in the current thread, but not the whole system; the current thread cannot make the system suspend.
-pub fn sleep(duration: Duration) {
-    // The granularity is 10 ms.
-    const TIME_SLICE: u128 = 10_000;
-
-    let mut cnt = (duration.as_millis() / TIME_SLICE).min(u64::MAX as u128) as u64;
-    while cnt != 0 {
-        countdown(TIME_SLICE as _);
-        cnt -= 1;
-    }
 }
 
 impl Thread {
@@ -394,7 +359,7 @@ impl Thread {
         flags: u64,
     ) -> KResult<Arc<Self>> {
         let mut ctx = context.clone();
-        ctx.regs.rax = 0;
+        ctx.set_result(0);
 
         let id = find_available_tid()?;
         self.execution.quiesce();
@@ -604,16 +569,7 @@ impl Thread {
             })?;
         let vm = Arc::new(VmSpace::new(vm));
 
-        // So we must pretend that 'interrupt' occurs here so that CPU allows to perform `IRETQ`.
-        // To this end, we must carefully construct the stack upon return, whose layout should be:
-        //
-        // SS           <- stack selector before interrupt
-        // RSP          <- stack pointer before interrupt
-        // RFLAGS       <- flag register before interrupt
-        // CS           <- code selector before interrupt
-        // RIP          <- instruction pointer register before interupt
-        // error_code   <- error code / trap number / syscall number
-        // blahblah     <- SS:RSP
+        // Pretend that the program was interrupted before its first instruction.
         let mut context = Context::default();
 
         kinfo!(
@@ -621,9 +577,7 @@ impl Thread {
             elf_entry,
             stack_top
         );
-        context.set_rip(elf_entry);
-        context.set_rsp(stack_top);
-        context.regs.rflags = Context::USER_RFLAGS;
+        context.reset(elf_entry, stack_top);
 
         // Get stdio files.
         let files = Arc::new(super::fd::FdTable::new(init_stdio()));
@@ -773,11 +727,8 @@ impl ThreadContext {
         mut fast: crate::syscall::FastSyscalls<'a>,
     ) -> u64 {
         use crate::{
-            arch::{
-                interrupt::{PAGE_FAULT_INTERRUPT, SYSCALL},
-                mm::paging::get_pf_addr,
-            },
-            mm::{fault::FaultRun, AccessType},
+            arch::interrupt::{PAGE_FAULT_INTERRUPT, SYSCALL},
+            mm::fault::FaultRun,
             process::usage,
         };
         let mut cycles = self.switch();
@@ -787,7 +738,7 @@ impl ThreadContext {
                 else {
                     break;
                 };
-                self.user_context.regs.rax = result;
+                self.user_context.set_result(result);
                 cycles = cycles.saturating_add(self.switch());
                 continue;
             }
@@ -797,8 +748,7 @@ impl ThreadContext {
             let space = thread.vm();
             let mut run = FaultRun::new(&space);
             while self.get_trapno() == PAGE_FAULT_INTERRUPT {
-                let addr = get_pf_addr();
-                let access = AccessType::from_bits_truncate(self.user_context.errno);
+                let (addr, access) = self.user_context.fault();
                 let before = usage::read_count();
                 let Some(resident) = run.resolve(addr, access) else {
                     return cycles;
@@ -811,7 +761,7 @@ impl ThreadContext {
     }
 
     pub fn get_trapno(&self) -> usize {
-        self.user_context.trapno as usize
+        self.user_context.trap()
     }
 
     pub fn get_user_context(&mut self) -> &mut Box<Context> {
@@ -921,7 +871,7 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
                 let Some(result) = fast.try_vm(&thread, &ctx.user_context) else {
                     break;
                 };
-                ctx.user_context.regs.rax = result;
+                ctx.user_context.set_result(result);
             }
             thread.parent.lock().cpu.charge_user(user_cycles);
             if thread.retired.load(Ordering::Acquire) {
@@ -963,10 +913,7 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
             if should_yield || thread.cpu.load(Ordering::Acquire) != cpu_id() {
                 if should_yield {
                     thread.parent.lock().cpu.preempt();
-                    use crate::arch::interrupt::{ipi::IpiType, IRQ_MIN, TIMER_INTERRUPT};
-                    if (trap == IRQ_MIN + TIMER_INTERRUPT || trap == IpiType::Sched as usize)
-                        && !thread.vm.read().borrowed
-                    {
+                    if crate::arch::interrupt::is_clock(trap) && !thread.vm.read().borrowed {
                         SCHEDULER.balance(&thread.cpu);
                     }
                 }
@@ -993,13 +940,16 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
 /// Start the built-in PID 1 or an explicitly configured disk executable.
 pub fn init_process(first_proc: &str, args: &str) {
     kinfo!("loading first process {first_proc}");
-    let inode: Arc<dyn INode> = if first_proc == "/init" {
-        Arc::new(super::Embedded::Init)
-    } else {
+    let embedded: Option<Arc<dyn INode>> = match first_proc {
+        #[cfg(target_arch = "x86_64")]
+        "/init" => Some(Arc::new(super::Embedded::Init)),
+        _ => None,
+    };
+    let inode = embedded.unwrap_or_else(|| {
         ROOT_INODE
             .lookup(first_proc)
             .unwrap_or_else(|err| panic!("cannot open first process {first_proc}: {err:?}"))
-    };
+    });
     let mut argv = vec![first_proc.into()];
     argv.extend(args.split_whitespace().map(String::from));
     let mut envp = vec![

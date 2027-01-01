@@ -6,7 +6,7 @@ use bitflags::bitflags;
 use num_enum::{FromPrimitive, TryFromPrimitive};
 use rcore_fs::vfs::{FileType, Metadata};
 
-use crate::arch::io::IoVec;
+use crate::io::IoVec;
 
 pub const AT_EMPTY_PATH: u64 = 0x1000;
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -212,8 +212,10 @@ pub struct Time {
     pub time: i64,
 }
 
+/// Linux packs this on x86-64 only, where 32-bit programs had it so.
 #[derive(Clone, Debug)]
-#[repr(C, packed)]
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
 pub struct EpollEvent {
     pub events: EpollFlags,
     /// A pointer to the user data.
@@ -445,7 +447,7 @@ pub struct MsgHdr {
     pub msg_flags: u32,
 }
 
-/// Linux x86-64 statfs(2) and fstatfs(2) ABI, including the reserved words.
+/// Linux 64-bit statfs(2) and fstatfs(2) ABI, including the reserved words.
 #[repr(C)]
 pub struct StatFs {
     pub f_type: u64,
@@ -469,41 +471,41 @@ const _: () = assert!(core::mem::size_of::<StatFs>() == 120);
 #[repr(C)]
 pub struct Stat {
     /// ID of device containing file
-    st_dev: u64,
+    pub(crate) st_dev: u64,
     /// Inode number
-    st_ino: u64,
+    pub(crate) st_ino: u64,
     /// Number of hard links
-    st_nlink: u64,
+    pub(crate) st_nlink: u64,
 
     /// File type and mode
-    st_mode: u32,
+    pub(crate) st_mode: u32,
     /// User ID of owner
-    st_uid: u32,
+    pub(crate) st_uid: u32,
     /// Group ID of owner
-    st_gid: u32,
+    pub(crate) st_gid: u32,
     /// Pad
     _pad: u32,
     /// Device ID (if special file)
-    st_rdev: u64,
+    pub(crate) st_rdev: u64,
     /// Total size, in bytes
-    st_size: u64,
+    pub(crate) st_size: u64,
     /// Block size for filesystem I/O
-    st_blksize: u64,
+    pub(crate) st_blksize: u64,
     /// Number of 512B blocks allocated
-    st_blocks: u64,
+    pub(crate) st_blocks: u64,
 
     /// Time of last access
-    st_atim: Timespec,
+    pub(crate) st_atim: Timespec,
     /// Time of last modification
-    st_mtim: Timespec,
+    pub(crate) st_mtim: Timespec,
     /// Time of last status change
-    st_ctim: Timespec,
+    pub(crate) st_ctim: Timespec,
     /// Backward compatibility for st_atim
-    st_atime: u64,
+    pub(crate) st_atime: u64,
     /// Backward compatibility for st_mtim
-    st_mtime: u64,
+    pub(crate) st_mtime: u64,
     /// Backward compatibility for st_ctim
-    st_ctime: u64,
+    pub(crate) st_ctime: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, FromPrimitive)]
@@ -718,7 +720,7 @@ pub struct Dirent {
     pub d_type: u8,
 }
 
-/// Linux x86_64 sysinfo. Include all padding so no uninitialized bytes
+/// Linux 64-bit sysinfo. Include all padding so no uninitialized bytes
 /// are copied to user space.
 #[derive(Default)]
 #[repr(C)]
@@ -780,7 +782,7 @@ impl Utsname {
             nodename: *NODENAME.read(),
             release: uts_field(b"0.1.0"),
             version: uts_field(b"1"),
-            machine: uts_field(b"x86_64"),
+            machine: uts_field(crate::arch::abi::MACHINE),
             domainname: uts_field(b"com.qemu.kernel.neoos"),
         }
     }

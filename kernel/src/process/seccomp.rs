@@ -1,4 +1,4 @@
-//! Classic BPF seccomp filters for the x86-64 syscall ABI. This interpreter
+//! Classic BPF seccomp filters for the native syscall ABI. This interpreter
 //! accepts only the instructions and return actions it can enforce. Programs
 //! have no indirect loads or backward branches, and are verified after copy-in.
 use super::{capabilities::SYS_ADMIN, thread::Thread};
@@ -10,7 +10,6 @@ const KILL_THREAD: u32 = 0;
 const ERRNO: u32 = 0x0005_0000;
 const ALLOW: u32 = 0x7fff_0000;
 const ACTION: u32 = 0xffff_0000;
-const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const RET_K: u16 = 0x06;
 const LD_ABS: u16 = 0x20;
 const JA: u16 = 0x05;
@@ -121,7 +120,7 @@ impl Filters {
         }
         let mut data = [0u32; 16];
         data[0] = nr as u32;
-        data[1] = AUDIT_ARCH_X86_64;
+        data[1] = crate::arch::abi::AUDIT_ARCH;
         for (pair, n) in data[2..]
             .chunks_exact_mut(2)
             .zip(core::iter::once(ip).chain(args))

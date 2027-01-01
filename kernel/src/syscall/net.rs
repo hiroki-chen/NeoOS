@@ -10,9 +10,10 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use smoltcp::wire::IpProtocol;
 
 use crate::{
-    arch::{interrupt::SYSCALL_REGS_NUM, io::IoVec},
+    arch::interrupt::SYSCALL_REGS_NUM,
     error::{Errno, KResult},
     fs::file::FileObject,
+    io::IoVec,
     net::{
         netlink::{self, RouteSocket},
         unix::{Key, Rights, Target, UnixSocket},

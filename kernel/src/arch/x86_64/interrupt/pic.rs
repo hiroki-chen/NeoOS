@@ -13,7 +13,7 @@ use lazy_static::lazy_static;
 use spin::RwLock;
 use x86_64::instructions::port::Port;
 
-use crate::irq::{IrqType, IRQ_TYPE};
+use super::{IrqType, IRQ_TYPE};
 
 lazy_static! {
     pub static ref MASTER_PIC: RwLock<Pic> = RwLock::new(Pic::new(0x20));
