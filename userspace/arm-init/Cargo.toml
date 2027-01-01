@@ -1,0 +1,10 @@
+[package]
+name = "neoos-arm-init"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "arm-init"
+path = "main.rs"
+test = false

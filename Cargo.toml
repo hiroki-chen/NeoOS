@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["boot", "boot_header", "kernel", "userspace"]
+members = ["boot", "boot_header", "kernel", "userspace", "userspace/arm-init"]
 
 exclude = ["test", "tools", "sample_programs", "xtask"]
 

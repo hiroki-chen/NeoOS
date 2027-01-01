@@ -1,0 +1,15 @@
+[package]
+name = "mksfs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "mksfs"
+path = "main.rs"
+
+[dependencies]
+bitvec = "1"
+log = "0.4"
+rcore-fs = { git = "https://github.com/hiroki-chen/rcore-fs.git", features = ["std"] }
+spin = "0.9"

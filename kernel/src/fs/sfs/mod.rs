@@ -13,7 +13,7 @@ use alloc::{
 use rcore_fs::{
     dev::Device,
     dirty::Dirty,
-    util::{uninit_memory, BlockIter, BlockRange},
+    util::{BlockIter, BlockRange},
     vfs::{self, FsError, INode, MMapArea, Metadata},
 };
 use spin::RwLock;
@@ -23,7 +23,10 @@ pub use structs::*;
 
 use bitvec::{order::Lsb0, vec::BitVec};
 
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use crate::{function, ktrace, kwarn};
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+use log::{trace as ktrace, warn as kwarn};
 
 trait DeviceExt: Device {
     fn read_block(&self, id: BlockId, offset: usize, buf: &mut [u8]) -> vfs::Result<()> {
@@ -44,7 +47,9 @@ trait DeviceExt: Device {
 
     /// Load struct `T` from given block in device
     fn load_struct<T: AsBuf>(&self, id: BlockId) -> vfs::Result<T> {
-        let mut s: T = unsafe { uninit_memory() };
+        // All SFS records have a valid zero representation, including
+        // FileType::Invalid. Do not materialize an uninitialized enum.
+        let mut s: T = unsafe { core::mem::zeroed() };
         self.read_block(id, 0, s.as_buf_mut())?;
         Ok(s)
     }
@@ -148,8 +153,8 @@ impl SimpleFileSystem {
     }
     /// Create a new SFS on blank disk
     pub fn create(device: Arc<dyn Device>, space: usize) -> vfs::Result<Arc<Self>> {
-        let blocks = (space + BLKSIZE - 1) / BLKSIZE;
-        let freemap_blocks = (space + BLKBITS * BLKSIZE - 1) / BLKBITS / BLKSIZE;
+        let blocks = space.div_ceil(BLKSIZE);
+        let freemap_blocks = blocks.div_ceil(BLKBITS);
         assert!(blocks >= 16, "space too small");
 
         let super_block = SuperBlock {
@@ -160,11 +165,8 @@ impl SimpleFileSystem {
             freemap_blocks: freemap_blocks as u32,
         };
         let free_map = {
-            let mut bitset = BitVec::with_capacity(freemap_blocks * BLKBITS);
-            bitset.extend(core::iter::repeat(false).take(freemap_blocks * BLKBITS));
-            for i in (BLKN_FREEMAP + freemap_blocks)..blocks {
-                bitset.set(i, true);
-            }
+            let mut bitset = BitVec::repeat(false, freemap_blocks * BLKBITS);
+            bitset[BLKN_FREEMAP + freemap_blocks..blocks].fill(true);
             bitset
         };
 
@@ -424,7 +426,10 @@ impl INodeImpl {
         Ok(())
     }
     fn read_direntry(&self, id: usize) -> vfs::Result<DiskEntry> {
-        let mut direntry: DiskEntry = unsafe { uninit_memory() };
+        let mut direntry = DiskEntry {
+            id: 0,
+            name: Str256([0; 256]),
+        };
         self._read_at(DIRENT_SIZE * id, direntry.as_buf_mut())?;
         Ok(direntry)
     }
@@ -455,7 +460,7 @@ impl INodeImpl {
         if len > MAX_FILE_SIZE {
             return Err(FsError::InvalidParam);
         }
-        let blocks = ((len + BLKSIZE - 1) / BLKSIZE) as u32;
+        let blocks = len.div_ceil(BLKSIZE) as u32;
         if blocks > MAX_NBLOCK_DOUBLE_INDIRECT as u32 {
             return Err(FsError::InvalidParam);
         }

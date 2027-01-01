@@ -1,7 +1,7 @@
 # NeoOS
 
-NeoOS is an educational x86-64 operating system written in Rust. It boots
-through UEFI in QEMU and runs Bash, BusyBox and a selection of
+NeoOS is an educational operating system written in Rust. The x86-64 port
+boots through UEFI in QEMU and runs Bash, BusyBox and a selection of
 [Alpine Linux programs](doc/alpine.md) using a subset of the Linux syscall ABI.
 
 The kernel supports multicore scheduling, demand paging, signals, pipes and
@@ -11,6 +11,21 @@ provides TCP, UDP and raw sockets.
 
 NeoOS runs GCC, G++ and `rustc` inside the guest. GCC 9.5.0 has also
 [rebuilt itself on NeoOS](#compilers-in-neoos).
+
+## Boot AArch64 in QEMU
+
+The experimental ARM port loads a static PID 1 from a separate 10 GiB
+SFS disk. Its serial prompt supports `help`, `cat /motd`, `echo`, `uptime`,
+`selftest` and `poweroff`.
+
+```sh
+cargo x setup --platform aarch64
+cargo krun --platform aarch64 --release
+```
+
+See the [ARM boot guide](doc/aarch64.md) for automated tests, the memory
+layout and the Apple Silicon early console. The full userspace and
+performance results below apply to x86-64.
 
 ## Kernel performance tests
 
@@ -62,7 +77,7 @@ Thread model: posix
 gcc version 9.5.0 (GCC)
 ```
 
-## Boot in QEMU
+## Boot x86-64 in QEMU
 
 On x86-64 Debian or Ubuntu, start with Rustup and a native C toolchain. Rustup reads
 the pinned nightly and targets from [rust-toolchain.toml](rust-toolchain.toml).
