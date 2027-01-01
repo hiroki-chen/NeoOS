@@ -1,5 +1,4 @@
 use alloc::{boxed::Box, collections::BTreeMap};
-use lazy_static::lazy_static;
 use spin::RwLock;
 
 use crate::{
@@ -31,10 +30,7 @@ cfg_if::cfg_if! {
 pub mod xapic;
 pub use xapic::*;
 
-lazy_static! {
-    pub static ref LOCAL_APIC: RwLock<BTreeMap<usize, Box<dyn ApicSupport>>> =
-        RwLock::new(BTreeMap::new());
-}
+pub static LOCAL_APIC: RwLock<BTreeMap<usize, Box<dyn ApicSupport>>> = RwLock::new(BTreeMap::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ApicType {

@@ -17,12 +17,12 @@ use std::{
     task::Poll,
 };
 
-fn init(quantum: usize) -> Arc<Scheduler> {
-    CPU_NUM.call_once(|| 2);
+fn init(quantum: usize) -> Arc<Scheduler<RoundRobin>> {
+    CPU_NUM.get_or_init(|| 2);
     CPU.set(0);
     KICKS.set(0);
     SLICES.set(0);
-    let sched = Arc::new(Scheduler::new(Box::new(RoundRobin::new(quantum))));
+    let sched = Arc::new(Scheduler::new(RoundRobin::new(quantum)));
     sched.init();
     sched
 }
@@ -122,8 +122,8 @@ fn only_an_overloaded_cpu_can_move_a_yielding_thread_to_an_idle_peer() {
 
 #[test]
 fn fallback_preserves_fifo_tick_cadence() {
-    CPU_NUM.call_once(|| 2);
-    let sched = Scheduler::new(Box::new(Fifo::new()));
+    CPU_NUM.get_or_init(|| 2);
+    let sched = Scheduler::new(Fifo::new());
     sched.init();
     sched.online(1);
     for tick in 1..=6 {

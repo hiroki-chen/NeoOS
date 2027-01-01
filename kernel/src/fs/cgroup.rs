@@ -11,7 +11,6 @@ use core::{any::Any, fmt::Write};
 use rcore_fs::vfs::{
     FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
 };
-use spin::Once;
 
 use crate::{
     error::{Errno, KResult},
@@ -22,7 +21,7 @@ use crate::{
         search_by_thread,
         thread::current,
     },
-    sync::mutex::SpinLockNoInterrupt as Mutex,
+    sync::{mutex::SpinLockNoInterrupt as Mutex, OnceLock},
 };
 
 pub(crate) const DEVICE_ID: usize = 8;
@@ -95,7 +94,7 @@ pub(crate) struct Node {
     group: Arc<Cgroup>,
     /// None for the directory of the group.
     file: Option<&'static ControlFile>,
-    opener: Once<Credentials>,
+    opener: OnceLock<Credentials>,
     text: Mutex<Option<Arc<str>>>,
 }
 
@@ -153,7 +152,7 @@ impl Node {
         Self {
             group,
             file,
-            opener: Once::new(),
+            opener: OnceLock::new(),
             text: Mutex::new(None),
         }
     }
@@ -167,7 +166,7 @@ impl Node {
     /// could have a privileged program write to a descriptor they supply.
     pub fn open(&self, creds: &Credentials) {
         if self.file.is_some() {
-            self.opener.call_once(|| creds.for_opener());
+            self.opener.get_or_init(|| creds.for_opener());
         }
     }
 

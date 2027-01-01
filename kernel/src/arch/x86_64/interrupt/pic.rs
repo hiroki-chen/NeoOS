@@ -9,16 +9,13 @@
 
 use core::sync::atomic::Ordering;
 
-use lazy_static::lazy_static;
 use spin::RwLock;
 use x86_64::instructions::port::Port;
 
 use crate::irq::{IrqType, IRQ_TYPE};
 
-lazy_static! {
-    pub static ref MASTER_PIC: RwLock<Pic> = RwLock::new(Pic::new(0x20));
-    pub static ref SLAVE_PIC: RwLock<Pic> = RwLock::new(Pic::new(0xa0));
-}
+pub static MASTER_PIC: RwLock<Pic> = RwLock::new(Pic::new(0x20));
+pub static SLAVE_PIC: RwLock<Pic> = RwLock::new(Pic::new(0xa0));
 
 /// The Programmable Interrupt Controller abstraction.
 #[derive(Debug)]
@@ -67,7 +64,7 @@ pub fn init_pic() {
 }
 
 impl Pic {
-    pub fn new(addr: u64) -> Self {
+    pub const fn new(addr: u64) -> Self {
         Self {
             base: Port::new(addr as u16),
             data: Port::new(addr as u16 + 0x1),

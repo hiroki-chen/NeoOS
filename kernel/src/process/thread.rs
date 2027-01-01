@@ -22,7 +22,6 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use lazy_static::lazy_static;
 use rcore_fs::vfs::INode;
 use spin::RwLock;
 
@@ -864,9 +863,7 @@ pub static mut CURRENT_THREAD_PER_CPU: [Option<Arc<Thread>>; MAX_CPU_NUM] = {
     [THREAD; MAX_CPU_NUM]
 };
 
-lazy_static! {
-    pub static ref THREAD_TABLE: RwLock<BTreeMap<u64, Arc<Thread>>> = RwLock::new(BTreeMap::new());
-}
+pub static THREAD_TABLE: RwLock<BTreeMap<u64, Arc<Thread>>> = RwLock::new(BTreeMap::new());
 
 /// Gets a handle to the thread that invokes it.
 pub fn current() -> KResult<Arc<Thread>> {

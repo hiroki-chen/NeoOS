@@ -74,9 +74,7 @@ impl<T, S: MutexSupport> Mutex<T, S> {
     ///
     /// # Example
     /// ```
-    /// lazy_static! {
-    ///     static ref LOCK: Mutex<()> = Mutex::new();
-    /// }
+    /// static LOCK: Mutex<()> = Mutex::new(());
     /// ```
     pub const fn new(user_data: T) -> Self {
         Self {

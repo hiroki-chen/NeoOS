@@ -4,6 +4,7 @@ use crate::{
     arch::cpu::{cpuid, CPU_NUM},
     fs::devfs::{DEVICE_ID, DEVPTS_ID},
     process::usage::{cpu_ticks, uptime_ticks},
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 use alloc::format;
@@ -63,8 +64,8 @@ pub(super) fn stat() -> String {
         sys += s;
         idle += i;
     }
-    static BOOT: spin::Once<u64> = spin::Once::new();
-    let boot = BOOT.call_once(|| {
+    static BOOT: OnceLock<u64> = OnceLock::new();
+    let boot = BOOT.get_or_init(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

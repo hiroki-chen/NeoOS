@@ -5,15 +5,13 @@ use core::{
     time::Duration,
 };
 
-use lazy_static::lazy_static;
-
 use crate::{
     arch::{
         cpu::{cpu_id, AP_UP_NUM, BSP_ID, CPU_NUM},
         timer::rdtsc_timer,
     },
     process::scheduler::SCHEDULER,
-    sync::mutex::SpinLockNoInterrupt as Mutex,
+    sync::{mutex::SpinLockNoInterrupt as Mutex, OnceLock},
     trigger::Trigger,
 };
 
@@ -22,10 +20,8 @@ pub static MONOTONIC_TICK: AtomicUsize = AtomicUsize::new(0usize);
 pub static TICK_WALL: AtomicUsize = AtomicUsize::new(0usize);
 pub static APIC_UP: AtomicBool = AtomicBool::new(false);
 
-lazy_static! {
-    /// A clock that will trigger the callback if the given time ends.
-    pub static ref TRIGGER: Mutex<Trigger> = Mutex::new(Trigger::default());
-}
+/// A clock that will trigger the callback if the given time ends.
+pub static TRIGGER: Mutex<Trigger> = Mutex::new(Trigger::new());
 
 /// Returns the tick after.
 pub fn tick_microsecond() -> Duration {
@@ -37,12 +33,12 @@ pub fn tick_microsecond() -> Duration {
 // Every clock read loads this line. Nothing writes to it after boot.
 #[repr(align(64))]
 struct Clock {
-    start: spin::Once<(Duration, u64)>,
+    start: OnceLock<(Duration, u64)>,
     synchronized: AtomicBool,
 }
 
 static CLOCK: Clock = Clock {
-    start: spin::Once::new(),
+    start: OnceLock::new(),
     synchronized: AtomicBool::new(false),
 };
 
@@ -54,7 +50,7 @@ pub fn monotonic() -> Duration {
     use core::sync::atomic::AtomicU64;
 
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let &(base, start) = CLOCK.start.call_once(|| (tick_microsecond(), tsc()));
+    let &(base, start) = CLOCK.start.get_or_init(|| (tick_microsecond(), tsc()));
     let elapsed = tsc_duration(tsc().saturating_sub(start));
     if CLOCK.synchronized.load(Ordering::Relaxed) {
         return base + elapsed;

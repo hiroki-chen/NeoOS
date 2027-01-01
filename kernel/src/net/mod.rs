@@ -7,7 +7,6 @@ use alloc::{
     task::Wake,
     vec::Vec,
 };
-use lazy_static::lazy_static;
 use num_enum::TryFromPrimitive;
 use rcore_fs::vfs::PollStatus;
 use smoltcp::{
@@ -30,7 +29,7 @@ use crate::{
     error::{Errno, KResult},
     fs::epoll::EdgeSource,
     process::poller::{wait, Poller, Pollers},
-    sync::mutex::SpinLock as Mutex,
+    sync::{mutex::SpinLock as Mutex, LazyLock},
     sys::{PollEvents, SocketOptions},
 };
 
@@ -53,12 +52,14 @@ pub use raw::*;
 pub use tcp::*;
 pub use udp::*;
 
-lazy_static! {
-    /// Both stacks share a lock for atomic wildcard bind and listener updates.
-    pub(crate) static ref SOCKET_SET: Mutex<SocketSets> = Mutex::new(SocketSets(core::array::from_fn(|_| SocketSet::new(Vec::new()))));
-    /// A port record map.
-    pub static ref PORT_IN_USE: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
-}
+/// Both stacks share a lock for atomic wildcard bind and listener updates.
+pub(crate) static SOCKET_SET: LazyLock<Mutex<SocketSets>> = LazyLock::new(|| {
+    Mutex::new(SocketSets(core::array::from_fn(|_| {
+        SocketSet::new(Vec::new())
+    })))
+});
+/// A port record map.
+pub static PORT_IN_USE: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 
 // smoltcp drains all outgoing sockets when polling an interface. A shared
 // set would let the first poll consume another interface's outbound packets.

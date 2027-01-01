@@ -8,6 +8,7 @@ use crate::{
     mm::MemoryUsage,
     process::{credentials::Ids, thread::THREAD_TABLE},
     signal::{SIG_DFL, SIG_IGN},
+    sync::OnceLock,
 };
 use alloc::format;
 use core::fmt::Write;
@@ -177,7 +178,7 @@ impl Task {
             },
             TaskFile::Cwd => Content::Link(id.cwd.clone()),
             TaskFile::Root => Content::Link("/".into()),
-            _ => Content::Task(file, spin::Once::new()),
+            _ => Content::Task(file, OnceLock::new()),
         }
     }
 

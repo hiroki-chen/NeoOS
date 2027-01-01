@@ -5,15 +5,16 @@ use super::{monotonic_ns, Entry, Request, SLOTS};
 use crate::{
     arch::cpu::{cpu_id, tsc, tsc_duration, MAX_CPU_NUM},
     error::{Errno, KResult},
+    sync::OnceLock,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use neoos_next::{abi, trace::*};
 use rcore_fs::vfs::{self, FsError};
-use spin::{Mutex, Once};
+use spin::Mutex;
 
 const _: () = assert!(SLOTS <= 32);
-static PROBES: [Once<Arc<Probe>>; SLOTS] = [const { Once::new() }; SLOTS];
+static PROBES: [OnceLock<Arc<Probe>>; SLOTS] = [const { OnceLock::new() }; SLOTS];
 
 /// Each invocation contributes a pointer to the kernel's read-only site
 /// table. The mutable gate is private to that site, even for repeated names.
@@ -257,7 +258,7 @@ impl Probe {
         for binding in &self.bindings {
             binding.site.selectors[self.slot].store(binding.selector, Ordering::Relaxed);
         }
-        PROBES[self.slot].call_once(|| self.clone());
+        PROBES[self.slot].get_or_init(|| self.clone());
         self.configure(Some(0));
     }
 

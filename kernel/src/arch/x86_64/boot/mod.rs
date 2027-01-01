@@ -44,7 +44,7 @@ pub unsafe extern "C" fn _start(header: *const Header) -> ! {
     // Initialize the serial port for logging.
     init_all_serial_ports();
 
-    kinfo!("logging level is {}", *LOG_LEVEL);
+    kinfo!("logging level is {}", LOG_LEVEL);
     kinfo!("heap starts at {:#x}", heap);
 
     if let Err(errno) = init_kernel_page_table() {

@@ -89,7 +89,7 @@ impl NetNamespace {
         self.0.as_ref().map_or(&*SOCKET_SET, |s| &*s.sets)
     }
     pub(super) fn ports(&self) -> &Mutex<BTreeSet<u16>> {
-        self.0.as_ref().map_or(&*PORT_IN_USE, |s| &s.ports)
+        self.0.as_ref().map_or(&PORT_IN_USE, |s| &s.ports)
     }
     pub(super) fn closing(&self) -> &Closing {
         self.0.as_ref().map_or(&CLOSING, |s| &s.closing)

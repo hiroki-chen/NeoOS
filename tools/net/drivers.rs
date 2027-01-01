@@ -2,7 +2,7 @@
 use crate::{
     error::{Errno, KResult},
     net::Network,
-    sync::RcuLock,
+    sync::{LazyLock, RcuLock},
 };
 use smoltcp::{
     iface::{Interface, SocketHandle},
@@ -39,10 +39,8 @@ pub trait Driver: Send + Sync {
 }
 
 pub struct Ethernet(pub Mutex<Interface>);
-lazy_static::lazy_static! {
-    pub static ref NETWORK_DRIVERS: RcuLock<Vec<Arc<dyn NetworkDriver>>> =
-        RcuLock::new(Vec::new());
-}
+pub static NETWORK_DRIVERS: LazyLock<RcuLock<Vec<Arc<dyn NetworkDriver>>>> =
+    LazyLock::new(|| RcuLock::new(Vec::new()));
 impl Driver for Ethernet {
     fn dispatch(&self, _: Option<u64>) -> bool {
         false

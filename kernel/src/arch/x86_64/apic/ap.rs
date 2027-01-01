@@ -43,7 +43,7 @@ where
             .update();
 
         // Get CPU numbers.
-        CPU_NUM.call_once(|| {
+        CPU_NUM.get_or_init(|| {
             madt.entries()
                 .filter(|entry| matches!(entry, MadtEntry::LocalApic(_)))
                 .count()

@@ -8,7 +8,6 @@ use core::{
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use raw_cpuid::{CpuId, CpuIdResult, FeatureInfo};
-use spin::Once;
 use x86_64::{
     registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags},
     structures::tss::TaskStateSegment,
@@ -20,7 +19,7 @@ use crate::{
         pit::countdown,
     },
     error::{Errno, KResult},
-    sync::mutex::SpinLock as Mutex,
+    sync::{mutex::SpinLock as Mutex, OnceLock},
 };
 
 pub const CPU_STACK_SIZE: usize = 0x200;
@@ -35,8 +34,8 @@ pub(crate) fn pclmul_ready() -> bool {
         .is_some_and(|ready| ready.load(Ordering::Acquire))
 }
 
-pub static CPU_FREQUENCY: Once<f64> = Once::new();
-static TSC_HZ: Once<u64> = Once::new();
+pub static CPU_FREQUENCY: OnceLock<f64> = OnceLock::new();
+static TSC_HZ: OnceLock<u64> = OnceLock::new();
 
 pub fn tsc() -> u64 {
     let mut aux = 0;
@@ -66,15 +65,15 @@ pub static AP_UP_NUM: AtomicUsize = AtomicUsize::new(0usize);
 
 /// How many cores in total
 #[cfg(feature = "multiprocessor")]
-pub static CPU_NUM: spin::Once<usize> = spin::Once::new();
+pub static CPU_NUM: OnceLock<usize> = OnceLock::new();
 
 /// The BSP CPU ID.
 #[cfg(feature = "multiprocessor")]
-pub static BSP_ID: spin::Once<u32> = spin::Once::new();
+pub static BSP_ID: OnceLock<u32> = OnceLock::new();
 
 /// Each CPU publishes its state once. Other CPUs can enqueue IPIs via the queue lock.
 #[cfg(feature = "multiprocessor")]
-pub static CPUS: [Once<AbstractCpu>; MAX_CPU_NUM] = [const { Once::new() }; MAX_CPU_NUM];
+pub static CPUS: [OnceLock<AbstractCpu>; MAX_CPU_NUM] = [const { OnceLock::new() }; MAX_CPU_NUM];
 
 /// The Floating-Point (FP) unit is a specialized hardware component that performs floating-point arithmetic operations,
 /// such as addition, subtraction, multiplication, and division, on real numbers. The FP unit is designed to handle
@@ -281,7 +280,7 @@ pub fn init_current_cpu(
     stack_addr: u64,
 ) -> KResult<()> {
     let current = CPUS.get(cpu_id()).ok_or(Errno::EEXIST)?;
-    current.call_once(|| AbstractCpu::new(gdt_addr, tss, stack_addr));
+    current.get_or_init(|| AbstractCpu::new(gdt_addr, tss, stack_addr));
     Ok(())
 }
 
@@ -428,9 +427,13 @@ pub fn measure_frequency() {
             countdown(10_000);
             let end = core::arch::x86_64::__rdtscp(&mut aux as *mut _);
 
-            TSC_HZ.call_once(|| (end - begin) * 100);
+            TSC_HZ
+                .set((end - begin) * 100)
+                .expect("TSC calibrated twice");
             let estimated_frequency = (end - begin) as f64 / 10_000_000f64;
-            CPU_FREQUENCY.call_once(|| estimated_frequency);
+            CPU_FREQUENCY
+                .set(estimated_frequency)
+                .expect("TSC calibrated twice");
             kinfo!("measure_frequency(): estimated frequency is {estimated_frequency} GHz.");
         }
     });

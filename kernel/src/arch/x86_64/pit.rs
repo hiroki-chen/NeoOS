@@ -2,7 +2,6 @@
 //! and 3 independent frequency dividers. Each frequency divider has an output, which is used to allow the timer
 //! to control external circuitry (for example, IRQ 0).
 
-use lazy_static::lazy_static;
 use log::error;
 use spin::RwLock;
 use x86_64::instructions::port::Port;
@@ -25,9 +24,7 @@ const ACCESS_LOHI: u8 = 0b11 << 4;
 const MODE_1: u8 = 0b001;
 const MODE_2: u8 = 0b110;
 
-lazy_static! {
-    pub static ref PIT: RwLock<Pit> = RwLock::new(Pit::new());
-}
+pub static PIT: RwLock<Pit> = RwLock::new(Pit::new());
 
 pub struct Pit {
     chan0: Port<u8>,

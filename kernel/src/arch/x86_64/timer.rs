@@ -1,7 +1,6 @@
 use core::{sync::atomic::Ordering, time::Duration};
 
 use atomic_enum::atomic_enum;
-use lazy_static::lazy_static;
 
 use crate::{
     error::{Errno, KResult},
@@ -50,9 +49,7 @@ pub enum TimerDivide {
     Div256 = 0b1011,
 }
 
-lazy_static! {
-    pub static ref TIMER_SOURCE: AtomicTimerSource = AtomicTimerSource::new(TimerSource::Rdtsc);
-}
+pub static TIMER_SOURCE: AtomicTimerSource = AtomicTimerSource::new(TimerSource::Rdtsc);
 
 #[repr(u8)]
 #[derive(PartialEq, Eq, PartialOrd, Ord)]

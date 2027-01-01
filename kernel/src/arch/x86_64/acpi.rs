@@ -27,6 +27,7 @@ use crate::{
     },
     error::{error_to_int, Errno, KResult},
     irq::{IrqType, IRQ_TYPE},
+    sync::OnceLock,
 };
 
 use super::interrupt::ISA_TO_GSI;
@@ -72,7 +73,7 @@ struct PowerPorts {
     reset: Option<(u16, u8)>,
 }
 
-static POWER: spin::Once<PowerPorts> = spin::Once::new();
+static POWER: OnceLock<PowerPorts> = OnceLock::new();
 
 fn io_port(reg: GenericAddress) -> Option<u16> {
     if reg.address_space != AddressSpace::SystemIo || reg.bit_offset != 0 || reg.address == 0 {
@@ -108,7 +109,7 @@ pub fn init_acpi(header: &Header) -> KResult<()> {
     kdebug!("init_acpi(): revision: {:#x}", table.revision);
 
     if let Ok(Some(fadt)) = unsafe { table.get_sdt::<Fadt>(Signature::FADT) } {
-        POWER.call_once(|| PowerPorts {
+        POWER.get_or_init(|| PowerPorts {
             pm1: fadt.pm1a_control_block().ok().and_then(io_port),
             reset: fadt
                 .reset_register()
@@ -125,7 +126,7 @@ pub fn init_acpi(header: &Header) -> KResult<()> {
         kdebug!("Interrupt model: {:#x?}", platform_info.interrupt_model);
 
         // Set the BSP.
-        BSP_ID.call_once(|| {
+        BSP_ID.get_or_init(|| {
             platform_info
                 .processor_info
                 .unwrap()

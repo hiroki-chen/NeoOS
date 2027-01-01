@@ -109,3 +109,12 @@ fn panic(info: &PanicInfo) -> ! {
 pub(crate) mod init;
 #[cfg(not(feature = "apple"))]
 pub(crate) mod mm;
+#[cfg(not(feature = "apple"))]
+#[path = "../../sync/once.rs"]
+mod once;
+
+/// For once.rs. Only the boot core runs.
+#[cfg(not(feature = "apple"))]
+fn cpu_id() -> usize {
+    0
+}

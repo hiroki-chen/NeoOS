@@ -8,7 +8,6 @@
 
 use alloc::format;
 use core::arch::asm;
-use lazy_static::lazy_static;
 use log::debug;
 use x86_64::registers::{
     control::{Cr0, Cr2, Cr3, Cr4},
@@ -17,11 +16,13 @@ use x86_64::registers::{
 
 use crate::{__guard_bottom, __guard_top, memory::check_within_stack};
 
-lazy_static! {
-    pub static ref UNWIND_DEPTH: usize = option_env!("RUST_BACKTRACE")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0x10);
-}
+pub const UNWIND_DEPTH: usize = match option_env!("RUST_BACKTRACE") {
+    Some(depth) => match usize::from_str_radix(depth, 10) {
+        Ok(depth) => depth,
+        Err(_) => 0x10,
+    },
+    None => 0x10,
+};
 
 /// Records backtrace-revelant register values.
 #[derive(Debug, Default)]

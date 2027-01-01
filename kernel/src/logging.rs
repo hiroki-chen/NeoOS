@@ -108,7 +108,7 @@ pub fn init_env_logger() -> KResult<()> {
         return Err(Errno::EBUSY);
     }
 
-    let max_level = match LOG_LEVEL.as_str() {
+    let max_level = match LOG_LEVEL.to_lowercase().as_str() {
         "error" => LevelFilter::Error,
         "warn" => LevelFilter::Warn,
         "info" => LevelFilter::Info,

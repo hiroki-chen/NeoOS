@@ -9,7 +9,6 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use lazy_static::lazy_static;
 use rcore_fs::vfs::{
     FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
 };
@@ -24,7 +23,7 @@ use crate::{
         thread::current,
         Process, KERNEL_PROCESS_LIST,
     },
-    sync::mutex::SpinLockNoInterrupt as Mutex,
+    sync::{mutex::SpinLockNoInterrupt as Mutex, LazyLock, OnceLock},
 };
 
 use self::task::{Task, TaskFile};
@@ -94,13 +93,11 @@ mod system;
 pub(crate) use system::mount_id;
 mod task;
 
-lazy_static! {
-    // Only the mount's presence is fixed at boot. statfs reads live counters.
-    pub(super) static ref JOURNAL_FS: Option<Arc<ProcFileSystem>> =
-        journal_info().map(|_| ProcFileSystem::empty(JOURNAL_ID));
-    pub static ref SYS_FS: Arc<ProcFileSystem> = ProcFileSystem::sysfs();
-    pub static ref PROC_FS: Arc<ProcFileSystem> = ProcFileSystem::new();
-}
+// Only the mount's presence is fixed at boot. statfs reads live counters.
+pub(super) static JOURNAL_FS: LazyLock<Option<Arc<ProcFileSystem>>> =
+    LazyLock::new(|| journal_info().map(|_| ProcFileSystem::empty(JOURNAL_ID)));
+pub static SYS_FS: LazyLock<Arc<ProcFileSystem>> = LazyLock::new(ProcFileSystem::sysfs);
+pub static PROC_FS: LazyLock<Arc<ProcFileSystem>> = LazyLock::new(ProcFileSystem::new);
 
 pub struct ProcFileSystem {
     dev: usize,
@@ -335,8 +332,8 @@ enum Content {
         bytes: Arc<[u8]>,
         reader: Option<(u32, u32)>,
     },
-    Task(TaskFile, spin::Once<String>),
-    Generated(Render, spin::Once<String>),
+    Task(TaskFile, OnceLock<String>),
+    Generated(Render, OnceLock<String>),
 }
 
 impl Content {
@@ -528,9 +525,9 @@ impl ProcInode {
         if let Content::Task(kind, data) = &self.contents {
             let task = self.task.as_ref().ok_or(FsError::EntryNotFound)?;
             let text = task.render(*kind)?;
-            data.call_once(|| text);
+            data.get_or_init(|| text);
         } else if let Content::Generated(render, data) = &self.contents {
-            data.call_once(|| render());
+            data.get_or_init(|| render());
         }
         Ok(())
     }
@@ -660,7 +657,7 @@ impl INode for ProcInode {
                     Entry::Node(node) => return Ok(node),
                     Entry::Descriptor { id, path } => (id, Content::Link(path)),
                     Entry::Generated { id, render } => {
-                        (id, Content::Generated(render, spin::Once::new()))
+                        (id, Content::Generated(render, OnceLock::new()))
                     }
                     Entry::SelfLink(id) => {
                         let thread = current().map_err(|_| FsError::EntryNotFound)?;

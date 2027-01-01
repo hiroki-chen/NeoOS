@@ -1,6 +1,6 @@
 //! Early single-process execution. Only a statically linked ELF and a small
 //! subset of the AArch64 Linux syscall ABI are available at this stage.
-use super::{mm, print, uptime};
+use super::{mm, once::OnceLock, print, uptime};
 use crate::{
     elf_headers::{read_exact, read_headers},
     error::{fserror_to_kerror, Errno, KResult},
@@ -13,9 +13,9 @@ use goblin::elf::{
     program_header::{PT_INTERP, PT_LOAD},
 };
 use rcore_fs::vfs::INode;
-use spin::{Mutex, Once};
+use spin::Mutex;
 
-static ROOT: Once<Arc<dyn INode>> = Once::new();
+static ROOT: OnceLock<Arc<dyn INode>> = OnceLock::new();
 static FILE: Mutex<Option<(Arc<dyn INode>, usize)>> = Mutex::new(None);
 
 unsafe fn load(inode: &dyn INode) -> KResult<usize> {
@@ -61,7 +61,7 @@ unsafe fn load(inode: &dyn INode) -> KResult<usize> {
 
 pub fn start(root: Arc<dyn INode>) -> ! {
     let inode = root.find("init").expect("missing /init");
-    ROOT.call_once(|| root);
+    ROOT.get_or_init(|| root);
     // No other CPU or user thread is running during the initial mapping.
     unsafe {
         let entry = load(inode.as_ref()).expect("load AArch64 /init");

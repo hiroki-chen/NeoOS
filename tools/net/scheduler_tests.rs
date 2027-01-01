@@ -11,11 +11,11 @@ use std::{
     task::Poll,
 };
 
-fn scheduler() -> Scheduler {
-    CPU_NUM.call_once(|| 2);
+fn scheduler() -> Scheduler<Fifo> {
+    CPU_NUM.get_or_init(|| 2);
     CPU.set(0);
     KICKS.set(0);
-    let sched = Scheduler::new(Box::new(Fifo::new()));
+    let sched = Scheduler::new(Fifo::new());
     sched.init();
     sched
 }

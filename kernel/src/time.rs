@@ -10,6 +10,7 @@ use crate::{
     arch::timer::rdtsc_timer,
     drivers::rtc,
     error::{Errno, KResult},
+    sync::OnceLock,
 };
 pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(0));
 
@@ -43,8 +44,8 @@ impl Instant {
 // subsecond precision (musl uses tv_nsec to distinguish DNS transactions).
 pub fn realtime() -> KResult<Duration> {
     use crate::arch::cpu::{tsc, tsc_duration};
-    static BASE: spin::Once<(Duration, u64)> = spin::Once::new();
-    let &(epoch, start) = BASE.try_call_once(|| -> KResult<_> {
+    static BASE: OnceLock<(Duration, u64)> = OnceLock::new();
+    let &(epoch, start) = BASE.get_or_try_init(|| -> KResult<_> {
         Ok((SystemTime::now().duration_since(UNIX_EPOCH)?, tsc()))
     })?;
     Ok(epoch.saturating_add(tsc_duration(tsc().saturating_sub(start))))

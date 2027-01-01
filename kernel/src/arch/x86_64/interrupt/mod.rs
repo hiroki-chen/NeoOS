@@ -94,7 +94,6 @@ use core::{
 };
 
 use alloc::collections::BTreeMap;
-use lazy_static::lazy_static;
 use spin::RwLock;
 
 use crate::{
@@ -139,18 +138,16 @@ pub const SYSCALL_REGS_NUM: usize = 0x6;
 global_asm!(include_str!("trap.S"));
 global_asm!(include_str!("idt_vectors.S"));
 
-lazy_static! {
-    /// Interrupt Source Overrides are necessary to describe variances between the IA-PC standard dual 8259
-    /// interrupt definition and the platform’s implementation.
-    ///
-    /// It is assumed that the ISA interrupts will be identity-mapped into the first I/O APIC sources. Most
-    /// existing APIC designs, however, will contain at least one exception to this assumption.
-    ///
-    /// For example, if your machine has the ISA Programmable Interrupt Timer (PIT) connected to ISA IRQ 0, but
-    /// in APIC mode, it is connected to I/O APIC interrupt input 2, then you would need an Interrupt Source
-    /// Override where the source entry is ‘0’ and the Global System Interrupt is 2.
-    pub static ref ISA_TO_GSI: RwLock<BTreeMap<u8, u32>> = RwLock::new(BTreeMap::new());
-}
+/// Interrupt Source Overrides are necessary to describe variances between the IA-PC standard dual 8259
+/// interrupt definition and the platform’s implementation.
+///
+/// It is assumed that the ISA interrupts will be identity-mapped into the first I/O APIC sources. Most
+/// existing APIC designs, however, will contain at least one exception to this assumption.
+///
+/// For example, if your machine has the ISA Programmable Interrupt Timer (PIT) connected to ISA IRQ 0, but
+/// in APIC mode, it is connected to I/O APIC interrupt input 2, then you would need an Interrupt Source
+/// Override where the source entry is ‘0’ and the Global System Interrupt is 2.
+pub static ISA_TO_GSI: RwLock<BTreeMap<u8, u32>> = RwLock::new(BTreeMap::new());
 
 /// Trap frame of kernel interrupt
 ///

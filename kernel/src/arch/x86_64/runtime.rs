@@ -8,14 +8,13 @@ use crate::{
     process::scheduler::SCHEDULER,
     sync::irq_alloc::IrqSafeAllocator,
 };
-use alloc::string::String;
 use buddy_system_allocator::LockedHeapWithRescue;
 use core::panic::PanicInfo;
-use lazy_static::lazy_static;
 
-lazy_static! {
-    pub static ref LOG_LEVEL: String = option_env!("OS_LOG_LEVEL").unwrap_or("info").to_lowercase();
-}
+pub const LOG_LEVEL: &str = match option_env!("OS_LOG_LEVEL") {
+    Some(level) => level,
+    None => "info",
+};
 
 extern "C" {
     /// A guard symbol for locating the top of the code segment.
@@ -93,7 +92,7 @@ pub fn panic_unwind(info: &PanicInfo<'_>) -> ! {
     // TODO: Make backtrace more meaningful.
     kerror!("{}", info);
     let frame = Frame::new();
-    frame.unwind(*UNWIND_DEPTH);
+    frame.unwind(UNWIND_DEPTH);
     arch::cpu::die();
 }
 

@@ -15,7 +15,6 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use lazy_static::lazy_static;
 use rcore_fs::vfs::{FileType, INode, Metadata};
 use spin::RwLock;
 
@@ -42,10 +41,8 @@ pub mod seccomp;
 pub mod thread;
 pub mod usage;
 
-lazy_static! {
-    pub static ref KERNEL_PROCESS_LIST: RwLock<BTreeMap<u64, Arc<Mutex<Process>>>> =
-        RwLock::new(BTreeMap::new());
-}
+pub static KERNEL_PROCESS_LIST: RwLock<BTreeMap<u64, Arc<Mutex<Process>>>> =
+    RwLock::new(BTreeMap::new());
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WaitType {

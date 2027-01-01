@@ -10,13 +10,13 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use lazy_static::lazy_static;
 use rcore_fs::vfs::{FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Timespec};
 use spin::RwLock;
 
 use crate::{
     fs::devfs::{null::NullINode, random::Random, serial::SerialINode, tty::TTY, zero::ZeroINode},
     function, kinfo,
+    sync::LazyLock,
 };
 
 use super::INODE_COUNT;
@@ -30,30 +30,32 @@ pub mod serial;
 pub mod tty;
 pub mod zero;
 
-lazy_static! {
-    pub static ref DEV_PTS: Arc<DeviceFilesystem> = DeviceFilesystem::new(DEVPTS_ID);
-    pub static ref DEV_FS: Arc<DeviceFilesystem> = {
-        let fs = DeviceFilesystem::new(DEVICE_ID);
-        let mut devices = Vec::<(String, Arc<dyn INode>)>::new();
-        devices.push(("null".into(), Arc::new(NullINode::new())));
-        devices.push(("zero".into(), Arc::new(ZeroINode::new(false))));
-        devices.push(("full".into(),Arc::new(ZeroINode::new(true))));
-        devices.push(("random".into(), Arc::new(Random::new(8))));
-        devices.push(("urandom".into(), Arc::new(Random::new(9))));
-        // /dev/tty is an alias resolved in the opening process's session.
-        // The boot descriptors have a concrete, reopenable console name.
-        devices.push(("tty".into(), Arc::new(tty::Pty::Controlling)));
-        devices.push(("console".into(), TTY.clone()));
-        devices.push(("ptmx".into(), Arc::new(tty::Pty::Multiplexer(Arc::downgrade(&DEV_PTS)))));
-        let pts = DeviceINode::new(DEVICE_ID, Some(Arc::downgrade(&fs.mount_point)));
-        *pts.fs.write() = Arc::downgrade(&fs);
-        devices.push(("pts".into(), pts));
-        devices.extend(SerialINode::get_all_device_inodes().into_iter());
+pub static DEV_PTS: LazyLock<Arc<DeviceFilesystem>> =
+    LazyLock::new(|| DeviceFilesystem::new(DEVPTS_ID));
+pub static DEV_FS: LazyLock<Arc<DeviceFilesystem>> = LazyLock::new(|| {
+    let fs = DeviceFilesystem::new(DEVICE_ID);
+    let mut devices = Vec::<(String, Arc<dyn INode>)>::new();
+    devices.push(("null".into(), Arc::new(NullINode::new())));
+    devices.push(("zero".into(), Arc::new(ZeroINode::new(false))));
+    devices.push(("full".into(), Arc::new(ZeroINode::new(true))));
+    devices.push(("random".into(), Arc::new(Random::new(8))));
+    devices.push(("urandom".into(), Arc::new(Random::new(9))));
+    // /dev/tty is an alias resolved in the opening process's session.
+    // The boot descriptors have a concrete, reopenable console name.
+    devices.push(("tty".into(), Arc::new(tty::Pty::Controlling)));
+    devices.push(("console".into(), TTY.clone()));
+    devices.push((
+        "ptmx".into(),
+        Arc::new(tty::Pty::Multiplexer(Arc::downgrade(&DEV_PTS))),
+    ));
+    let pts = DeviceINode::new(DEVICE_ID, Some(Arc::downgrade(&fs.mount_point)));
+    *pts.fs.write() = Arc::downgrade(&fs);
+    devices.push(("pts".into(), pts));
+    devices.extend(SerialINode::get_all_device_inodes().into_iter());
 
-        fs.add_all_devices(devices);
-        fs
-    };
-}
+    fs.add_all_devices(devices);
+    fs
+});
 
 /// /dev is the location of special or device files. It is a very interesting directory that highlights one important
 /// aspect of the Linux filesystem - everything is a file or a directory.

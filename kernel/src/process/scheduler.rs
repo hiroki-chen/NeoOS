@@ -14,8 +14,6 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use lazy_static::lazy_static;
-use spin::Once;
 use woke::{waker_ref, Woke};
 
 use crate::{
@@ -23,7 +21,10 @@ use crate::{
         cpu::{cpu_id, BSP_ID, CPU_NUM, MAX_CPU_NUM},
         interrupt::ipi::{preempt_cpus, wake_cpu},
     },
-    sync::mutex::{MutexGuard, SpinLockNoInterrupt as Mutex, SpinNoInterrupt},
+    sync::{
+        mutex::{MutexGuard, SpinLockNoInterrupt as Mutex, SpinNoInterrupt},
+        OnceLock,
+    },
 };
 
 // Running and ready tasks both count. State transitions are serialized by
@@ -81,14 +82,11 @@ pub fn runnable() -> u64 {
     RUNNABLE.load(Ordering::Relaxed)
 }
 
-lazy_static! {
-    static ref WAITERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
-    pub static ref SCHEDULER: Scheduler = if cfg!(feature = "fifo_scheduler") {
-        Scheduler::new(Box::new(Fifo::new()))
-    } else {
-        Scheduler::new(Box::new(RoundRobin::new(1)))
-    };
-}
+static WAITERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
+#[cfg(feature = "fifo_scheduler")]
+pub static SCHEDULER: Scheduler<Fifo> = Scheduler::new(Fifo::new());
+#[cfg(not(feature = "fifo_scheduler"))]
+pub static SCHEDULER: Scheduler<RoundRobin> = Scheduler::new(RoundRobin::new(1));
 
 /// Wake outside the interrupt handler, after devices have been serviced.
 pub fn notify_waiters() {
@@ -462,13 +460,13 @@ impl RunQueue {
 /// The CPU set is fixed before the first task is spawned. Publish the
 /// index once so scheduling never modifies a shared reader counter.
 pub struct Fifo {
-    queues: Once<Arc<[Arc<RunQueue>]>>,
+    queues: OnceLock<Arc<[Arc<RunQueue>]>>,
 }
 
 impl Fifo {
     pub const fn new() -> Self {
         Self {
-            queues: Once::new(),
+            queues: OnceLock::new(),
         }
     }
 
@@ -529,7 +527,7 @@ impl SchedAlgorithm for Fifo {
     }
 
     fn init(&self) {
-        self.queues.call_once(|| {
+        self.queues.get_or_init(|| {
             (0..*CPU_NUM.get().unwrap())
                 .map(|cpu| {
                     Arc::new(RunQueue {
@@ -636,13 +634,13 @@ impl RoundRobin {
 
 /// Each secondary CPU owns its bit. A placement claim can consume IDLE
 /// without the CPU leaving HLT, so the timer needs a separate active set.
-pub struct Scheduler {
-    algorithm: Box<dyn SchedAlgorithm>,
+pub struct Scheduler<A> {
+    algorithm: A,
     active: [AtomicU64; MAX_CPU_NUM.div_ceil(64)],
 }
 
-impl Scheduler {
-    pub const fn new(algorithm: Box<dyn SchedAlgorithm>) -> Self {
+impl<A: SchedAlgorithm> Scheduler<A> {
+    pub const fn new(algorithm: A) -> Self {
         Self {
             algorithm,
             active: [const { AtomicU64::new(0) }; MAX_CPU_NUM.div_ceil(64)],

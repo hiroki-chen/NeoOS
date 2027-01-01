@@ -19,6 +19,7 @@ use fs::epoll;
 #[path = "../../kernel/src/process/fd.rs"]
 mod fd;
 mod fs;
+mod once_tests;
 mod pipe_tests;
 mod poll_tests;
 #[path = "../../kernel/src/sync/rcu.rs"]
@@ -31,6 +32,7 @@ mod tsc_sync;
 mod unix_tests;
 mod sync {
     pub use crate::mutex;
+    pub use crate::once_tests::once::{LazyLock, OnceLock};
     pub use crate::rcu::RcuLock;
 }
 #[path = "../../kernel/src/net/mod.rs"]
@@ -174,6 +176,7 @@ mod e1000 {
 mod arch {
     pub const PAGE_SIZE: usize = 4096;
     pub mod cpu {
+        use crate::sync::OnceLock;
         pub const MAX_CPU_NUM: usize = 2;
         thread_local! {pub static CPU: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
         pub fn cpu_id() -> usize {
@@ -188,8 +191,8 @@ mod arch {
         pub fn tsc_duration(cycles: u64) -> std::time::Duration {
             std::time::Duration::from_nanos(cycles)
         }
-        pub static BSP_ID: spin::Once<u32> = spin::Once::new();
-        pub static CPU_NUM: spin::Once<usize> = spin::Once::new();
+        pub static BSP_ID: OnceLock<u32> = OnceLock::new();
+        pub static CPU_NUM: OnceLock<usize> = OnceLock::new();
     }
     pub mod io {
         #[derive(Debug)]
@@ -551,8 +554,8 @@ fn scheduler_skips_sleepers_and_preserves_wake_during_poll() {
         },
         task::Poll,
     };
-    arch::cpu::CPU_NUM.call_once(|| 2);
-    let sched = scheduler::Scheduler::new(Box::new(scheduler::Fifo::new()));
+    arch::cpu::CPU_NUM.get_or_init(|| 2);
+    let sched = scheduler::Scheduler::new(scheduler::Fifo::new());
     sched.init();
     let polls = Arc::new(AtomicUsize::new(0));
     let count = polls.clone();
@@ -598,8 +601,8 @@ fn scheduler_publishes_each_cpu_queue_once() {
     use arch::cpu::{CPU, CPU_NUM};
     use std::sync::{atomic::AtomicUsize, Arc};
 
-    CPU_NUM.call_once(|| 2);
-    let sched = scheduler::Scheduler::new(Box::new(scheduler::Fifo::new()));
+    CPU_NUM.get_or_init(|| 2);
+    let sched = scheduler::Scheduler::new(scheduler::Fifo::new());
     sched.init();
     std::thread::scope(|scope| {
         for cpu in 0..2 {
@@ -640,8 +643,8 @@ fn scheduler_moves_a_yielding_task_to_the_selected_cpu_once() {
         },
         task::Poll,
     };
-    CPU_NUM.call_once(|| 2);
-    let sched = scheduler::Scheduler::new(Box::new(scheduler::Fifo::new()));
+    CPU_NUM.get_or_init(|| 2);
+    let sched = scheduler::Scheduler::new(scheduler::Fifo::new());
     sched.init();
     let target = Arc::new(AtomicUsize::new(0));
     let selected = target.clone();

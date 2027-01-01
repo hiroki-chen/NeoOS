@@ -8,13 +8,13 @@ use core::sync::atomic::AtomicU64;
 
 use alloc::{string::String, sync::Arc};
 use bitflags::bitflags;
-use lazy_static::lazy_static;
 use rcore_fs::vfs::{FileSystem, FileType, FsError, INode};
 use rcore_fs_mountfs::MountFS;
 
 use crate::drivers::{block::BlockDriverWrapper, BLOCK_DRIVERS};
 #[cfg(feature = "apfs")]
 use crate::error::KResult;
+use crate::sync::{LazyLock, OnceLock};
 
 #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
 mod boot_archive;
@@ -91,50 +91,51 @@ impl apfs::Device for alloc::vec::Vec<u8> {
 }
 
 #[cfg(feature = "mount_sfs")]
-lazy_static! {
-    /// Mounts the simple filesystem and returns a root inode.
-    pub static ref ROOT_INODE: Arc<dyn INode> = {
-        let device = Arc::new(BlockDriverWrapper::new(
-            BLOCK_DRIVERS.read().iter().next().unwrap().clone(),
-        ));
-        let sfs = sfs::SimpleFileSystem::open(device).expect("failed to open SFS");
-        mount_root(sfs, "sfs", true)
-    };
-}
+/// Mounts the simple filesystem and returns a root inode.
+pub static ROOT_INODE: LazyLock<Arc<dyn INode>> = LazyLock::new(|| {
+    let device = Arc::new(BlockDriverWrapper::new(
+        BLOCK_DRIVERS.read().iter().next().unwrap().clone(),
+    ));
+    let sfs = sfs::SimpleFileSystem::open(device).expect("failed to open SFS");
+    mount_root(sfs, "sfs", true)
+});
 
 #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
-pub(crate) static WRITEBACK_FS: spin::Once<Arc<apfs::AppleFileSystem>> = spin::Once::new();
+pub(crate) static WRITEBACK_FS: OnceLock<Arc<apfs::AppleFileSystem>> = OnceLock::new();
 
 #[cfg(feature = "mount_apfs")]
-lazy_static! {
-    pub static ref ROOT_INODE: Arc<dyn INode> = {
-        let device = Arc::new(BlockDriverWrapper::new(
-            BLOCK_DRIVERS.read().iter().next().unwrap().clone(),
-        ));
-        let apfs = apfs::AppleFileSystem::mount_container(device.clone()).unwrap();
-        apfs.load_nx_object_map().unwrap();
-        apfs.mount_volumns_all().unwrap();
+pub static ROOT_INODE: LazyLock<Arc<dyn INode>> = LazyLock::new(|| {
+    let device = Arc::new(BlockDriverWrapper::new(
+        BLOCK_DRIVERS.read().iter().next().unwrap().clone(),
+    ));
+    let apfs = apfs::AppleFileSystem::mount_container(device.clone()).unwrap();
+    apfs.load_nx_object_map().unwrap();
+    apfs.mount_volumns_all().unwrap();
 
-        #[cfg(feature = "apfs_write")]
+    #[cfg(feature = "apfs_write")]
+    {
+        let root = apfs.root_inode();
+        let info = apfs.info();
+        let offset = info
+            .blocks
+            .checked_mul(info.bsize)
+            .expect("APFS container size");
+        // A published checkpoint owns the complete namespace. In
+        // particular, deleting /busybox must not resurrect the archive.
+        if !apfs.has_native_checkpoint()
+            && matches!(root.find("busybox"), Err(FsError::EntryNotFound))
         {
-            let root = apfs.root_inode();
-            let info = apfs.info();
-            let offset = info.blocks.checked_mul(info.bsize).expect("APFS container size");
-            // A published checkpoint owns the complete namespace. In
-            // particular, deleting /busybox must not resurrect the archive.
-            if !apfs.has_native_checkpoint() && matches!(root.find("busybox"), Err(FsError::EntryNotFound)) {
-                boot_archive::import(&*device, offset, &root).expect("APFS boot archive");
-            }
-            apfs.recover(offset).expect("NeoOS journal recovery failed");
-            WRITEBACK_FS.call_once(|| apfs.clone());
+            boot_archive::import(&*device, offset, &root).expect("APFS boot archive");
         }
-        mount_root(apfs, "apfs", cfg!(feature = "apfs_write"))
-    };
-}
+        apfs.recover(offset).expect("NeoOS journal recovery failed");
+        WRITEBACK_FS.get_or_init(|| apfs.clone());
+    }
+    mount_root(apfs, "apfs", cfg!(feature = "apfs_write"))
+});
 
 // The initial namespace is fixed at boot. Build /proc/mounts from the filesystems
 // actually mounted, including older read-only images missing a mount point.
-static MOUNTS: spin::Once<String> = spin::Once::new();
+static MOUNTS: OnceLock<String> = OnceLock::new();
 
 fn mount_root(fs: Arc<dyn FileSystem>, kind: &str, writable: bool) -> Arc<dyn INode> {
     use core::fmt::Write;
@@ -184,6 +185,6 @@ fn mount_root(fs: Arc<dyn FileSystem>, kind: &str, writable: bool) -> Arc<dyn IN
             .expect("mount cgroup hierarchy");
         table.push_str("cgroup2 /sys/fs/cgroup cgroup2 rw 0 0\n");
     }
-    MOUNTS.call_once(|| table);
+    MOUNTS.set(table).expect("mount table published twice");
     root
 }

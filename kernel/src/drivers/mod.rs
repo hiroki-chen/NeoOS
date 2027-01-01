@@ -9,11 +9,10 @@ pub mod serial;
 
 mod isomorphic_drivers;
 
-use crate::sync::{mutex::SpinLock as Mutex, RcuLock};
+use crate::sync::{mutex::SpinLock as Mutex, LazyLock, RcuLock};
 
 use alloc::vec::Vec;
 use alloc::{collections::BTreeMap, sync::Arc};
-use lazy_static::lazy_static;
 use serial::SerialDriver;
 use spin::RwLock;
 
@@ -48,18 +47,19 @@ pub trait Driver: Send + Sync {
     fn uuid(&self) -> &'static str;
 }
 
-lazy_static! {
-    /// All the abstract devices.
-    pub static ref DRIVERS: RwLock<Vec<Arc<dyn Driver>>> = RwLock::new(Vec::new());
-    /// Mainly 0x3f8 and 0x2f8 ports + keyboard. A thread-safe reference-counting pointer
-    pub static ref SERIAL_DRIVERS: RwLock<Vec<Arc<dyn SerialDriver>>> = RwLock::new(Vec::new());
-    pub static ref RTC_DRIVERS: RwLock<Vec<Arc<dyn ClockDriver>>> = RwLock::new(Vec::new());
-    /// IRQ manager.
-    pub static ref IRQ_MANAGER: IrqManager = IrqManager::new(true);
-    /// PCI
-    pub static ref PCI_DRIVERS: Mutex<BTreeMap<pci::Location, Arc<dyn Driver>>> = Mutex::new(BTreeMap::new());
-    /// Block driver.
-    pub static ref BLOCK_DRIVERS: RwLock<Vec<Arc<dyn BlockDriver>>> = RwLock::new(Vec::new());
-    /// Each network poll sees one complete list, even during registration.
-    pub static ref NETWORK_DRIVERS: RcuLock<Vec<Arc<dyn NetworkDriver>>> = RcuLock::new(alloc::vec![Arc::new(loopback::Loopback::new()) as Arc<dyn NetworkDriver>]);
-}
+/// All the abstract devices.
+pub static DRIVERS: RwLock<Vec<Arc<dyn Driver>>> = RwLock::new(Vec::new());
+/// Mainly 0x3f8 and 0x2f8 ports + keyboard. A thread-safe reference-counting pointer
+pub static SERIAL_DRIVERS: RwLock<Vec<Arc<dyn SerialDriver>>> = RwLock::new(Vec::new());
+pub static RTC_DRIVERS: RwLock<Vec<Arc<dyn ClockDriver>>> = RwLock::new(Vec::new());
+/// IRQ manager. Interrupt handlers find it initialized, because registering
+/// the first one does that.
+pub static IRQ_MANAGER: LazyLock<IrqManager> = LazyLock::new(|| IrqManager::new(true));
+/// PCI
+pub static PCI_DRIVERS: Mutex<BTreeMap<pci::Location, Arc<dyn Driver>>> =
+    Mutex::new(BTreeMap::new());
+/// Block driver.
+pub static BLOCK_DRIVERS: RwLock<Vec<Arc<dyn BlockDriver>>> = RwLock::new(Vec::new());
+/// Each network poll sees one complete list, even during registration.
+pub static NETWORK_DRIVERS: LazyLock<RcuLock<Vec<Arc<dyn NetworkDriver>>>> =
+    LazyLock::new(|| RcuLock::new(alloc::vec![Arc::new(loopback::Loopback::new()) as _]));

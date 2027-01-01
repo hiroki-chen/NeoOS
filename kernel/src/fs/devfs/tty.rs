@@ -4,7 +4,6 @@ use core::{any::Any, future::Future, pin::Pin, sync::atomic::Ordering, time::Dur
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use bitflags::bitflags;
-use lazy_static::lazy_static;
 use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, Timespec};
 
 use crate::{
@@ -15,7 +14,7 @@ use crate::{
     process::scheduler::wait_for_interrupt,
     process::{search_by_group_id, thread::current},
     signal::{send_signal, SigInfo, Signal, SIG_IGN},
-    sync::mutex::SpinLockNoInterrupt as Mutex,
+    sync::{mutex::SpinLockNoInterrupt as Mutex, LazyLock},
     sys::{poll_mask, PollEvents},
 };
 
@@ -24,13 +23,17 @@ mod pty;
 use line::Line;
 pub use pty::{open, Pty, Session};
 
-lazy_static! {
-    pub static ref TTY: Arc<TtyInode> = Arc::new(TtyInode::new());
-    // MountFS keys /dev/pts by inode. A fixed tty or ptmx number can
-    // alias that mount point when the number of CPUs in sysfs changes.
-    static ref CONSOLE_INODE: usize = INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize;
-    static ref TTY_INODE: usize = INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize;
-    static ref PTMX_INODE: usize = INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize;
+// Input interrupts need this. Creating the first process initializes it,
+// before the boot CPU enables interrupts.
+pub static TTY: LazyLock<Arc<TtyInode>> = LazyLock::new(|| Arc::new(TtyInode::new()));
+// MountFS keys /dev/pts by inode. A fixed tty or ptmx number can
+// alias that mount point when the number of CPUs in sysfs changes.
+static CONSOLE_INODE: LazyLock<usize> = LazyLock::new(next_inode);
+static TTY_INODE: LazyLock<usize> = LazyLock::new(next_inode);
+static PTMX_INODE: LazyLock<usize> = LazyLock::new(next_inode);
+
+fn next_inode() -> usize {
+    INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize
 }
 
 const TCGETS: u32 = 0x5401;

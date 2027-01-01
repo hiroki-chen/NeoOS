@@ -18,7 +18,6 @@ use core::{
     iter::successors,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use lazy_static::lazy_static;
 use rcore_fs::vfs::Metadata;
 
 use self::device::{Access, Program};
@@ -26,7 +25,7 @@ use super::{search_by_id, Process, KERNEL_PROCESS_LIST};
 use crate::{
     error::{Errno, KResult},
     signal::{send_signal, SigInfo, Signal},
-    sync::mutex::SpinLockNoInterrupt as Mutex,
+    sync::{mutex::SpinLockNoInterrupt as Mutex, LazyLock},
 };
 
 pub(crate) mod device;
@@ -42,9 +41,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Serializes changes to the shape of the tree and its controllers.
 static HIERARCHY: Mutex<()> = Mutex::new(());
 
-lazy_static! {
-    pub(crate) static ref ROOT: Arc<Cgroup> = Arc::new(Cgroup::new(None, String::new()));
-}
+pub(crate) static ROOT: LazyLock<Arc<Cgroup>> =
+    LazyLock::new(|| Arc::new(Cgroup::new(None, String::new())));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Owner {

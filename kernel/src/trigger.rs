@@ -9,7 +9,6 @@ struct CallbackWrapper {
     callback: Callback,
 }
 
-#[derive(Default)]
 pub struct Trigger {
     callbacks: BinaryHeap<CallbackWrapper>,
 }
@@ -17,6 +16,12 @@ pub struct Trigger {
 pub type Callback = Box<dyn FnOnce(Duration) + Send + Sync + 'static>;
 
 impl Trigger {
+    pub const fn new() -> Self {
+        Self {
+            callbacks: BinaryHeap::new(),
+        }
+    }
+
     /// Add a timer.
     ///
     /// The `callback` will be called on timer expired after `endtime`.
