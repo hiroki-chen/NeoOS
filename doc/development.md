@@ -18,6 +18,7 @@ untested.
 | Task | Command |
 | --- | --- |
 | Stage the UEFI loader, kernel and boot configuration | `cargo kbuild --release` |
+| Boot the files already staged under `test/esp` with an existing disk, skipping the build | `cargo x boot --disk ssh.img --memory-gib 32 --forward 2222:22` |
 | Stage programs with a local static x86-64 BusyBox | `BUSYBOX=/path/to/busybox cargo x samples` |
 | Require an existing disk | `cargo krun --release --reuse-disk` |
 | Use a separate work directory | `cargo krun --release --work-dir /tmp/neoos-dev` |

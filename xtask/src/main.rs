@@ -21,6 +21,7 @@ Usage: cargo xtask <task> [options]  (from the repository root)
   check | clippy    Check the loader and kernel with their respective targets
   samples           Compile the Rust and C samples and stage BusyBox
   image             Build samples, install Alpine tools and replace the selected disk
+  boot              Boot the staged loader and kernel with an existing disk
   run               Build and boot, creating the disk only if missing
   debug             As run, pausing at startup for GDB on localhost:1234
   test-run          As run with tools/test_jump.S in place of the Rust kernel
@@ -168,8 +169,8 @@ impl Options {
         {
             return Err("DISK conflicts with a QEMU log file in the work directory".into());
         }
-        if opts.reuse && !matches!(task, "run" | "debug" | "test-run") {
-            return Err("--reuse-disk is only available with run, debug and test-run".into());
+        if opts.reuse && !matches!(task, "boot" | "run" | "debug" | "test-run") {
+            return Err("--reuse-disk is only available with boot, run, debug and test-run".into());
         }
         Ok(opts)
     }
@@ -228,6 +229,17 @@ impl Options {
             "build" | "check" | "clippy" => self.kernel(task),
             "samples" => self.samples(),
             "image" => self.image(),
+            "boot" => {
+                if !self.dry {
+                    for name in ["bootx64.efi", "boot.cfg", "kernel.img"] {
+                        let file = self.boot_dir().join(name);
+                        if !file.is_file() {
+                            return Err(format!("missing boot file {}", file.display()).into());
+                        }
+                    }
+                }
+                self.qemu()
+            }
             "run" | "debug" | "test-run" => {
                 if task == "test-run" {
                     self.efi("build")?;
@@ -298,6 +310,19 @@ mod tests {
         assert!(opts.needs_image().unwrap());
         opts.reuse = true;
         assert!(!opts.needs_image().unwrap());
+    }
+
+    #[test]
+    fn boot_requires_staged_files_without_creating_them() {
+        let mut opts = Options::parse("boot", ["--reuse-disk".into()].into_iter()).unwrap();
+        opts.work = env::temp_dir().join(format!("xtask boot {}", std::process::id()));
+        assert!(!opts.work.exists());
+        let err = opts.execute("boot").unwrap_err();
+        assert!(err.to_string().contains("bootx64.efi"));
+        assert!(!opts.work.exists());
+        opts.dry = true;
+        opts.execute("boot").unwrap();
+        assert!(!opts.work.exists());
     }
 
     #[test]
