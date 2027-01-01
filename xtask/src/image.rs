@@ -77,6 +77,15 @@ impl Options {
                 .into());
             }
         }
+        // TinyCC ships libc.a in /usr/lib. An explicit -L/usr/lib can
+        // otherwise pull static musl into a shared object ahead of GCC's
+        // sysroot. Use the same shared libc as the guest interpreter.
+        if !stage.join("usr/lib/libc.so").exists() {
+            self.copy(
+                root.join("lib/ld-musl-x86_64.so.1"),
+                root.join("usr/lib/libc.so"),
+            )?;
+        }
         self.run(
             Command::new("cp")
                 .arg("-R")

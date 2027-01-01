@@ -1,0 +1,16 @@
+#!/bin/sh
+# Cargo passes the compiler as argv[1]. Don't inject the allocator into
+# build scripts, the linker, the installed executable or other wrappers.
+set -eu
+case "${1##*/}" in
+    rustc) compiler=$1; shift ;;
+    *) exec "$@" ;;
+esac
+case "$compiler" in
+    */*) ;;
+    *) compiler=$(command -v "$compiler") ;;
+esac
+if command -v rustup >/dev/null && [ "$compiler" -ef "$(command -v rustup)" ]; then
+    compiler=$(rustup which rustc)
+fi
+exec /lib/ld-musl-x86_64.so.1 --preload "${0%/*}/libmimalloc.so" "$compiler" "$@"

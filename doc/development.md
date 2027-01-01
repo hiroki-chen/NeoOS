@@ -384,6 +384,15 @@ g++ -O2 -std=c++17 -pthread -fPIE -pie main.cc -o main
 /lib/ld-musl-x86_64.so.1 --list ./main
 ```
 
+On older TinyCC images, `/usr/lib` can contain `libc.a` alone. Passing
+`-L/usr/lib` before GCC's sysroot can link a second copy of musl into a
+shared library. Check `readelf -dW` for a dependency on shared musl and
+`readelf --dyn-syms -W` for unexpected definitions of `malloc` or
+`__tls_get_addr`. Remove the explicit `-L/usr/lib` from the build flags
+or put `-L"$(gcc -print-sysroot)/usr/lib"` first, then relink both the
+shared library and its executable. New images with TinyCC include the
+guest's shared musl as `/usr/lib/libc.so` alongside the static archive.
+
 ### Use an existing GCC 9.5.0 POSIX build
 
 If the host already has the NeoOS archive under `build/gcc95-lto`, you can
@@ -439,6 +448,59 @@ export PATH="$HOME/gcc-bootstrap/gcc95-lto/bin:$PATH"
 gcc -v
 g++ -std=c++17 -O2 -pthread -flto=2 main.cc -o main
 ```
+
+## Rust builds inside the guest
+
+On x86-64, a dynamically linked musl `rustc` can spend much of a parallel
+LLVM build contending for the allocator. The optional Cargo wrapper below
+preloads mimalloc for the compiler process. It leaves Cargo, linkers, build
+scripts and installed binaries on their usual allocators.
+
+Run these commands on the Linux host with `musl-gcc` installed. The build
+script checks the crate archive against a pinned SHA-256 digest, using the
+local Cargo cache if available. The archive includes mimalloc's license.
+
+```sh
+tools/build-rustc-mimalloc.sh
+ssh -p 2222 neo@127.0.0.1 'mkdir -p ~/.local/lib && tar -xzf - -C ~/.local/lib' \
+  < build/rustc-mimalloc.tar.gz
+```
+
+In the guest, use the wrapper for a single build. The example assumes
+the x86-64 musl Rust toolchain and a working C linker are already installed.
+
+```sh
+RUSTC_WRAPPER="$HOME/.local/lib/rustc-mimalloc/runner" \
+  cargo install bottom --version '=0.16.1' --timings -j16 \
+  --config 'profile.release.lto="off"' \
+  --config profile.release.package.bottom.codegen-units=16
+```
+
+Omit `RUSTC_WRAPPER` to use the default allocator again. Avoid this wrapper
+with a static or glibc compiler. The two `--config` options reproduce the
+test profile. The wrapper itself leaves all build settings unchanged. When comparing hosts, match the toolchain,
+allocator, linker, build profile, job count and dependency cache state.
+
+## Python projects with uv
+
+With an x86-64 Linux musl Python and `uv` on the guest's `PATH`, run
+these commands in a writable directory.
+
+```sh
+export _PYTHON_HOST_PLATFORM="${_PYTHON_HOST_PLATFORM:-linux-x86_64}"
+uv python find --offline
+uv init testproj
+```
+
+NeoOS reports `NeoOS` through `uname -s`. Python's `sysconfig.get_platform()`
+can therefore return `neoos-x86_64`, which uv 0.14.0 rejects with
+`Unknown operating system: neoos`. The export sets Python's platform tag
+for this shell and its children. It preserves an existing cross-build
+override and leaves the kernel name unchanged.
+
+To keep the setting for one Zsh user, add the export line to that user's
+`~/.zshenv`. Open a new shell or run `source ~/.zshenv`. Check the tag with
+`python3 -c 'import sysconfig; print(sysconfig.get_platform())'`.
 
 ## Pseudoterminals and local IPC
 
