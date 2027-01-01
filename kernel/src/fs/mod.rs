@@ -18,6 +18,7 @@ use crate::error::KResult;
 
 #[cfg(all(feature = "mount_apfs", feature = "apfs_write"))]
 mod boot_archive;
+pub(crate) mod cgroup;
 pub mod devfs;
 pub mod epoll;
 pub mod eventfd;
@@ -174,6 +175,14 @@ fn mount_root(fs: Arc<dyn FileSystem>, kind: &str, writable: bool) -> Arc<dyn IN
             "apfs-journal /sys/neoos/apfs-journal apfs-journal ro 0 0"
         )
         .unwrap();
+    }
+    if let Ok(sys) = root.find(true, "sys") {
+        sys.find(false, "fs")
+            .and_then(|fs| fs.find(false, "cgroup"))
+            .expect("cgroup mount point")
+            .mount(Arc::new(cgroup::CgroupFs))
+            .expect("mount cgroup hierarchy");
+        table.push_str("cgroup2 /sys/fs/cgroup cgroup2 rw 0 0\n");
     }
     MOUNTS.call_once(|| table);
     root

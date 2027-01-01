@@ -248,7 +248,7 @@ impl Tree {
         }
         // Do not let a descendant user namespace undo restrictions on an
         // inherited tree or on a new bind of a restricted mount.
-        if flags & NOEXEC != 0 && !matches!(m.fs.as_str(), "devpts" | "proc") {
+        if flags & NOEXEC != 0 && !matches!(m.fs.as_str(), "devpts" | "proc" | "cgroup2") {
             return Err(Errno::EOPNOTSUPP);
         }
         if m.flags & !flags != 0 {

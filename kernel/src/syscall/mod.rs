@@ -13,6 +13,7 @@ use crate::{
     process::thread::{Thread, ThreadContext},
 };
 
+mod bpf;
 mod capability;
 mod fs;
 mod id;
@@ -765,6 +766,12 @@ async fn do_handle_syscall(
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(thread, ctx, syscall_registers),
         SYS_SCHED_YIELD => sys_sched_yield(thread, ctx, syscall_registers).await,
 
+        SYS_BPF => bpf::syscall(
+            thread,
+            syscall_registers[0],
+            syscall_registers[1],
+            syscall_registers[2],
+        ),
         SYS_SECCOMP => crate::process::seccomp::syscall(
             thread,
             syscall_registers[0],

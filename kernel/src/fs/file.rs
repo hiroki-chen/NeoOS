@@ -299,6 +299,10 @@ impl File {
             }
             return event.read(buf, self.nonblocking()).await;
         }
+        if let Some(node) = super::cgroup::node(&*self.inode) {
+            let offset = position.unwrap_or_else(|| self.file_option.read().offset as usize);
+            node.refresh(offset)?;
+        }
         if let Some(pipe) = self.pipe() {
             if position.is_some() {
                 return Err(Errno::ESPIPE);
@@ -417,6 +421,17 @@ impl File {
         } else {
             None
         };
+        if let Some(node) = super::cgroup::node(&*self.inode) {
+            let options = self.file_option.read().open_option;
+            if !options.contains(FileOpenOption::WRITE) {
+                return Err(Errno::EBADF);
+            }
+            let len = node.write(buf)?;
+            if position.is_none() {
+                self.file_option.write().offset += len as u64;
+            }
+            return Ok(len);
+        }
         let mut options = self.file_option.write();
         if !options.open_option.contains(FileOpenOption::WRITE) {
             return Err(Errno::EBADF);

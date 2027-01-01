@@ -2,6 +2,7 @@
 //! global IDs. A mapping only changes the IDs visible at the userspace ABI.
 use super::{
     capabilities::{Capabilities, SETGID, SETUID, SYS_ADMIN},
+    cgroup::{Cgroup, Membership, ROOT},
     credentials::{Credentials, Ids},
 };
 use crate::error::{Errno, KResult};
@@ -10,12 +11,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::RwLock;
 
 pub const NEWNS: u64 = 0x0002_0000;
+pub const NEWCGROUP: u64 = 0x0200_0000;
 pub const NEWUSER: u64 = 0x1000_0000;
 pub const NEWUTS: u64 = 0x0400_0000;
 pub const NEWIPC: u64 = 0x0800_0000;
 pub const NEWPID: u64 = 0x2000_0000;
 pub const NEWNET: u64 = 0x4000_0000;
-pub const SUPPORTED: u64 = NEWNS | NEWUSER | NEWUTS | NEWIPC | NEWNET | NEWPID;
+pub const SUPPORTED: u64 = NEWNS | NEWUSER | NEWUTS | NEWIPC | NEWNET | NEWPID | NEWCGROUP;
+/// Paths in /proc and new mounts of cgroup2 start at the root.
+pub struct CgroupNamespace {
+    pub id: u64,
+    pub owner: u64,
+    pub(crate) root: Arc<Cgroup>,
+}
 pub struct UtsNamespace {
     pub id: u64,
     pub owner: u64,
@@ -219,7 +227,19 @@ impl Credentials {
         }
     }
 
-    pub fn enter_namespaces(&mut self, caps: &mut Capabilities, flags: u64) -> KResult<()> {
+    pub(crate) fn cgroup_root(&self) -> Arc<Cgroup> {
+        self.cgroup_ns
+            .as_ref()
+            .map_or(&*ROOT, |ns| &ns.root)
+            .clone()
+    }
+
+    pub(crate) fn enter_namespaces(
+        &mut self,
+        caps: &mut Capabilities,
+        flags: u64,
+        cgroup: &Membership,
+    ) -> KResult<()> {
         if flags & !SUPPORTED != 0 {
             return Err(Errno::EINVAL);
         }
@@ -241,6 +261,13 @@ impl Credentials {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 owner: self.user_namespace_id(),
                 hostname: RwLock::new(self.hostname()),
+            }));
+        }
+        if flags & NEWCGROUP != 0 {
+            self.cgroup_ns = Some(Arc::new(CgroupNamespace {
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                owner: self.user_namespace_id(),
+                root: cgroup.group(),
             }));
         }
         // Neither SysV IPC nor POSIX message queues are implemented. There

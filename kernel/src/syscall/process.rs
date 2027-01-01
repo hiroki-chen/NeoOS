@@ -67,7 +67,7 @@ pub fn sys_unshare(thread: &Thread, flags: u64) -> KResult<usize> {
     }
     let mut creds = proc.creds.clone();
     let mut caps = thread.inner.lock().caps;
-    creds.enter_namespaces(&mut caps, flags)?;
+    creds.enter_namespaces(&mut caps, flags, &proc.cgroup)?;
     proc.creds = creds;
     thread.inner.lock().caps = caps;
     crate::fs::proc::PROC_FS.refresh(&proc);
@@ -230,7 +230,7 @@ impl FastSnapshot {
         Self {
             epoch: process.execution.syscall_epoch(),
             pid: if process.creds.pid_ns.isolated()
-                || process.stopped
+                || process.held()
                 || !process.sig_queue.is_empty()
             {
                 0
@@ -665,6 +665,7 @@ pub fn sys_exit(
     if !last {
         proc.workers.release();
         proc.threads.retain(|&t| t != thread.id());
+        proc.cgroup.uncharge(1);
         proc.sig_queue
             .retain(|&(_, dest)| dest != thread.id() as i64);
         THREAD_TABLE.write().remove(&thread.id());

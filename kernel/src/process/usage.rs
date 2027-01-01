@@ -43,11 +43,15 @@ static FAULTS: [Faults; MAX_CPU_NUM] = [const {
 }; MAX_CPU_NUM];
 
 pub(crate) fn disk_read(bytes: usize) {
-    FAULTS[cpu_id()].read_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    FAULTS[cpu_id()]
+        .read_bytes
+        .fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
 pub(crate) fn disk_write(bytes: usize) {
-    FAULTS[cpu_id()].write_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    FAULTS[cpu_id()]
+        .write_bytes
+        .fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
 pub(crate) fn read_count() -> u64 {
@@ -80,6 +84,11 @@ impl CpuTime {
 
     pub fn total(self) -> Duration {
         tsc_duration(self.total)
+    }
+
+    /// User and total time in TSC cycles.
+    pub fn cycles(self) -> [u64; 2] {
+        [self.user, self.total]
     }
 
     fn parts(self) -> (Duration, Duration) {
@@ -233,6 +242,11 @@ pub fn load_averages() -> [u64; 3] {
 // CPU that actually ran it, even if a later poll runs on another CPU.
 static USER: [AtomicU64; MAX_CPU_NUM] = [const { AtomicU64::new(0) }; MAX_CPU_NUM];
 static BUSY: [AtomicU64; MAX_CPU_NUM] = [const { AtomicU64::new(0) }; MAX_CPU_NUM];
+
+/// User and total cycles of all CPUs since boot.
+pub fn total_cycles() -> [u64; 2] {
+    [&USER, &BUSY].map(|cpus| cpus.iter().map(|n| n.load(Ordering::Relaxed)).sum())
+}
 
 pub fn cpu_ticks(id: usize, elapsed: u64) -> [u64; 3] {
     let cpu = CpuTime {

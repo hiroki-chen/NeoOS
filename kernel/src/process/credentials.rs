@@ -75,7 +75,8 @@ pub struct Credentials {
     pub uts_ns: Option<Arc<super::namespace::UtsNamespace>>,
     pub user_ns: Option<Arc<super::namespace::UserNamespace>>,
     pub mount_ns: Option<Arc<super::namespace::MountNamespace>>,
-    // Only set on a temporary credential copy for access(2).
+    pub cgroup_ns: Option<Arc<super::namespace::CgroupNamespace>>,
+    // Only set on copies for access(2) and for the opener of a file.
     access_caps: Option<u64>,
 }
 
@@ -93,6 +94,14 @@ impl Credentials {
         } else {
             0
         });
+        creds
+    }
+
+    /// The caller's identity for checks when another task uses its file.
+    pub fn for_opener(&self) -> Self {
+        let caps = current().map(|thread| thread.inner.lock().caps);
+        let mut creds = self.clone();
+        creds.access_caps = Some(caps.map_or(0, |c| if c.scoped { 0 } else { c.effective }));
         creds
     }
 

@@ -323,6 +323,14 @@ pub(super) fn create_entry(
         if inherit && kind == Kind::Dir {
             bits |= 0o2000;
         }
+        if let Some(dir) = crate::fs::cgroup::node(&**parent) {
+            let owner = crate::process::cgroup::Owner {
+                uid: proc.creds.uid.effective as usize,
+                gid,
+                mode: bits,
+            };
+            return dir.mkdir(name, kind, owner);
+        }
         // A partially initialized inode must never be accessible to other users.
         let node = parent.create(name, kind, 0).map_err(fserror_to_kerror)?;
         let result = node.metadata().and_then(|mut meta| {
@@ -422,6 +430,14 @@ fn prepare_open(
             }
             proc.creds.check(&meta, want)?;
             crate::fs::proc::check_access(&*inode, &proc.creds)?;
+            if let Some(node) = crate::fs::cgroup::node(&*inode) {
+                node.open(&proc.creds);
+            }
+            if matches!(meta.type_, Kind::CharDevice | Kind::BlockDevice)
+                && !proc.cgroup.allows_device(&meta, want)
+            {
+                return Err(Errno::EPERM);
+            }
             if let Some(node) = mount::proc_node(&*inode) {
                 // The target may be this very process or a child notifying its
                 // parent. Never hold both the caller and target process locks.
@@ -1329,6 +1345,7 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
         crate::fs::proc::SYS_ID => (0x62656572, true),
         crate::fs::proc::NAMESPACE_ID => (0x6e736673, false),
         crate::fs::proc::JOURNAL_ID => (u32::from_le_bytes(*b"NLOG"), true),
+        crate::fs::cgroup::DEVICE_ID => (crate::fs::cgroup::MAGIC, false),
         #[cfg(feature = "mount_apfs")]
         _ => (
             u32::from_le_bytes(*crate::fs::apfs::meta::APFS_MAGIC),
@@ -1668,6 +1685,10 @@ pub fn sys_unlinkat(thread: &Thread, dirfd: u64, path: u64, flags: u64) -> KResu
     }
     if !is_dir && (flags == AT_REMOVEDIR || path.ends_with('/')) {
         return Err(Errno::ENOTDIR);
+    }
+    // The control files of a cgroup only disappear with their directory.
+    if !is_dir && crate::fs::cgroup::node(&*node).is_some() {
+        return Err(Errno::EPERM);
     }
     parent.unlink(name).map_err(fserror_to_kerror)?;
     Ok(0)

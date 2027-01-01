@@ -122,7 +122,9 @@ pub(super) fn filesystems() -> String {
     out.push_str("\tapfs\n");
     #[cfg(feature = "mount_sfs")]
     out.push_str("\tsfs\n");
-    out.push_str("nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevfs\nnodev\tdevpts\n");
+    out.push_str(
+        "nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevfs\nnodev\tdevpts\nnodev\tcgroup2\n",
+    );
     if JOURNAL_FS.is_some() {
         out.push_str("nodev\tapfs-journal\n");
     }
@@ -136,6 +138,7 @@ fn mount_device(fs: &str) -> usize {
         "proc" => PROC_ID,
         "sysfs" => SYS_ID,
         "apfs-journal" => JOURNAL_ID,
+        "cgroup2" => crate::fs::cgroup::DEVICE_ID,
         _ => 0,
     }
 }
@@ -178,7 +181,7 @@ pub(super) fn mountinfo() -> String {
                 sys_id = id;
                 1
             }
-            "apfs-journal" => sys_id,
+            "apfs-journal" | "cgroup2" => sys_id,
             _ => 1,
         };
         let _ = writeln!(

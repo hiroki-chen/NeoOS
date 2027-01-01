@@ -63,6 +63,7 @@ It did not exercise online sign-in or a remote model.
 | Supervision | `signalfd`, `eventfd`, poll and epoll, parent death signals, child subreapers and `wait4`. |
 | PID and UTS | A PID namespace created by `clone` has its own PID 1. Nested PID namespaces and `unshare(CLONE_NEWPID)` are unsupported. Hostnames are scoped to the UTS namespace. |
 | Network and IPC | A new network namespace has a private loopback stack and abstract Unix socket names. IPC namespaces track identity only. System V IPC and POSIX message queues are unavailable. |
+| Control groups | [A cgroup v2 hierarchy](#control-groups) with freezing, killing, CPU time, the `pids` controller, device filters and cgroup namespaces. There are no memory, CPU or I/O limits. |
 | Seccomp | A subset of classic BPF for x86-64 with allow, errno and kill actions. Filter synchronization requires a single thread. |
 
 For regression checks, run the [guest tests](../sample_programs/README.md)
@@ -73,3 +74,46 @@ the sandbox.
 ```sh
 bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev -- /busybox id
 ```
+
+## Control groups
+
+The boot tree mounts one cgroup v2 hierarchy at `/sys/fs/cgroup`. Create a
+group with `mkdir`, move a process there by writing its PID to
+`cgroup.procs` (`0` for the writer) and remove an empty group with `rmdir`.
+Children start in the group of their parent.
+
+```sh
+echo +pids > /sys/fs/cgroup/cgroup.subtree_control
+mkdir /sys/fs/cgroup/demo
+echo 20 > /sys/fs/cgroup/demo/pids.max
+echo $$ > /sys/fs/cgroup/demo/cgroup.procs
+cat /proc/self/cgroup
+```
+
+| File | Behavior |
+| --- | --- |
+| `cgroup.procs`, `cgroup.threads` | Members of this group alone. Only whole processes can move. |
+| `cgroup.controllers`, `cgroup.subtree_control` | `pids` is the only controller. Limits that the kernel cannot enforce are not offered. A group other than the root cannot both have processes and enable `pids` for its children. |
+| `cgroup.events` | `populated` for the subtree, and `frozen` once no thread in it can run |
+| `cgroup.freeze` | Holds all threads of the subtree. Signals wait until the group continues, except for `SIGKILL`. A frozen thread in userspace runs on until the next timer interrupt. |
+| `cgroup.kill` | Kills the subtree, including children of concurrent forks |
+| `cgroup.stat`, `cpu.stat` | Number of descendants and CPU time, including processes that have exited or moved away |
+| `pids.max`, `pids.current`, `pids.peak`, `pids.events` | Threads in the subtree. A zombie counts as one. Above the limit, `fork` and `clone` return `EAGAIN`. Moving a process is always allowed. |
+
+The control files belong to the user who created the group. To delegate a
+group, change the owner of the directory and of its `cgroup.procs`. Moving a
+process needs write access to `cgroup.procs` in the closest common ancestor
+of both groups. The kernel checks this for the user who opened the file, not
+for the one who writes.
+
+`CLONE_NEWCGROUP` makes the current group the root of a cgroup namespace.
+Paths in `/proc/PID/cgroup` and new `cgroup2` mounts start there, and its
+processes cannot move out.
+
+Global `CAP_SYS_ADMIN` can attach device filters with `bpf(2)`. Only the
+program type `BPF_PROG_TYPE_CGROUP_DEVICE` exists, with arithmetic, forward
+branches and loads from the context, but no maps, helpers or loops. Opening a
+device needs the consent of all filters in the group and its ancestors. Attach
+with `BPF_F_ALLOW_MULTI`, optionally with `BPF_F_REPLACE`.
+
+`/bin/cgroup_test` exercises all of this as root in a disposable guest.

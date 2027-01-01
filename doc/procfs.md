@@ -26,7 +26,8 @@ df -h
 | `cwd`, `exe`, `root` | Links to the working directory, executable path and filesystem root |
 | `fd/` | Links to open file descriptors, including terminals, pipes and sockets |
 | `mounts`, `mountinfo` | Filesystems visible in the target's mount namespace |
-| `ns/{user,mnt,pid,net,ipc,uts}` | Namespace links. `stat` follows them to an inode whose number identifies the namespace. |
+| `ns/{user,mnt,pid,net,ipc,uts,cgroup}` | Namespace links. `stat` follows them to an inode whose number identifies the namespace. |
+| `cgroup` | The [control group](sandbox.md#control-groups) as `0::/PATH`, relative to the reader's cgroup namespace |
 | `uid_map`, `gid_map`, `setgroups` | Single-ID mappings and the group-change policy |
 
 In a new user namespace the creator can map its own UID and primary GID,
@@ -84,6 +85,7 @@ process that flushes the data.
   With an active APFS redo log, `/sys/neoos/apfs-journal` is a read-only
   mount under sysfs. Its `statfs` counters give `df -h` a separate row for
   the log without exposing log contents.
+* `cgroups` lists the available cgroup controllers.
 * `diskstats` reports completed reads, writes and 512-byte sectors for
   the first AHCI disk (`sda`). Merge counts and timing fields are zero.
 * `net/dev` and `/sys/class/net/IF/statistics/` expose interface counters

@@ -4,6 +4,7 @@ use super::{fs::read_path, SYS_MOUNT, SYS_PIVOT_ROOT, SYS_UMOUNT2};
 use crate::{
     error::{fserror_to_kerror, Errno, KResult},
     fs::{
+        cgroup,
         mount::{NODEV, NOEXEC, NOSUID, RDONLY},
         proc::PROC_FS,
         tmpfs, AT_FDCWD,
@@ -18,6 +19,7 @@ const REC: u64 = 16384;
 const SILENT: u64 = 32768;
 const PRIVATE: u64 = 1 << 18;
 const SLAVE: u64 = 1 << 19;
+const RELATIME: u64 = 1 << 21;
 const ATTRS: u64 = RDONLY | NOSUID | NODEV;
 
 pub fn syscall(thread: &Thread, op: u64, [a, b, c, d, e, _]: [u64; 6]) -> KResult<usize> {
@@ -120,6 +122,26 @@ pub fn syscall(thread: &Thread, op: u64, [a, b, c, d, e, _]: [u64; 6]) -> KResul
             PROC_FS.root_inode(),
             "proc",
             flags | NODEV | NOEXEC | NOSUID,
+            None,
+        )?;
+    } else if kind.as_deref() == Some("cgroup2") && flags & !(ATTRS | NOEXEC | RELATIME) == 0 {
+        if !dir {
+            return Err(Errno::ENOTDIR);
+        }
+        // The mount starts at the root of the caller's cgroup namespace,
+        // which has to belong to the caller's user namespace.
+        let owner = p.creds.cgroup_ns.as_ref().map_or(1, |ns| ns.owner);
+        if owner != p.creds.user_namespace_id() {
+            return Err(Errno::EPERM);
+        }
+        if options.is_some_and(|options| !options.is_empty()) {
+            return Err(Errno::EINVAL);
+        }
+        ns.tree.write().attach(
+            path,
+            cgroup::directory(p.creds.cgroup_root()),
+            "cgroup2",
+            flags & !RELATIME,
             None,
         )?;
     } else if kind.as_deref() == Some("devpts") && flags & !(ATTRS | NOEXEC) == 0 {

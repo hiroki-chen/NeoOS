@@ -25,6 +25,7 @@ use self::thread::THREAD_TABLE;
 
 pub mod alarm;
 pub mod capabilities;
+pub(crate) mod cgroup;
 pub mod credentials;
 pub mod event;
 pub(crate) mod execution;
@@ -118,6 +119,9 @@ pub struct Process {
     /// Linux wait4 status (exit code in bits 8..15 or terminating signal in bits 0..6).
     pub wait_status: i32,
     pub stopped: bool,
+    /// Held by cgroup.freeze, independent of job control.
+    pub(crate) frozen: bool,
+    pub(crate) cgroup: cgroup::Membership,
     /// Unconsumed WUNTRACED/WCONTINUED notification, independent of exit.
     pub job_status: Option<i32>,
     /// Events like exiting
@@ -150,6 +154,26 @@ impl Process {
 
     pub fn exited(&self) -> bool {
         self.threads.is_empty()
+    }
+
+    /// Whether threads have to wait before they continue.
+    pub(crate) fn held(&self) -> bool {
+        self.stopped || self.frozen
+    }
+
+    /// SIGKILL is pending. Such a process creates no more children.
+    pub(crate) fn killed(&self) -> bool {
+        let queue = &self.sig_queue;
+        queue.iter().any(|(s, _)| s.signo == Signal::SIGKILL as i32)
+    }
+
+    pub(crate) fn wake_threads(&self) {
+        let table = THREAD_TABLE.read();
+        for thread in self.threads.iter().filter_map(|id| table.get(id)) {
+            if let Some(waker) = &thread.inner.lock().signal_waker {
+                waker.wake_by_ref();
+            }
+        }
     }
 
     pub(crate) fn free_fds(&self, start: u64) -> impl Iterator<Item = u64> + '_ {
@@ -614,6 +638,7 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
     alarm::cancel(&mut p);
     posix_timer::cancel_all(&mut p);
     p.stopped = false;
+    p.frozen = false;
     p.wait_status = status;
     crate::fs::record_lock::exit(p.process_id);
     p.files.clear();
@@ -623,6 +648,7 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
     if p.process_id == p.session.id {
         p.session.disconnect();
     }
+    let threads = p.threads.len();
     {
         let mut table = THREAD_TABLE.write();
         for id in p.threads.drain(..) {
@@ -641,6 +667,7 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
     p.cmdline = Arc::default();
     PROC_FS.refresh(&p);
     p.cpu.pause();
+    p.cgroup.exit(pid, threads, p.cpu.current().cycles());
     p.event_bus.lock().set(Event::PROCESS_QUIT);
     p.notify_exit();
     kdebug!("process {} exit with {}", p.process_id, p.wait_status);
@@ -672,7 +699,9 @@ pub fn remove_by_id(id: u64) {
     PROC_FS.remove_pid(id);
     let removed = KERNEL_PROCESS_LIST.write().remove(&id);
     if let Some(p) = removed {
-        p.lock().creds.pid_ns.remove(id);
+        let p = p.lock();
+        p.creds.pid_ns.remove(id);
+        p.cgroup.uncharge(1);
     }
 }
 

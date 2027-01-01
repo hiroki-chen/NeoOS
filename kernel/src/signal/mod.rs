@@ -347,7 +347,7 @@ fn is_stop(signo: i32) -> bool {
 /// read must not consume keystrokes intended for the shell.
 pub fn poll_running(thread: &Thread, cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
     let mut process = thread.parent.lock();
-    if !process.stopped {
+    if !process.held() {
         if let Some(index) = pending(&process, thread) {
             let signo = process.sig_queue[index].0.signo;
             if is_stop(signo) && process.actions[signo as usize].sa_handler == SIG_DFL {
@@ -356,7 +356,7 @@ pub fn poll_running(thread: &Thread, cx: &mut core::task::Context<'_>) -> core::
             }
         }
     }
-    if process.stopped {
+    if process.held() {
         thread.inner.lock().signal_waker = Some(cx.waker().clone());
         core::task::Poll::Pending
     } else {
@@ -413,6 +413,7 @@ pub fn send_signal_locked(process: &mut Process, dest: i64, info: SigInfo) {
             .retain(|(s, _)| s.signo != Signal::SIGCONT as i32);
     } else if signo == Signal::SIGKILL as usize {
         process.stopped = false;
+        process.frozen = false;
     }
     // A blocked signal can be consumed via signalfd even when the default
     // disposition would ignore it. SIGCHLD may arrive before signalfd().
@@ -476,6 +477,10 @@ pub fn handle_signal(thread: &Arc<Thread>, ctx: &mut ThreadContext) -> bool {
     let mut process = thread.parent.lock();
     if process.exited() {
         return true;
+    }
+    // Signals other than SIGKILL wait until the process is thawed.
+    if process.frozen {
+        return false;
     }
     let Some(index) = pending(&process, thread) else {
         return false;

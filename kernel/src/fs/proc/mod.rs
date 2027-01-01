@@ -149,6 +149,7 @@ impl ProcFileSystem {
         for name in ["online", "present", "possible"] {
             cpu.child(name, Some(range.clone()));
         }
+        fs.mount_point.child("fs", None).child("cgroup", None);
         net::populate(&fs.mount_point);
         fs
     }
@@ -184,6 +185,8 @@ impl ProcFileSystem {
         );
         fs.mount_point
             .generated_file("filesystems", system::filesystems);
+        fs.mount_point
+            .generated_file("cgroups", crate::process::cgroup::controllers);
         fs.mount_point
             .child("net", None)
             .generated_file("dev", net_dev);
@@ -233,6 +236,7 @@ impl ProcFileSystem {
             ("net", TaskFile::NetNs),
             ("ipc", TaskFile::IpcNs),
             ("uts", TaskFile::UtsNs),
+            ("cgroup", TaskFile::CgroupNs),
         ] {
             let id = INODE_COUNT.fetch_add(1, Ordering::Relaxed);
             namespaces

@@ -212,6 +212,7 @@ impl Thread {
         let mut peers = Vec::new();
         let tid = self.id();
         let pid = process.process_id;
+        process.cgroup.uncharge(process.threads.len() - 1);
         if process.threads.len() > 1 || tid != pid {
             let mut table = THREAD_TABLE.write();
             for id in process.threads.drain(..) {
@@ -362,6 +363,9 @@ impl Thread {
             }
         }
         let mut process = self.parent.lock();
+        let charge = process.cgroup.charge().inspect_err(|_| {
+            self.pid_ns.remove(id);
+        })?;
         let (sigmask, caps, filters) = {
             let inner = self.inner.lock();
             (inner.sigmask, inner.caps, inner.filters.clone())
@@ -391,6 +395,7 @@ impl Thread {
         };
         let child = child.register()?;
         process.threads.push(id);
+        charge.commit();
         Ok(child)
     }
 
@@ -411,10 +416,14 @@ impl Thread {
         let id = find_available_tid()?;
         self.execution.quiesce();
         let mut lock = self.parent.lock();
+        if lock.killed() {
+            return Err(Errno::EINTR);
+        }
+        let charge = lock.cgroup.charge()?;
         let mut creds = lock.creds.clone();
         let mut caps = self.inner.lock().caps;
         let filters = self.inner.lock().filters.clone();
-        creds.enter_namespaces(&mut caps, flags)?;
+        creds.enter_namespaces(&mut caps, flags, &lock.cgroup)?;
         if flags & super::namespace::NEWPID != 0 {
             if self.pid_ns.isolated() {
                 return Err(Errno::EOPNOTSUPP);
@@ -459,6 +468,8 @@ impl Thread {
             fd_dir: Weak::new(),
             wait_status: 0,
             stopped: false,
+            frozen: false,
+            cgroup: Default::default(),
             job_status: None,
             name: lock.name.clone(),
             event_bus: EventBus::new(),
@@ -525,7 +536,11 @@ impl Thread {
         .register()
         .unwrap();
 
-        thread.parent.lock().threads.push(id);
+        {
+            let mut child = thread.parent.lock();
+            child.threads.push(id);
+            charge.join(&mut child);
+        }
         lock.children
             .push((thread.id(), Arc::downgrade(&thread.parent)));
 
@@ -673,6 +688,8 @@ impl Thread {
                 fd_dir: Weak::new(),
                 wait_status: 0,
                 stopped: false,
+                frozen: false,
+                cgroup: Default::default(),
                 job_status: None,
                 event_bus: EventBus::new(),
                 parent: (0, Weak::new()),
@@ -902,17 +919,25 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
 
     let thread_future = async move {
         loop {
-            let mut fast = {
+            let fast = {
                 let process = thread.parent.lock();
                 if process.exited() {
                     break;
                 }
-                // Every syscall of a filtered task must reach the interpreter.
-                if thread.inner.lock().filters.count() != 0 {
-                    Default::default()
+                if process.frozen {
+                    None
+                } else if thread.inner.lock().filters.count() != 0 {
+                    // Every syscall of a filtered task must reach the interpreter.
+                    Some(Default::default())
                 } else {
-                    crate::syscall::FastSnapshot::new(&process)
+                    Some(crate::syscall::FastSnapshot::new(&process))
                 }
+            };
+            // The process was frozen while this thread waited for a CPU.
+            let Some(mut fast) = fast else {
+                core::future::poll_fn(|cx| crate::signal::poll_running(&thread, cx)).await;
+                thread.inner.lock().signal_waker = None;
+                continue;
             };
             let mut ctx = thread.take();
             // Leave the active set before blocking on the process lock
@@ -957,7 +982,7 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
             if !exited {
                 while !exited {
                     exited = handle_signal(&thread, &mut ctx);
-                    if !thread.parent.lock().stopped {
+                    if !thread.parent.lock().held() {
                         break;
                     }
                     core::future::poll_fn(|cx| crate::signal::poll_running(&thread, cx)).await;

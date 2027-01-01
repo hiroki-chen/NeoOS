@@ -22,6 +22,8 @@ pub(super) enum TaskFile {
     IpcNs,
     UtsNs,
     PidNs,
+    CgroupNs,
+    Cgroup,
     Status,
     Stat,
     Statm,
@@ -42,6 +44,7 @@ impl TaskFile {
         ("uid_map", Self::IdMap(MapFile::Uid)),
         ("gid_map", Self::IdMap(MapFile::Gid)),
         ("setgroups", Self::IdMap(MapFile::Setgroups)),
+        ("cgroup", Self::Cgroup),
         ("status", Self::Status),
         ("stat", Self::Stat),
         ("statm", Self::Statm),
@@ -64,6 +67,7 @@ struct Identity {
     net_id: u64,
     ipc_id: u64,
     uts_id: u64,
+    cgroup_id: u64,
     uid: Ids,
     gid: Ids,
     dumpable: bool,
@@ -110,6 +114,7 @@ impl Task {
         id.net_id = p.creds.net_ns.id();
         id.ipc_id = p.creds.ipc_ns.max(4);
         id.uts_id = p.creds.uts_ns.as_ref().map_or(5, |ns| ns.id);
+        id.cgroup_id = p.creds.cgroup_ns.as_ref().map_or(7, |ns| ns.id);
         id.uid = p.creds.uid;
         id.gid = p.creds.gid;
         id.dumpable = p.dumpable;
@@ -149,6 +154,7 @@ impl Task {
             TaskFile::NetNs => Content::Namespace("net", id.net_id),
             TaskFile::IpcNs => Content::Namespace("ipc", id.ipc_id),
             TaskFile::UtsNs => Content::Namespace("uts", id.uts_id),
+            TaskFile::CgroupNs => Content::Namespace("cgroup", id.cgroup_id),
             TaskFile::MountNs => Content::Namespace("mnt", id.mount_id),
             TaskFile::IdMap(file) => Content::IdMap(
                 file,
@@ -176,7 +182,10 @@ impl Task {
     }
 
     pub fn render(&self, file: TaskFile) -> Result<String> {
-        let reader = if matches!(file, TaskFile::Status | TaskFile::Stat | TaskFile::Io) {
+        let reader = if matches!(
+            file,
+            TaskFile::Status | TaskFile::Stat | TaskFile::Io | TaskFile::Cgroup
+        ) {
             crate::process::thread::current()
                 .ok()
                 .map(|t| t.parent.lock().creds.clone())
@@ -194,6 +203,10 @@ impl Task {
                     None if info => super::system::mountinfo(),
                     None => super::mounts(),
                 });
+            }
+            TaskFile::Cgroup => {
+                let root = reader.as_ref().unwrap_or(&p.creds).cgroup_root();
+                return Ok(format!("0::{}\n", p.cgroup.group().path_from(&root)));
             }
             TaskFile::Comm => return Ok(format!("{}\n", name(&p))),
             TaskFile::Io => {
