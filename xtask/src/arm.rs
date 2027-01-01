@@ -2,9 +2,10 @@
 use super::{cargo, dtb, setup::installed, Options, Platform, Result, MAC};
 use std::{
     fs,
-    io::{IsTerminal, Write},
-    path::PathBuf,
+    io::{IsTerminal, Read, Write},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -61,6 +62,7 @@ impl Options {
             _ if apple => Err("Apple is build-only. See doc/apple.md for booting it.".into()),
             "image" => {
                 self.arm_init("build")?;
+                self.arm_root()?;
                 self.arm_image()
             }
             "boot" => self.arm_boot(false),
@@ -126,33 +128,66 @@ impl Options {
             )?;
         }
         self.arm_init(task)?;
-        if task == "build" && self.platform == Platform::Apple {
-            self.apple_payload()?;
+        if task == "build" {
+            self.arm_root()?;
+            if self.platform == Platform::Apple {
+                self.apple_payload()?;
+            }
         }
         Ok(())
+    }
+
+    /// Collect the files of the root filesystem in WORK_DIR/root.
+    fn arm_root(&self) -> Result {
+        let root = self.work.join("root");
+        if !self.dry && root.symlink_metadata().is_ok() {
+            fs::remove_dir_all(&root)?;
+        }
+        // Mount points for the kernel, and our own configuration.
+        for name in ["dev", "etc", "proc", "sys", "tmp"] {
+            self.mkdir(root.join(name))?;
+        }
+        let files = Path::new("userspace/arm-init/root/etc");
+        for name in ["group", "motd", "passwd", "profile", "selftest.sh"] {
+            self.copy(files.join(name), root.join("etc").join(name))?;
+        }
+        self.copy(self.work.join("init"), root.join("init"))?;
+        self.arm_busybox(&root)
     }
 
     /// Everything m1n1 loads next to the kernel. These are build products,
     /// so unlike a disk they are replaced each time.
     fn apple_payload(&self) -> Result {
-        let (tree, disk) = (self.work.join("neoos.dtb"), self.work.join("initrd"));
+        let tree = self.work.join("neoos.dtb");
+        let disks = ["initrd", "initrd-min"].map(|name| self.work.join(name));
         eprintln!("+ write {}", tree.display());
         if !self.dry {
             fs::write(tree, dtb::j716s())?;
-            if disk.symlink_metadata().is_ok() {
-                fs::remove_file(&disk)?;
+            for disk in &disks {
+                if disk.symlink_metadata().is_ok() {
+                    fs::remove_file(disk)?;
+                }
             }
         }
-        // Small enough for a quick USB transfer.
-        self.run(self.mksfs(disk).arg("4"))
+        // The small one has no BusyBox. It fits into a boot object together
+        // with the kernel and m1n1.
+        let root = self.work.join("root-min");
+        for name in ["dev", "proc", "sys", "tmp"] {
+            self.mkdir(root.join(name))?;
+        }
+        self.copy(self.work.join("init"), root.join("init"))?;
+        // Mostly empty blocks, which compress well.
+        let [full, min] = disks;
+        self.run(self.mksfs(full, &self.work.join("root")).arg("6"))?;
+        self.run(self.mksfs(min, &root).arg("2"))
     }
 
-    fn mksfs(&self, disk: PathBuf) -> Command {
+    fn mksfs(&self, disk: PathBuf, root: &Path) -> Command {
         let mut cmd = cargo();
         cmd.args(["run", "--release", "--manifest-path", "tools/Cargo.toml"])
             .args(["-p", "mksfs", "--"])
             .arg(disk)
-            .arg(self.work.join("init"));
+            .arg(root);
         cmd
     }
 
@@ -165,7 +200,8 @@ impl Options {
             )
             .into());
         }
-        self.run(&mut self.mksfs(disk))
+        // The guest cannot write to it, and not every host has sparse files.
+        self.run(self.mksfs(disk, &self.work.join("root")).arg("64"))
     }
 
     fn arm_qemu(&self, test: bool) -> Command {
@@ -242,43 +278,74 @@ impl Options {
         }
         eprintln!("+ {cmd:?}");
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-        let input = child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"help\ncat /motd\nuptime\nselftest\npoweroff\n");
-        let start = Instant::now();
-        while child.try_wait()?.is_none() {
-            if input.is_err() || start.elapsed() > Duration::from_secs(90) {
-                let _ = child.kill();
-                break;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        // Show the progress and keep what the checks below need.
+        let (sender, output) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(count @ 1..) = stdout.read(&mut buf) {
+                let _ = std::io::stdout().write_all(&buf[..count]);
+                let _ = std::io::stdout().flush();
+                let _ = sender.send(buf[..count].to_vec());
             }
-            std::thread::sleep(Duration::from_millis(100));
+        });
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut text = Vec::new();
+        // Type like a person would: wait for what each line leads to.
+        let result = SESSION.iter().try_for_each(|(expected, input)| -> Result {
+            while !String::from_utf8_lossy(&text).contains(expected) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let Ok(bytes) = output.recv_timeout(left) else {
+                    return Err(format!("no {expected:?} from the guest").into());
+                };
+                text.extend(bytes);
+            }
+            text.clear();
+            Ok(stdin.write_all(input.as_bytes())?)
+        });
+        // The last input turns the machine off.
+        while result.is_ok() && child.try_wait()?.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
         }
-        let output = child.wait_with_output()?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        print!("{text}");
-        input?;
-        if !output.status.success()
-            || !text.contains("arm-init (PID 1)")
-            || !text.contains("cat FILE")
-            || text.matches("Welcome to NeoOS on AArch64!").count() != 2
-            || !text.contains("EL0 syscall checks passed")
-            || !text.contains("EL0 timer checks passed")
-            || !text.contains(" timer ticks, ")
-            || text.contains(", 0 from EL0")
-            || !text.lines().any(|line| {
-                line.strip_suffix(" s")
-                    .is_some_and(|s| s.parse::<f64>().is_ok())
-            })
-            || !text.contains("init exited with status 0")
-            || !text.contains("NeoOS: poweroff")
-        {
-            return Err("AArch64 boot test failed or timed out".into());
+        let stopped = child.try_wait()?;
+        if stopped.is_none() {
+            child.kill()?;
+            child.wait()?;
         }
+        reader.join().map_err(|_| "cannot read the console")?;
+        result?;
+        if !stopped.is_some_and(|status| status.success()) {
+            return Err("the guest did not power off".into());
+        }
+        println!("AArch64 boot test passed");
         Ok(())
     }
 }
+
+/// What the boot test waits for, and what it types then. The expected text
+/// must not appear in the echo of an earlier line.
+const SESSION: &[(&str, &str)] = &[
+    ("neoos:~# ", "echo $((6 * 7)) $HOME $0\n"),
+    ("42 /tmp -ash", "sh -c 'echo up$((1 + 1)); sleep 300'\n"),
+    // Keyboard signals and job control. The output shows that the command is
+    // in the foreground.
+    ("up2", "\x03"),
+    ("neoos:~# ", "sh -c 'echo up$((1 + 2)); sleep 300'\n"),
+    ("up3", "\x1a"),
+    ("Stopped", "kill %1; fg; echo gone=$?\n"),
+    (
+        "gone=143",
+        "sh -c 'echo up$((2 + 2)); cat > note'; echo saved=$?\n",
+    ),
+    ("up4", "typed text\n\x04"),
+    ("saved=0", "rev note\n"),
+    ("txet depyt", "exit\n"),
+    // A new session starts and sees the files of the old one.
+    ("Welcome to NeoOS on AArch64!", "ls /tmp\n"),
+    ("note", "sh /etc/selftest.sh\n"),
+    ("All self-tests passed", "poweroff\n"),
+];
 
 #[cfg(test)]
 mod tests {

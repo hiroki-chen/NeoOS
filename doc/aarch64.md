@@ -1,12 +1,14 @@
-# AArch64 bring-up
+# AArch64
 
-The first target is QEMU's [Arm virt board](https://www.qemu.org/docs/master/system/arm/virt.html).
-It boots the NeoOS kernel, mounts a read-only SFS volume and enters a static
-[PID 1](../userspace/arm-init/main.rs) at EL0. The prompt runs a few built-in
-commands. There is one CPU and one address space for user code. A 100 Hz
-timer is the only interrupt source, and both UART and disk I/O use polling.
-Scheduling, full Linux
-compatibility, the x86 login environment, APFS and networking remain future work.
+The ARM port runs the same kernel as x86-64: scheduler, processes, signals,
+pipes, terminals, VFS and the Linux system calls. It boots on QEMU's
+[Arm virt board](https://www.qemu.org/docs/master/system/arm/virt.html) and is
+prepared for [Apple Silicon](apple.md). [PID 1](../userspace/arm-init/main.rs)
+starts BusyBox `ash` on the console. The root filesystem is a read-only SFS
+image, and `/tmp` is a writable tmpfs.
+
+It uses one CPU. There is no network device and no APFS yet, and it cannot
+load NeXT extensions.
 
 ## Build and run
 
@@ -27,24 +29,23 @@ cargo krun --platform aarch64 --release
 QEMU runs a single Neoverse N1 with TCG and 512 MiB by default. The kernel
 needs a CPU with 16 KiB pages, which rules out Cortex-A72. On an Apple
 Silicon Mac, add `--hvf` to run on the host CPU instead. The
-`--memory-gib` option changes the guest RAM. A successful boot includes
-these lines, with the address depending on the user binary.
+`--memory-gib` option changes the guest RAM. A successful boot ends in a
+shell:
 
 ```text
-NeoOS: SFS mounted read-only, starting /init
-NeoOS: entering EL0 at 0x...
-arm-init (PID 1)
 Welcome to NeoOS on AArch64!
-neoos>
+neoos:~#
 ```
 
-Run `help`, `cat /motd`, `echo hello`, `uptime` or `selftest`.
-Use `poweroff` for a PSCI shutdown or Ctrl+] then x to exit QEMU.
+The image contains Alpine's static BusyBox with all its applets. The build
+downloads the package once and checks it against
+[alpine-aarch64.lock](../xtask/alpine-aarch64.lock). Use `poweroff` or `reboot`
+to leave, or Ctrl+] then x to stop QEMU.
 
 ```sh
-# Build the Image and user ELF without making a disk.
+# Build the Image and the root files without making a disk.
 cargo kbuild --platform aarch64 --release
-# Create a new volume, boot it, check the serial transcript and power off.
+# Create a new volume, boot it, type a shell session and power off.
 cargo x test-run --platform aarch64 --release --disk smoke.raw
 # Boot the staged Image and the same volume again without rebuilding.
 cargo x boot --platform aarch64 --disk smoke.raw
@@ -52,10 +53,18 @@ cargo x boot --platform aarch64 --disk smoke.raw
 cargo kdebug --platform aarch64 --release --disk smoke.raw
 ```
 
-The test checks PID 1, console input, a second read of `/motd`, a clock
-sample, invalid syscall buffers, an unknown syscall, `nanosleep`, timer
-interrupts during user code and clean shutdown.
-It fails after 90 seconds if the emulator hangs.
+The test types into the console: a command, Ctrl+C, Ctrl+Z, `fg`, end of file
+and logout. Then it runs
+[selftest.sh](../userspace/arm-init/root/etc/selftest.sh), which covers
+pipelines, background jobs, signals, many short processes, FIFOs, links and
+files in `/tmp`. The script starts `/init` as a normal program, which runs the
+[architecture checks](../userspace/arm-init/checks.rs): bad user pointers,
+traps, generated code, and registers across signals and context switches. The
+test fails after five minutes if the guest hangs.
+
+A script can also run without any input. PID 1 starts the one that the kernel
+command line names before the first shell, for example
+`-append /etc/selftest.sh`.
 
 The page table builder also has host tests, including RAM above 1 TiB.
 
@@ -67,19 +76,32 @@ rustc --edition=2021 --test tools/arm_tables.rs -o arm-tables && ./arm-tables
 
 `--work-dir DIR` sets the parent of the platform directories. The default
 outputs are `test/aarch64/Image`, `test/aarch64/init` and
-`test/aarch64/disk.raw`. The raw SFS disk has 10 GiB of logical space.
-Hosts without sparse file support can allocate the full 10 GiB.
+`test/aarch64/disk.raw`, a 64 MiB SFS volume made from `test/aarch64/root`.
 The [host formatter](../tools/mksfs/main.rs) uses the same SFS implementation
 as NeoOS and needs no loop device or privileged mount.
 
 `run`, `debug` and `test-run` create a missing disk and reuse an existing
 one. `--reuse-disk` requires an existing disk. The ARM `image` task refuses
-to overwrite a file. Use a fresh name after changing PID 1, for example
+to overwrite a file. Use a fresh name after changing PID 1 or the files, for example
 `cargo krun --platform aarch64 --release --disk new-init.raw`. Rebuilding
-the staged ELF leaves the copy inside an existing disk unchanged. Only
+the staged files leaves the copies inside an existing disk unchanged. Only
 use trusted SFS images. QEMU attaches them read-only with file locking
 disabled for hosts without compatible file locks. Keep them immutable
 while a guest is running. The x86 disk and firmware are separate.
+
+## Architecture layer
+
+[hal.rs](../kernel/src/hal.rs) lists what an architecture provides: the traits
+for the user context and the page tables, and the modules `abi`, `cpu`,
+`interrupt`, `mm`, `power`, `signal` and `debug`. `arch/x86_64` and
+`arch/aarch64` implement it. Only a few shared files still check the target,
+mostly for programs and drivers that exist on one side only.
+[platform](../kernel/src/platform/mod.rs) separates the ARM boards below that.
+
+Programs use the AArch64 system call numbers.
+[abi.rs](../kernel/src/arch/aarch64/abi.rs) translates them for the shared
+dispatcher at compile time, along with the `stat` layout and the `open` flags
+that differ. Seccomp filters see the native numbers.
 
 ## Boot path
 
@@ -95,29 +117,32 @@ while a guest is running. The x86 disk and firmware are separate.
    address P at 0xffff800000000000 + P, including the image. Text is read-only
    and executable, other pages are never executable. The FDT supplies the RAM
    ranges, and `no-map` reservations stay unmapped. Nothing depends on the
-   physical address of RAM. TTBR0 only holds user mappings.
-   The [virt platform](../kernel/src/platform/aarch64.rs) takes the PL011, the
-   PSCI conduit and the VirtIO-MMIO register banks from the FDT as well and
-   maps their registers on demand. The driver uses coherent DMA to the direct
-   map without an IOMMU.
-3. NeoOS opens [SFS](../kernel/src/fs/sfs/mod.rs) and reads the ELF64
-   headers through a [shared parser](../kernel/src/elf/headers.rs).
-   The ARM loader accepts a static AArch64 executable with disjoint pages
-   and an executable entry. Its 2 MiB virtual window starts at 0x200000.
-   It has a 128 KiB stack and an unmapped guard page. The kernel uses
-   16 KiB pages and rejects writable executable segments.
-4. ERET starts PID 1. SVC dispatches a small subset of AArch64 Linux
-   calls for serial I/O, one read-only file at a time, monotonic time,
-   `nanosleep`, getpid and exit. The kernel checks the entire user range and write
-   permissions before copying data. Exiting PID 1 powers off the VM.
+   physical address of RAM. TTBR0 holds the
+   [page tables of the process](../kernel/src/arch/aarch64/mm/paging.rs).
+   They share ASID 0, so switching processes flushes their translations.
+3. [arm_start](../kernel/src/arch/aarch64/boot.rs) sets up the heap, the log,
+   the frame allocator and the board. The
+   [virt platform](../kernel/src/platform/virt.rs) takes the PL011, the PL031
+   clock, the GICv3, the PSCI conduit and the VirtIO-MMIO register banks from
+   the FDT. The disk driver polls and keeps up to 8 MiB of what it read.
+4. The shared ELF loader starts `/init` from the root filesystem. Static and
+   static PIE programs work. Dynamic ones are untested.
 
-Interrupts are enabled in EL0 and while the kernel idles, and masked during
-the rest of a syscall. The [dispatcher](../kernel/src/arch/aarch64/irq.rs)
+User code runs with interrupts enabled. The kernel keeps them masked after
+the first entry to EL0, except while it idles. The
+[vectors](../kernel/src/arch/aarch64/interrupt/trap.S) save the general
+registers on a trap. The kernel itself is built without floating point, so the
+SIMD registers only change hands between threads and around signal handlers.
+Handlers return through an address that is never mapped: the kernel treats an
+instruction fault there as `rt_sigreturn`.
+
+The [interrupt code](../kernel/src/arch/aarch64/interrupt/controller.rs)
 talks to a `Controller` trait with an enable, claim and complete operation.
 The [GICv3 driver](../kernel/src/platform/gic.rs) implements it for the virt
 board. Apple cores deliver their timers as FIQs, which the
 [Apple platform](../kernel/src/platform/apple.rs) handles through the same
-trait.
+trait. A guard page below the kernel stack turns an overflow into a panic with
+a stack trace on a separate stack.
 
 ## Apple Silicon
 

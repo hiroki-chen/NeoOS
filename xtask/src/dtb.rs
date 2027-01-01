@@ -59,6 +59,8 @@ pub fn j716s() -> Vec<u8> {
         dt.node("chosen", |dt| {
             dt.bus(2, 2);
             dt.prop("ranges", b"");
+            // There is no keyboard driver yet, so show what works.
+            dt.prop("bootargs", b"/etc/selftest.sh\0");
             dt.node("framebuffer", |dt| {
                 dt.prop("compatible", b"simple-framebuffer\0");
                 dt.prop("reg", &[0; 16]);

@@ -14,17 +14,16 @@ NeoOS runs GCC, G++ and `rustc` inside the guest. GCC 9.5.0 has also
 
 ## Boot AArch64 in QEMU
 
-The experimental ARM port loads a static PID 1 from a separate 10 GiB
-SFS disk. Its serial prompt supports `help`, `cat /motd`, `echo`, `uptime`,
-`selftest` and `poweroff`.
+The ARM port runs the same kernel on one CPU. It boots into BusyBox `ash` on
+the serial console, with a read-only root filesystem and a writable `/tmp`.
 
 ```sh
 cargo x setup --platform aarch64
 cargo krun --platform aarch64 --release
 ```
 
-See the [ARM boot guide](doc/aarch64.md) for automated tests, the memory
-layout and the Apple Silicon early console. The full userspace and
+See the [ARM guide](doc/aarch64.md) for automated tests, the architecture
+layer and [Apple Silicon](doc/apple.md). The full userspace and
 performance results below apply to x86-64.
 
 ## Kernel performance tests

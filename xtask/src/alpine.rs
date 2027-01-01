@@ -4,16 +4,41 @@ use super::{cargo, Options, Result, MAC};
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-const REPO: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64";
+const REPO: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main";
 const NPKG: &str = include_str!("../npkg.lock");
+const AARCH64: &str = include_str!("../alpine-aarch64.lock");
 const PACKAGES: &str = concat!(
     include_str!("../alpine.lock"),
     "\n",
     include_str!("../npkg.lock")
 );
+
+/// The architecture of a manifest.
+#[derive(Clone, Copy)]
+enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
+    /// e_machine in an ELF header.
+    fn machine(self) -> [u8; 2] {
+        match self {
+            Self::X86_64 => [62, 0],
+            Self::Aarch64 => [183, 0],
+        }
+    }
+}
 
 fn packages(
     manifest: &'static str,
@@ -28,7 +53,7 @@ fn packages(
         })
 }
 
-fn install(apk: &Path, root: &Path, entry: &str) -> Result {
+fn install(apk: &Path, root: &Path, entry: &str, arch: Arch) -> Result {
     let (source, dest) = entry.split_once(':').unwrap_or((entry, entry));
     let output = Command::new("tar")
         .arg("-xOzf")
@@ -47,11 +72,11 @@ fn install(apk: &Path, root: &Path, entry: &str) -> Result {
     let mode = if dest.starts_with("etc/") || dest.starts_with("usr/share/") {
         0o644
     } else if output.stdout.starts_with(b"\x7fELF\x02\x01")
-        && output.stdout.get(18..20) == Some(&[62, 0])
+        && output.stdout.get(18..20) == Some(&arch.machine())
     {
         0o755
     } else {
-        return Err(format!("expected an x86-64 ELF in {source}").into());
+        return Err(format!("expected an ELF for {} in {source}", arch.name()).into());
     };
     let path = root.join(dest);
     fs::create_dir_all(path.parent().unwrap())?;
@@ -64,6 +89,31 @@ fn install(apk: &Path, root: &Path, entry: &str) -> Result {
 }
 
 impl Options {
+    /// BusyBox under all its names, for the root filesystem on AArch64.
+    pub fn arm_busybox(&self, root: &Path) -> Result {
+        self.unpack_apks(root, AARCH64, Arch::Aarch64)?;
+        let list = root.join("etc/busybox-paths.d");
+        eprintln!("+ link the applets to {}/bin/busybox", root.display());
+        if self.dry {
+            return Ok(());
+        }
+        let busybox = root.join("bin/busybox");
+        for name in fs::read_to_string(list.join("busybox"))?.lines() {
+            let path = Path::new(name);
+            if !path.components().all(|p| matches!(p, Component::Normal(_))) {
+                return Err(format!("unexpected applet {name}").into());
+            }
+            // PID 1 is our own program.
+            if name == "sbin/init" {
+                continue;
+            }
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::hard_link(&busybox, &path).map_err(|e| format!("link {}: {e}", path.display()))?;
+        }
+        Ok(fs::remove_dir_all(list)?)
+    }
+
     pub fn alpine(&self, root: &Path) -> Result {
         self.install_apks(root, PACKAGES)?;
         if let Some(path) = env::var_os("MUSL_LIBC") {
@@ -137,9 +187,19 @@ impl Options {
                 fs::write(file, b"\n")?;
             }
         }
-        let cache = env::var_os("NEOOS_ALPINE_CACHE")
+        self.unpack_apks(root, manifest, Arch::X86_64)
+    }
+
+    /// Download the packages of a manifest, verify them and extract the
+    /// selected files.
+    fn unpack_apks(&self, root: &Path, manifest: &'static str, arch: Arch) -> Result {
+        let mut cache = env::var_os("NEOOS_ALPINE_CACHE")
             .map(PathBuf::from)
             .unwrap_or_else(|| self.target.join("neoos-alpine"));
+        // The packages of both architectures have the same names.
+        if !matches!(arch, Arch::X86_64) {
+            cache.push(arch.name());
+        }
         let stage = root.parent().unwrap().join("apk");
         self.mkdir(&stage)?;
         self.mkdir(&cache)?;
@@ -170,7 +230,10 @@ impl Options {
                     fs::copy(cache.join(apk), stage.join(apk))?;
                 }
             } else {
-                fetch.arg("--output").arg(apk).arg(format!("{REPO}/{apk}"));
+                fetch
+                    .arg("--output")
+                    .arg(apk)
+                    .arg(format!("{REPO}/{}/{apk}", arch.name()));
                 missing.push(apk);
             }
         }
@@ -187,11 +250,8 @@ impl Options {
         } else {
             Command::new("sha256sum")
         };
-        self.run(
-            check
-                .current_dir(&stage)
-                .args(["--quiet", "--check", "SHA256SUMS"]),
-        )?;
+        // BusyBox has no --quiet.
+        self.run(check.current_dir(&stage).args(["-c", "SHA256SUMS"]))?;
         eprintln!(
             "+ install {} Alpine packages into {}",
             packages(manifest).count(),
@@ -202,7 +262,7 @@ impl Options {
         }
         for (_, apk, entries) in packages(manifest) {
             for entry in entries.split_ascii_whitespace() {
-                install(&stage.join(apk), root, entry)?;
+                install(&stage.join(apk), root, entry, arch)?;
             }
         }
         for apk in missing {
@@ -220,7 +280,14 @@ impl Options {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::path::Component;
+
+    #[test]
+    fn aarch64_has_busybox() {
+        let files: Vec<_> = packages(AARCH64).collect();
+        assert!(files.iter().all(|(hash, ..)| hash.len() == 64));
+        let installs = |dest| files.iter().any(|(_, _, list)| list.ends_with(dest));
+        assert!(installs(":bin/busybox") && installs("etc/busybox-paths.d/busybox"));
+    }
 
     #[test]
     fn manifest_has_unique_local_regular_files() {

@@ -1,10 +1,14 @@
-//! Build a fresh NeoOS SFS volume with a single static /init.
-//! Usage: mksfs OUTPUT INIT [MIB], 10 GiB by default.
+//! Copy a directory into a fresh NeoOS SFS volume. Everything belongs to
+//! root. Hard links stay links.
+//! Usage: mksfs OUTPUT DIRECTORY MIB
 extern crate alloc;
 
-use rcore_fs::vfs::{FileSystem, FileType};
+use rcore_fs::vfs::{FileSystem, FileType, INode};
 use std::{
+    collections::HashMap,
     env, fs,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -12,27 +16,58 @@ use std::{
 #[path = "../../kernel/src/fs/sfs/mod.rs"]
 mod sfs;
 
+/// The copies of files with several links, by device and inode number.
+type Links = HashMap<(u64, u64), Arc<dyn INode>>;
+
+fn copy(source: &Path, target: &Arc<dyn INode>, links: &mut Links) {
+    let mut entries: Vec<_> = fs::read_dir(source)
+        .and_then(Iterator::collect)
+        .unwrap_or_else(|e| panic!("list {}: {e}", source.display()));
+    // The same input always gives the same image.
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_str().expect("file name is not UTF-8");
+        let meta = path.symlink_metadata().expect("read metadata");
+        let mode = meta.mode() & 0o7777;
+        let create = |kind| {
+            target
+                .create(name, kind, mode)
+                .unwrap_or_else(|e| panic!("create {}: {e}", path.display()))
+        };
+        let write = |inode: &Arc<dyn INode>, data: &[u8]| {
+            assert_eq!(inode.write_at(0, data).expect("write file"), data.len());
+        };
+        if meta.is_dir() {
+            copy(&path, &create(FileType::Dir), links);
+        } else if meta.is_symlink() {
+            let link = fs::read_link(&path).expect("read link");
+            write(&create(FileType::SymLink), link.as_os_str().as_bytes());
+        } else if let Some(inode) = links.get(&(meta.dev(), meta.ino())) {
+            target.link(name, inode).expect("link file");
+        } else {
+            assert!(meta.is_file(), "cannot copy {}", path.display());
+            let inode = create(FileType::File);
+            write(&inode, &fs::read(&path).expect("read file"));
+            if meta.nlink() > 1 {
+                links.insert((meta.dev(), meta.ino()), inode);
+            }
+        }
+    }
+}
+
 fn main() {
     let mut args = env::args_os().skip(1);
-    let path = args.next().expect("expected output path");
-    let init = fs::read(args.next().expect("expected init ELF")).expect("read init");
-    let mib = args.next().map_or(10 << 10, |size| {
-        let size = size.to_str().and_then(|s| s.parse::<usize>().ok());
-        size.expect("expected the volume size in MiB")
-    });
-    let bytes = mib << 20;
-    let file = fs::File::create_new(path).expect("create new disk");
+    let output = args.next().expect("expected output path");
+    let source = args.next().expect("expected source directory");
+    let mib = args
+        .next()
+        .and_then(|size| size.to_str()?.parse::<usize>().ok());
+    let bytes = mib.expect("expected the volume size in MiB") << 20;
+    let file = fs::File::create_new(output).expect("create new disk");
     file.set_len(bytes as u64).expect("size disk");
     let fs = sfs::SimpleFileSystem::create(Arc::new(Mutex::new(file)), bytes).expect("create SFS");
-    let root = fs.root_inode();
-    for (name, mode, data) in [
-        ("init", 0o755, init.as_slice()),
-        ("motd", 0o644, b"Welcome to NeoOS on AArch64!\n".as_slice()),
-    ] {
-        let inode = root
-            .create(name, FileType::File, mode)
-            .expect("create file");
-        assert_eq!(inode.write_at(0, data).unwrap(), data.len());
-    }
+    copy(Path::new(&source), &fs.root_inode(), &mut HashMap::new());
     fs.sync().expect("sync SFS");
 }

@@ -1,0 +1,7 @@
+# The root filesystem is read-only. Everything below /tmp is gone after a
+# restart.
+export HOME=/tmp USER=root SHELL=/bin/ash
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+PS1='neoos:\w\$ '
+cd
+cat /etc/motd

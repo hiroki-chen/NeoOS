@@ -32,7 +32,7 @@ Usage: cargo xtask <task> [options]  (from the repository root)
   clean             Clean Cargo and generated files, retaining disk images
 
 ARM platforms:
-  --platform aarch64   QEMU virt, one core, raw 10 GiB SFS in WORK_DIR/aarch64
+  --platform aarch64   QEMU virt, one core, read-only SFS in WORK_DIR/aarch64
   --platform apple     Build the files that m1n1 boots in WORK_DIR/apple
   test-run --platform aarch64   Boot /init, test the console and power off
   image --platform aarch64      Create a new disk without replacing existing files

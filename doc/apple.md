@@ -2,8 +2,9 @@
 
 The target is the 16-inch MacBook Pro with M5 Pro (J716s, T6050). The kernel
 boots through [m1n1](https://asahilinux.org/docs/sw/m1n1-user-guide/), shows
-its console on the built-in display, runs `/init` from a RAM disk at EL0 and
-checks itself. It has no driver for the SSD, the keyboard or USB.
+its console on the built-in display, starts BusyBox from a RAM disk and checks
+itself. It has no driver for the SSD, the keyboard, USB or PCIe, so the shell
+at the end cannot be used yet.
 
 This has run under an emulated m1n1 handoff in QEMU only. Bare metal is
 untested.
@@ -20,7 +21,18 @@ cargo kbuild --platform apple --release
 |---|---|
 | `Image` | The kernel. It shares the entry code, page tables and EL0 support with the [virt board](aarch64.md). |
 | `neoos.dtb` | A [skeleton device tree](../xtask/src/dtb.rs). m1n1 adds the framebuffer, the RAM range and the RAM disk. |
-| `initrd` | A 4 MiB SFS volume with `/init` and `/motd`. |
+| `initrd` | A 6 MiB SFS volume with `/init`, BusyBox and the [self-test](../userspace/arm-init/root/etc/selftest.sh). |
+| `initrd-min` | A 2 MiB volume with `/init` only. It runs the [architecture checks](../userspace/arm-init/checks.rs) instead. |
+
+The command line in the device tree selects the self-test. Edit it there to
+run something else first.
+
+With a second Mac, use `initrd`. To start without one, append the files to
+m1n1 as its payload. Newer firmware was reported to refuse boot objects above
+5046272 bytes (0x4D0000), including m1n1 itself. In a release build, the kernel
+takes about 560 KB with `gzip -9` or 410 KB with
+`xz -9e --check=crc32`, `initrd` another 670 or 540 KB, and `initrd-min` 7 or
+4 KB. Next to an m1n1 of 4 MiB or more, only `initrd-min` fits.
 
 ## Install m1n1
 
@@ -100,24 +112,23 @@ PYTHONPATH=. ../.venv/bin/python tools/linux.py --compression none $N/Image $N/n
 The display should end with these lines. The numbers vary.
 
 ```text
-NeoOS: entering EL0 at 0x...
-arm-init (PID 1)
+ok   awk
+ok   removal
+ok   read-only root
+All self-tests passed
 Welcome to NeoOS on AArch64!
-neoos> no input, running selftest
-0.287 s
-EL0 syscall checks passed
-EL0 timer checks passed
-init exited with status 0
-NeoOS: 11 timer ticks, 6 from EL0
-NeoOS: finished, hold the power button to turn off
+neoos:~#
 ```
+
+With `initrd-min` the last line is `AArch64 checks passed`. Hold the power
+button to turn the Mac off.
 
 - If macOS reports that the custom kernel failed to boot, iBoot refused m1n1.
   Start the main system from the startup options.
 - If m1n1's text stays on the display, the kernel stopped before it found
   the framebuffer.
-- Zero timer ticks mean that the timer FIQ does not arrive. The other checks
-  do not depend on it.
+- If the output stops after `ok   machine`, the timer FIQ probably does not
+  arrive. The next check is the first one that sleeps.
 - A panic names the exception registers. Photograph it before turning off.
 
 iBoot counts starts that never reach macOS. After several of them it can claim
@@ -142,6 +153,8 @@ system starts macOS again.
   is missing.
 - Cores from M4 on lose register state in WFI. The kernel polls instead.
 - IRQs stay masked until there is a driver for the AIC.
+- The kernel leaves the first 512 MiB of RAM alone, because coprocessors keep
+  writing there, and uses at most 1 GiB behind that.
 - The console supports the 32-bit `x8r8g8b8` and `x2r10g10b10` formats, scales
   its font with the panel width and wraps to the top of a full screen. An
   initialized `apple,s5l-uart` named by `/chosen/stdout-path` receives the
