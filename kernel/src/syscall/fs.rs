@@ -1220,7 +1220,8 @@ pub fn sys_getcwd(
         buf_ptr.write_c_string(cwd);
     }
 
-    Ok(buf_ptr.as_ptr() as usize)
+    // The system call returns the length and not the pointer. Go checks it.
+    Ok(cwd.len() + 1)
 }
 
 /// Copy a Linux ABI record to userspace. These output buffers may be

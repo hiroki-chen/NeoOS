@@ -754,7 +754,7 @@ async fn do_handle_syscall(
         SYS_FUTEX => sys_futex(thread, ctx, syscall_registers).await,
         SYS_FORK => sys_fork(thread, ctx, syscall_registers),
         SYS_VFORK => sys_vfork(thread, ctx, 0).await,
-        SYS_WAIT4 => sys_wait4(thread, ctx, syscall_registers).await,
+        SYS_WAIT4 => sys_wait4(thread, syscall_registers).await,
         SYS_EXIT_GROUP => sys_exit_group(thread, ctx, syscall_registers),
         SYS_SCHED_GETPARAM | SYS_SCHED_GETSCHEDULER => sys_sched_query(
             thread,

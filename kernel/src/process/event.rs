@@ -20,7 +20,6 @@ bitflags! {
 
         /// Process
         const PROCESS_QUIT                  = 1 << 10;
-        const CHILD_STATE_CHANGED            = 1 << 11;
         const RECEIVE_SIGNAL                = 1 << 12;
         const PROCESS_EXEC                  = 1 << 13;
 

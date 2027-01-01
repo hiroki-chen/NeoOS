@@ -12,10 +12,12 @@ use crate::{
         event::{wait_for_event, Event},
         exit_process,
         ld::{ExecArgs, ARG_MAX, MAX_ARG_STRLEN},
+        poller::{wait, Poller},
         remove_by_id, search_by_id,
         thread::{spawn, Thread, ThreadContext, THREAD_TABLE},
     },
     signal::{SigAction, SIG_IGN},
+    sys::PollEvents,
     utils::{ptr::Ptr, split_path},
 };
 
@@ -471,85 +473,83 @@ pub async fn sys_futex(
 }
 
 /// Waits for process to change state. On success, returns the process ID of the child whose state has changed.
-pub async fn sys_wait4(
-    thread: &Arc<Thread>,
-    ctx: &mut ThreadContext,
-    syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<usize> {
-    let pid = syscall_registers[0] as i32;
-    let wstatus = syscall_registers[1];
-    let rusage = syscall_registers[3];
-    let nohang = syscall_registers[2] & 1 != 0;
-    loop {
-        // Exit notifies the parent while holding the child lock. Take a
-        // snapshot first so wait4 never holds both locks in reverse order.
-        let (children, group, bus) = {
-            let proc = thread.parent.lock();
-            (
-                proc.children.clone(),
-                proc.process_group_id,
-                proc.event_bus.clone(),
-            )
+pub async fn sys_wait4(thread: &Arc<Thread>, args: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
+    wait(None, |poller| reap(thread, args, poller).transpose())
+        .await
+        .expect("wait4 has no deadline")
+}
+
+/// Returns None if the caller has to wait for a child.
+fn reap(
+    thread: &Thread,
+    args: [u64; SYSCALL_REGS_NUM],
+    poller: Option<&Poller>,
+) -> KResult<Option<usize>> {
+    let (pid, wstatus, options, rusage) = (args[0] as i32, args[1], args[2], args[3]);
+    // Exit notifies the parent while holding the child lock. Take a
+    // snapshot first so wait4 never holds both locks in reverse order.
+    let (children, group) = {
+        let mut proc = thread.parent.lock();
+        if let Some(poller) = poller {
+            proc.child_pollers.add(poller, PollEvents::IN.bits());
+        }
+        (proc.children.clone(), proc.process_group_id)
+    };
+    let mut eligible = false;
+    for (id, child) in children {
+        let Some(child) = child.upgrade() else {
+            continue;
         };
-        let mut eligible = false;
-        for (id, child) in children {
-            let Some(child) = child.upgrade() else {
+        let mut child = child.lock();
+        let local_id = thread.pid_ns.local(id);
+        let matches = match pid {
+            -1 => true,
+            0 => child.process_group_id == group,
+            p if p > 0 => local_id == p as u64,
+            p => thread.pid_ns.local(child.process_group_id) == p.unsigned_abs() as u64,
+        };
+        if !matches {
+            continue;
+        }
+        eligible = true;
+        let exited = child.exited();
+        let status = if exited {
+            child.wait_status
+        } else {
+            let Some(status) = child.job_status else {
                 continue;
             };
-            let mut child = child.lock();
-            let local_id = thread.pid_ns.local(id);
-            let matches = match pid {
-                -1 => true,
-                0 => child.process_group_id == group,
-                p if p > 0 => local_id == p as u64,
-                p => thread.pid_ns.local(child.process_group_id) == p.unsigned_abs() as u64,
-            };
-            if !matches {
+            let wanted = if status == 0xffff { 8 } else { 2 }; // WCONTINUED / WUNTRACED
+            if options & wanted == 0 {
                 continue;
             }
-            eligible = true;
-            let exited = child.exited();
-            let status = if exited {
-                child.wait_status
-            } else {
-                let Some(status) = child.job_status else {
-                    continue;
-                };
-                let wanted = if status == 0xffff { 8 } else { 2 }; // WCONTINUED / WUNTRACED
-                if syscall_registers[2] & wanted == 0 {
-                    continue;
-                }
-                status
-            };
-            let usage = child.cpu.with_children();
-            if wstatus != 0 {
-                super::write_user_record(thread, wstatus, status)?;
-            }
-            if rusage != 0 {
-                super::write_user_record(thread, rusage, usage.rusage())?;
-            }
-            if !exited {
-                child.job_status = None;
-            }
-            drop(child);
-            if exited {
-                let mut parent = thread.parent.lock();
-                parent.cpu.children.add(usage);
-                parent.children.retain(|p| p.0 != id);
-                drop(parent);
-                remove_by_id(id);
-            }
-            return Ok(local_id as usize);
+            status
+        };
+        let usage = child.cpu.with_children();
+        if wstatus != 0 {
+            super::write_user_record(thread, wstatus, status)?;
         }
-        if !eligible {
-            return Err(Errno::ECHILD);
+        if rusage != 0 {
+            super::write_user_record(thread, rusage, usage.rusage())?;
         }
-        if nohang {
-            return Ok(0);
+        if !exited {
+            child.job_status = None;
         }
-        wait_for_event(bus.clone(), Event::CHILD_STATE_CHANGED).await;
-        bus.lock().clear(Event::CHILD_STATE_CHANGED);
+        drop(child);
+        if exited {
+            let mut parent = thread.parent.lock();
+            parent.cpu.children.add(usage);
+            parent.children.retain(|p| p.0 != id);
+            drop(parent);
+            remove_by_id(id);
+        }
+        return Ok(Some(local_id as usize));
     }
+    if !eligible {
+        return Err(Errno::ECHILD);
+    }
+    let nohang = options & 1 != 0;
+    Ok(nohang.then_some(0))
 }
 
 pub fn sys_getrusage(thread: &Thread, who: i32, addr: u64) -> KResult<usize> {

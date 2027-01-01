@@ -542,6 +542,57 @@ static void protect(void) {
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
 }
 
+struct child { pid_t pid; int result, error, status, release; atomic_int asleep; };
+
+static void *reap(void *arg) {
+    struct child *c = arg;
+    atomic_store(&c->asleep, 1);
+    c->result = waitpid(c->pid, &c->status, 0);
+    c->error = errno;
+    return NULL;
+}
+
+static void start(struct child *c, pthread_t *thread, int code) {
+    int pipes[2];
+    char byte;
+    CHECK(!pipe2(pipes, O_CLOEXEC));
+    *c = (struct child){ .pid = fork(), .release = pipes[1] };
+    CHECK(c->pid >= 0);
+    if (!c->pid) {
+        close(pipes[1]);
+        _exit(read(pipes[0], &byte, 1) == 1 ? code : 99);
+    }
+    CHECK(!close(pipes[0]) && !pthread_create(thread, NULL, reap, c));
+}
+
+static void finish(struct child *c, pthread_t thread, int code) {
+    CHECK(write(c->release, "x", 1) == 1 && !pthread_join(thread, NULL) && !close(c->release));
+    CHECK(c->result == c->pid && WIFEXITED(c->status) && WEXITSTATUS(c->status) == code);
+}
+
+// The exit of one child must not consume the wakeup of a thread that waits
+// for another one. The first thread waits across all of the other exits.
+static void waiting_parents(void) {
+    for (int round = 0; round < 40; ++round) {
+        struct child c[N + 1];
+        pthread_t t[N + 1], second;
+        for (int i = 0; i <= N; ++i) start(&c[i], &t[i], i + 1);
+        struct child same = { .pid = c[0].pid };
+        CHECK(!pthread_create(&second, NULL, reap, &same));
+        for (int i = 0; i <= N; ++i) wait_for(&c[i].asleep, 1);
+        wait_for(&same.asleep, 1);
+        usleep(round % 4 * 500);
+        for (int i = N; i; --i) finish(&c[i], t[i], i + 1);
+        // Only one of two threads can reap the same child.
+        CHECK(write(c[0].release, "x", 1) == 1 && !close(c[0].release));
+        CHECK(!pthread_join(t[0], NULL) && !pthread_join(second, NULL));
+        struct child *won = c[0].result == c[0].pid ? &c[0] : &same;
+        struct child *lost = won == &same ? &c[0] : &same;
+        CHECK(won->result == c[0].pid && WEXITSTATUS(won->status) == 1);
+        CHECK(lost->result == -1 && lost->error == ECHILD);
+    }
+}
+
 int main(int argc, char **argv) {
     alarm(40);
     require_smp = argc == 2 && !strcmp(argv[1], "--require-smp");
@@ -564,6 +615,7 @@ int main(int argc, char **argv) {
     reuse_race();
     untouched_tail();
     protect();
+    waiting_parents();
     puts("smp test PASSED");
     return 0;
 }

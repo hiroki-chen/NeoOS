@@ -169,7 +169,8 @@ reverse order to check address and mask matching across hash collisions.
 It tests clock output across page boundaries
 and after a peer revokes write permission. It also checks that a peer observes
 discards, address reuse and write protection, and that a fatal fault stops
-a busy sibling. On an otherwise idle VM with at least four CPUs, use
+a busy sibling. Several threads wait for different children and for the
+same one. On an otherwise idle VM with at least four CPUs, use
 `/bin/smp_test --require-smp` to require at least two distinct worker CPUs.
 
 Run `/bin/shared_mmap_test` to exercise the 176128-byte anonymous shared

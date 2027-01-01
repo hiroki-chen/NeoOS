@@ -133,6 +133,8 @@ static int check_proc(const char *arg0) {
   text[n] = 0;
   CHECK(atoi(text) == getpid());
   CHECK(getcwd(path, sizeof(path)));
+  CHECK(syscall(SYS_getcwd, text, sizeof(text)) == (long)strlen(path) + 1);
+  CHECK(!strcmp(text, path));
   n = readlink("/proc/self/cwd", text, sizeof(text) - 1);
   CHECK(n > 0);
   text[n] = 0;

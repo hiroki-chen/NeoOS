@@ -6,6 +6,7 @@ use crate::{
     process::event::Event,
     signal::{send_signal, SigAction, SigInfo, Signal, SignalActionFlags},
     sync::mutex::SpinLockNoInterrupt as Mutex,
+    sys::PollEvents,
 };
 use alloc::{
     borrow::Cow,
@@ -132,6 +133,8 @@ pub struct Process {
     exiting: bool,
     /// Children process
     pub children: Vec<(u64, Weak<Mutex<Process>>)>,
+    /// Threads in wait4. Each may wait for a different child.
+    pub(crate) child_pollers: poller::Pollers,
     /// Signal queue.
     pub sig_queue: VecDeque<(SigInfo, i64)>,
     /// Calls polling a signalfd. They wait for signals that are blocked.
@@ -191,9 +194,11 @@ impl Process {
         let Some(parent) = self.parent.1.upgrade() else {
             return;
         };
+        // Declared first, so that it wakes them after releasing the lock.
+        let woken;
         let (pid, uid) = {
-            let parent = parent.lock();
-            parent.event_bus.lock().set(Event::CHILD_STATE_CHANGED);
+            let mut parent = parent.lock();
+            woken = parent.child_pollers.take(PollEvents::IN);
             if matches!(code, 5 | 6)
                 && parent.actions[Signal::SIGCHLD as usize]
                     .sa_flags
@@ -206,6 +211,7 @@ impl Process {
                 parent.creds.visible(self.creds.uid.real, false),
             )
         };
+        drop(woken);
         let mut info = SigInfo::new(Signal::SIGCHLD as i32, code);
         info.sifields.pid = pid as i32;
         info.sifields.uid = uid;
