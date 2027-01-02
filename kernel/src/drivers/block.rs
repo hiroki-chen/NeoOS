@@ -2,7 +2,6 @@
 
 use alloc::sync::Arc;
 use log::debug;
-use rcore_fs::dev::{self, BlockDevice, DevError};
 
 use crate::{
     error::{Errno, KResult},
@@ -234,24 +233,58 @@ impl BlockDriverWrapper {
 }
 
 #[cfg(feature = "sfs")]
-impl BlockDevice for BlockDriverWrapper {
-    const BLOCK_SIZE_LOG2: u8 = 9; // 512
-    fn read_at(&self, block_id: usize, buf: &mut [u8]) -> dev::Result<()> {
-        match self.driver.read_block(block_id, buf) {
-            true => Ok(()),
-            false => Err(DevError),
+impl crate::fs::sfs::Device for BlockDriverWrapper {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
+        let mut scratch = [0; BLOCK_SIZE];
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = offset + done;
+            let at = pos % BLOCK_SIZE;
+            let n = (buf.len() - done).min(BLOCK_SIZE - at);
+            let dst = &mut buf[done..done + n];
+            let sector = if n == BLOCK_SIZE {
+                &mut *dst
+            } else {
+                &mut scratch[..]
+            };
+            if !self.driver.read_block(pos / BLOCK_SIZE, sector) {
+                return Err(Errno::EIO);
+            }
+            if n != BLOCK_SIZE {
+                dst.copy_from_slice(&scratch[at..at + n]);
+            }
+            done += n;
         }
+        Ok(done)
     }
 
-    fn write_at(&self, block_id: usize, buf: &[u8]) -> dev::Result<()> {
-        match self.driver.write_block(block_id, buf) {
-            true => Ok(()),
-            false => Err(DevError),
+    fn write_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
+        let mut scratch = [0; BLOCK_SIZE];
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = offset + done;
+            let at = pos % BLOCK_SIZE;
+            let n = (buf.len() - done).min(BLOCK_SIZE - at);
+            let src = &buf[done..done + n];
+            let sector = if n == BLOCK_SIZE {
+                src
+            } else {
+                if !self.driver.read_block(pos / BLOCK_SIZE, &mut scratch) {
+                    return Err(Errno::EIO);
+                }
+                scratch[at..at + n].copy_from_slice(src);
+                &scratch[..]
+            };
+            if !self.driver.write_block(pos / BLOCK_SIZE, sector) {
+                return Err(Errno::EIO);
+            }
+            done += n;
         }
+        Ok(done)
     }
 
-    fn sync(&self) -> dev::Result<()> {
-        self.driver.flush().then_some(()).ok_or(DevError)
+    fn sync(&self) -> KResult<()> {
+        self.driver.flush().then_some(()).ok_or(Errno::EIO)
     }
 }
 

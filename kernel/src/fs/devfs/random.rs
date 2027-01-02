@@ -1,7 +1,8 @@
 //! Both device nodes use the boot-seeded kernel CSPRNG.
-use core::{any::Any, sync::atomic::Ordering};
+use core::sync::atomic::Ordering;
 
-use rcore_fs::vfs::{make_rdev, FileType, INode, Metadata, PollStatus, Result, Timespec};
+use crate::error::KResult;
+use crate::vfs::{make_dev, FileType, Inode, Metadata, Timestamp};
 
 use crate::fs::INODE_COUNT;
 
@@ -19,49 +20,38 @@ impl Random {
     }
 }
 
-impl INode for Random {
-    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> Result<usize> {
+impl Inode for Random {
+    fn read(&self, _offset: usize, buf: &mut [u8], _direct: bool) -> KResult<usize> {
         crate::random::fill(buf);
         Ok(buf.len())
     }
 
-    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
-        Err(rcore_fs::vfs::FsError::NotSupported)
-    }
-
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-        })
+    fn open(&self, _: &mut crate::fs::file::OpenContext) -> KResult<crate::fs::file::OpenFile> {
+        Ok(crate::fs::file::OpenFile::regular(true, false))
     }
 
     /// stat /dev/random
-    fn metadata(&self) -> Result<Metadata> {
+    fn metadata(&self) -> KResult<Metadata> {
         Ok(Metadata {
             dev: 1,
             inode: self.id as usize,
             size: 0,
             blk_size: 0,
             blocks: 0,
-            atime: Timespec { sec: 0, nsec: 0 },
-            mtime: Timespec { sec: 0, nsec: 0 },
-            ctime: Timespec { sec: 0, nsec: 0 },
+            atime: Timestamp { sec: 0, nsec: 0 },
+            mtime: Timestamp { sec: 0, nsec: 0 },
+            ctime: Timestamp { sec: 0, nsec: 0 },
             type_: FileType::CharDevice,
             mode: 0o444,
             nlinks: 1,
             uid: 0,
             gid: 0,
-            rdev: make_rdev(1, self.minor),
+            rdev: make_dev(1, self.minor),
         })
     }
 
-    fn set_metadata(&self, _metadata: &Metadata) -> Result<()> {
+    fn update(&self, change: crate::vfs::Change<'_>) -> KResult<()> {
+        change.resolve(self.metadata()?.permissions())?;
         Ok(())
     }
 }

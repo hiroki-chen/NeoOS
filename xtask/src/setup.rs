@@ -1,4 +1,4 @@
-use super::{build::musl_cc, cargo, FileSystem, Options, Result, MAC};
+use super::{build::musl_cc, FileSystem, Options, Result, MAC};
 use std::env;
 use std::path::Path;
 use std::process::Command;
@@ -61,11 +61,7 @@ impl Options {
                 packages.push("apfsprogs");
             }
         }
-        let sfs = self.fs == FileSystem::Sfs && !installed("rcore-fs-fuse");
         if self.check_setup {
-            if sfs {
-                packages.push("rcore-fs-fuse");
-            }
             if !packages.is_empty() {
                 return Err(format!("missing packages: {}", packages.join(", ")).into());
             }
@@ -80,16 +76,6 @@ impl Options {
                     cmd.arg("apt-get");
                 }
                 self.run(cmd.arg("install").args(packages))?;
-            }
-            if sfs {
-                self.run(cargo().args([
-                    "install",
-                    "--git",
-                    "https://github.com/rcore-os/rcore-fs.git",
-                    "--rev",
-                    "7f5eeac",
-                    "rcore-fs-fuse",
-                ]))?;
             }
         }
         if !MAC && !Path::new("/dev/kvm").exists() {

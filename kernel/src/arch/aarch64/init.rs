@@ -1,9 +1,10 @@
 //! Early single-process execution. Only a statically linked ELF and a small
 //! subset of the AArch64 Linux syscall ABI are available at this stage.
 use super::{mm, once::OnceLock, print, uptime};
+use crate::vfs::Inode;
 use crate::{
     elf_headers::{read_exact, read_headers},
-    error::{fserror_to_kerror, Errno, KResult},
+    error::{Errno, KResult},
     platform,
 };
 use alloc::sync::Arc;
@@ -12,14 +13,13 @@ use goblin::elf::{
     header::ET_EXEC,
     program_header::{PT_INTERP, PT_LOAD},
 };
-use rcore_fs::vfs::INode;
 use spin::Mutex;
 
-static ROOT: OnceLock<Arc<dyn INode>> = OnceLock::new();
-static FILE: Mutex<Option<(Arc<dyn INode>, usize)>> = Mutex::new(None);
+static ROOT: OnceLock<Arc<dyn Inode>> = OnceLock::new();
+static FILE: Mutex<Option<(Arc<dyn Inode>, usize)>> = Mutex::new(None);
 
-unsafe fn load(inode: &dyn INode) -> KResult<usize> {
-    let meta = inode.metadata().map_err(fserror_to_kerror)?;
+unsafe fn load(inode: &dyn Inode) -> KResult<usize> {
+    let meta = inode.metadata()?;
     let size = meta.size as u64;
     let (header, headers, _) = read_headers(inode, size)?;
     if header.e_type != ET_EXEC
@@ -59,7 +59,7 @@ unsafe fn load(inode: &dyn INode) -> KResult<usize> {
     Ok(header.e_entry as usize)
 }
 
-pub fn start(root: Arc<dyn INode>) -> ! {
+pub fn start(root: Arc<dyn Inode>) -> ! {
     let inode = root.find("init").expect("missing /init");
     ROOT.get_or_init(|| root);
     // No other CPU or user thread is running during the initial mapping.
@@ -80,11 +80,7 @@ fn open(path: usize) -> KResult<usize> {
             if slot.is_some() {
                 return Err(Errno::EMFILE);
             }
-            let inode = ROOT
-                .get()
-                .unwrap()
-                .find(name.trim_start_matches('/'))
-                .map_err(fserror_to_kerror)?;
+            let inode = ROOT.get().unwrap().find(name.trim_start_matches('/'))?;
             *slot = Some((inode, 0));
             return Ok(3);
         }
@@ -110,7 +106,7 @@ pub fn syscall(regs: &[usize; 20]) -> KResult<usize> {
             }
             let mut file = FILE.lock();
             let (inode, pos) = file.as_mut().filter(|_| a == 3).ok_or(Errno::EBADF)?;
-            let n = inode.read_at(*pos, buf).map_err(fserror_to_kerror)?;
+            let n = inode.read_at(*pos, buf)?;
             *pos += n;
             Ok(n)
         }

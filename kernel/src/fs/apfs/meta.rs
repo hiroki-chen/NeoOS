@@ -2,6 +2,7 @@
 
 use core::{any::Any, cmp::Ordering, ffi::CStr, fmt::Debug, panic};
 
+use crate::vfs::{FileType, Timestamp};
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -11,7 +12,6 @@ use alloc::{
 };
 use bitflags::bitflags;
 use crc::{Crc, CRC_32_ISCSI};
-use rcore_fs::vfs::{FileType, Timespec};
 use serde::{Deserialize, Serialize};
 use spin::RwLock;
 
@@ -357,9 +357,10 @@ bitflags! {
   }
 }
 
-impl Into<FileType> for DrecFlags {
-    fn into(self) -> FileType {
-        match self {
+impl TryFrom<DrecFlags> for FileType {
+    type Error = Errno;
+    fn try_from(kind: DrecFlags) -> KResult<Self> {
+        Ok(match kind {
             DrecFlags::DT_BLK => FileType::BlockDevice,
             DrecFlags::DT_CHR => FileType::CharDevice,
             DrecFlags::DT_DIR => FileType::Dir,
@@ -367,8 +368,8 @@ impl Into<FileType> for DrecFlags {
             DrecFlags::DT_SOCK => FileType::Socket,
             DrecFlags::DT_LNK => FileType::SymLink,
             DrecFlags::DT_REG => FileType::File,
-            ty => panic!("unknown type: {:?}", ty),
-        }
+            _ => return Err(Errno::EOPNOTSUPP),
+        })
     }
 }
 
@@ -1929,7 +1930,7 @@ impl ApfsVolumn {
 
         kdebug!("apfs tree: {:x?}", apfs_tree);
 
-        // Get occupied INode numbers.
+        // Get occupied Inode numbers.
         let occupied_inode_numbers = apfs_tree
             .inode_map
             .keys()
@@ -1973,20 +1974,20 @@ impl INodeType {
 }
 
 #[inline]
-pub fn get_timespec(time: u64) -> Timespec {
+pub fn get_timespec(time: u64) -> Timestamp {
     // APFS stores signed Unix nanoseconds, including dates before 1970.
-    Timespec {
+    Timestamp {
         sec: (time as i64).div_euclid(1_000_000_000),
-        nsec: (time as i64).rem_euclid(1_000_000_000) as i32,
+        nsec: (time as i64).rem_euclid(1_000_000_000) as u32,
     }
 }
 
 #[inline]
-pub fn get_timestamp(time: Timespec) -> rcore_fs::vfs::Result<u64> {
+pub fn get_timestamp(time: Timestamp) -> KResult<u64> {
     let nanos = i128::from(time.sec) * 1_000_000_000 + i128::from(time.nsec);
     i64::try_from(nanos)
         .map(|n| n as u64)
-        .map_err(|_| rcore_fs::vfs::FsError::InvalidParam)
+        .map_err(|_| Errno::EINVAL)
 }
 
 #[cfg(test)]

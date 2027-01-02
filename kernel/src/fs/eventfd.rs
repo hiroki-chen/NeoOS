@@ -1,7 +1,6 @@
 //! Anonymous event counters shared by dup and fork. libcurl uses one to
 //! interrupt a poll when work is queued on a multi handle.
-use core::sync::atomic::Ordering;
-use rcore_fs::vfs::{self, FileType, FsError, INode, Metadata, PollStatus, Timespec};
+use crate::vfs::{FileType, Metadata, PollStatus, Timestamp};
 
 use crate::{
     error::{Errno, KResult},
@@ -54,7 +53,6 @@ impl Counter {
 pub struct EventFd {
     counter: Mutex<Counter>,
     semaphore: bool,
-    inode: usize,
 }
 
 impl EventFd {
@@ -67,7 +65,6 @@ impl EventFd {
                 pollers: Pollers::new(),
             }),
             semaphore,
-            inode: super::INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize,
         }
     }
 
@@ -158,30 +155,14 @@ impl super::epoll::EdgeSource for EventFd {
     }
 }
 
-impl INode for EventFd {
-    fn read_at(&self, _: usize, _: &mut [u8]) -> vfs::Result<usize> {
-        Err(FsError::NotSupported)
-    }
-
-    fn write_at(&self, _: usize, _: &[u8]) -> vfs::Result<usize> {
-        Err(FsError::NotSupported)
-    }
-
-    fn poll(&self) -> vfs::Result<PollStatus> {
-        Ok(self.counter.lock().status())
-    }
-
-    fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn metadata(&self) -> vfs::Result<Metadata> {
-        Ok(anonymous_metadata(self.inode))
+impl EventFd {
+    pub fn status(&self) -> PollStatus {
+        self.counter.lock().status()
     }
 }
 
 pub(crate) fn anonymous_metadata(inode: usize) -> Metadata {
-    let time = Timespec { sec: 0, nsec: 0 };
+    let time = Timestamp { sec: 0, nsec: 0 };
     Metadata {
         dev: DEVICE_ID,
         inode,

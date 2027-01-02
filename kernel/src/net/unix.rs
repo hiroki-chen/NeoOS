@@ -1,6 +1,7 @@
 //! Local sockets. Pathnames resolve through the VFS, abstract addresses are
 //! length-delimited byte strings. Only live bound endpoints own names.
 use super::{Mutex, Shutdown, Socket, SocketType};
+use crate::vfs::{Inode, PollStatus};
 use crate::{
     error::{Errno, KResult},
     fs::{epoll::EdgeSource, file::FileObject},
@@ -14,7 +15,6 @@ use alloc::{
     vec::Vec,
 };
 use core::{any::Any, net::SocketAddr, time::Duration};
-use rcore_fs::vfs::{INode, PollStatus};
 
 pub const CAPACITY: usize = 65536;
 const MAX_RECORDS: usize = 1024;
@@ -81,7 +81,7 @@ struct State {
     peer_cred: Option<[u32; 3]>,
     address: Option<Address>,
     key: Option<Key>,
-    node: Option<Arc<dyn INode>>,
+    node: Option<Arc<dyn Inode>>,
     backlog: Option<usize>,
     connections: u64,
     pending: VecDeque<UnixSocket>,
@@ -337,7 +337,7 @@ impl UnixSocket {
     pub fn bind_name(
         &self,
         addr: Vec<u8>,
-        create: impl FnOnce() -> KResult<(Key, Option<Arc<dyn INode>>)>,
+        create: impl FnOnce() -> KResult<(Key, Option<Arc<dyn Inode>>)>,
     ) -> KResult<()> {
         let mut state = self.end.state.lock();
         if state.address.is_some() {

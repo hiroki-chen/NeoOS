@@ -92,7 +92,7 @@ fn bind_unix(thread: &Thread, local: &UnixSocket, addr: Vec<u8>) -> KResult<()> 
             &process,
             &parent,
             name,
-            rcore_fs::vfs::FileType::Socket,
+            crate::vfs::FileType::Socket,
             0o777,
             None,
         )
@@ -103,7 +103,7 @@ fn bind_unix(thread: &Thread, local: &UnixSocket, addr: Vec<u8>) -> KResult<()> 
                 e
             }
         })?;
-        let meta = inode.metadata().map_err(crate::error::fserror_to_kerror)?;
+        let meta = inode.metadata()?;
         Ok((Key::Path(meta.dev, meta.inode), Some(inode)))
     })
 }
@@ -120,7 +120,7 @@ fn unix_target(thread: &Thread, local: &UnixSocket, ptr: u64, len: u64) -> KResu
     let process = thread.parent.lock();
     let (_, _, meta) =
         process.resolve_with_metadata(crate::fs::AT_FDCWD as _, unix_path(&addr)?, true)?;
-    if meta.type_ != rcore_fs::vfs::FileType::Socket {
+    if meta.type_ != crate::vfs::FileType::Socket {
         return Err(Errno::ECONNREFUSED);
     }
     process

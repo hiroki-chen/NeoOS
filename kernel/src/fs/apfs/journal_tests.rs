@@ -50,7 +50,7 @@ impl Journal {
         id: u64,
         arg: u64,
         payload: &[u8],
-    ) -> FsResult<()> {
+    ) -> KResult<()> {
         self.append(dev, Record::new(op, id, arg, payload)?)?;
         self.flush(dev)
     }
@@ -119,11 +119,11 @@ fn replay_committed_data_only() {
     disk.0.write().fail_sync = 3;
     assert_eq!(
         log.append_sync(&disk, WRITE, 33, 2, b"unpublished"),
-        Err(FsError::DeviceError)
+        Err(Errno::EIO)
     );
     assert_eq!(
         log.append_sync(&disk, WRITE, 33, 2, b"retry"),
-        Err(FsError::DeviceError)
+        Err(Errno::EIO)
     );
     assert_eq!(disk.0.read().writes, 3);
     assert_eq!(disk.records().unwrap(), vec![payload]);
@@ -135,7 +135,7 @@ fn torn_first_commit_can_retry() {
     disk.0.write().fail_write = 2;
     assert_eq!(
         disk.open().append_sync(&disk, WRITE, 33, 2, b"incomplete"),
-        Err(FsError::DeviceError)
+        Err(Errno::EIO)
     );
     assert!(disk.records().unwrap().is_empty());
     disk.open()
@@ -155,7 +155,7 @@ fn torn_record_or_commit_preserves_previous_head() {
         disk.0.write().fail_write = failure;
         assert_eq!(
             log.append_sync(&disk, WRITE, 33, 2, b"three"),
-            Err(FsError::DeviceError)
+            Err(Errno::EIO)
         );
         assert_eq!(disk.records().unwrap(), vec![b"one", b"two"]);
         disk.open()
@@ -212,7 +212,7 @@ fn full_log_never_wraps() {
     assert_eq!((log.info().bfree, log.info().bavail), (0, 0));
     assert_eq!(
         log.append_sync(&disk, WRITE, 33, 2, b"data"),
-        Err(FsError::NoDeviceSpace)
+        Err(Errno::ENOSPC)
     );
     assert_eq!(disk.0.read().writes, 0);
 }
@@ -249,7 +249,7 @@ fn native_generation_wins_even_if_reset_is_interrupted() {
             } else {
                 disk.0.write().fail_sync = 2 + fault;
             }
-            assert_eq!(log.checkpointed(&disk, 2), Err(FsError::DeviceError));
+            assert_eq!(log.checkpointed(&disk, 2), Err(Errno::EIO));
             assert_eq!(log.phase, Phase::Failed);
         }
         let mut fresh = Journal::open(&disk, SECTOR, 2).unwrap().unwrap();
@@ -323,8 +323,8 @@ fn grouped_records_share_a_single_commit_and_survive_torn_tail() {
             assert_eq!(disk.0.read().writes, 4);
             assert_eq!(disk.0.read().flushes, 4);
         } else {
-            assert_eq!(log.flush(&disk), Err(FsError::DeviceError));
-            assert_eq!(log.flush(&disk), Err(FsError::DeviceError));
+            assert_eq!(log.flush(&disk), Err(Errno::EIO));
+            assert_eq!(log.flush(&disk), Err(Errno::EIO));
             assert_eq!(log.phase, Phase::Failed);
         }
         // A failed final barrier may have published both new records.
@@ -368,7 +368,7 @@ fn direct_records_share_the_existing_format_and_publication_barrier() {
                 ]
             );
         } else {
-            assert_eq!(result, Err(FsError::DeviceError));
+            assert_eq!(result, Err(Errno::EIO));
             assert_eq!(log.phase, Phase::Failed);
             assert_eq!(disk.records().unwrap(), vec![b"old"]);
         }
@@ -441,7 +441,7 @@ fn gathered_payloads_survive_split_transfers_and_short_writes() {
             let state = disk.0.read();
             assert_eq!((state.writes, state.flushes), (4, 2));
         } else {
-            assert_eq!(log.flush(&disk), Err(FsError::DeviceError));
+            assert_eq!(log.flush(&disk), Err(Errno::EIO));
             assert_eq!(log.end, end);
             assert_eq!(log.pending.len(), data.len());
             assert_eq!(disk.0.read().flushes, 0);
@@ -478,7 +478,7 @@ fn staged_only_batches_require_both_barriers_before_retirement() {
             assert_eq!(log.phase, Phase::Published);
             log.flush(&disk).unwrap();
         } else {
-            assert_eq!(result, Err(FsError::DeviceError));
+            assert_eq!(result, Err(Errno::EIO));
             assert_eq!(log.phase, Phase::Failed);
             assert_eq!(log.info().bavail, 0);
             assert!(log.flush(&disk).is_err());
@@ -587,4 +587,53 @@ fn split_window_excludes_the_pinned_suffix_on_either_side() {
     let cut = JOURNAL_SIZE * 3 / 4;
     assert_eq!(window(&(cut..JOURNAL_SIZE)), START..cut);
     assert_eq!(window(&(START..cut / 2)), cut / 2..JOURNAL_SIZE);
+}
+
+#[test]
+fn create_and_owner_are_reserved_and_replayed_together() {
+    let disk = TestDisk::new();
+    let mut log = disk.open();
+    let attrs = attributes(123, 456, 90, 100, 80);
+    let pair = || {
+        [
+            Record::new(CREATE, 2, 0o640, b"file").unwrap(),
+            Record::new(FILE_ATTR, 30, 0o640, &attrs).unwrap(),
+        ]
+    };
+    log.end = JOURNAL_SIZE - SECTOR;
+    assert_eq!(log.append_batch(&disk, pair()), Err(Errno::ENOSPC));
+    assert_eq!(log.end, JOURNAL_SIZE - SECTOR);
+    assert!(log.pending.is_empty());
+    assert_eq!(disk.0.read().writes, 0);
+    let mut log = disk.open();
+    log.append_batch(&disk, pair()).unwrap();
+    log.flush(&disk).unwrap();
+    let mut records = Vec::new();
+    disk.open()
+        .replay(&disk, |op, id, arg, _, data| {
+            records.push((op, id, arg, data.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        records,
+        [
+            (CREATE, 2, 0o640, b"file".to_vec()),
+            (FILE_ATTR, 30, 0o640, attrs.to_vec())
+        ]
+    );
+}
+
+#[test]
+fn replay_restores_logged_time_even_when_the_boot_clock_is_later() {
+    let mut inode = super::super::JInodeVal::new(2, 30, 500, 0, 0, 0, 0o600);
+    let data = attributes(12, 19, 99, 100, 81);
+    restore_attributes(&mut inode, 0o640, &data[..24]);
+    let owner = (inode.owner, inode.group, inode.mode);
+    let times = (inode.mod_time, inode.change_time, inode.access_time);
+    assert_eq!(owner, (12, 19, 0o640));
+    assert_eq!(times, (99, 100, 500));
+    restore_attributes(&mut inode, 0o640, &data);
+    let atime = inode.access_time;
+    assert_eq!(atime, 81);
 }

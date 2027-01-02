@@ -1,21 +1,20 @@
 use core::{future::Future, task::Poll};
 
+use crate::vfs::{Inode, Metadata};
 use crate::{
-    error::{fserror_to_kerror, Errno, KResult},
-    fs::{file::FileObject, proc::PROC_FS, AT_FDCWD, MAXIMUM_FOLLOW, ROOT_INODE},
+    error::{Errno, KResult},
+    fs::{file::FileObject, proc::PROC_FS, AT_FDCWD, ROOT_INODE},
     process::event::Event,
     signal::{send_signal, SigAction, SigInfo, Signal, SignalActionFlags},
     sync::mutex::SpinLockNoInterrupt as Mutex,
     sys::PollEvents,
 };
 use alloc::{
-    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use rcore_fs::vfs::{FileType, INode, Metadata};
 use spin::RwLock;
 
 use event::EventBus;
@@ -282,7 +281,7 @@ impl Process {
     }
 
     /// The process has a base working directory and we can invoke this function to lookup a certain inode at a given
-    /// path. If the INode is found, we return a reference count to it.
+    /// path. If the Inode is found, we return a reference count to it.
     ///
     /// # Cases
     ///
@@ -294,7 +293,7 @@ impl Process {
         dirfd: u64,
         path: &str,
         follow_symlink: bool,
-    ) -> KResult<Arc<dyn INode>> {
+    ) -> KResult<Arc<dyn Inode>> {
         self.resolve_at(dirfd, path, follow_symlink, &self.creds)
             .map(|(inode, _)| inode)
     }
@@ -305,7 +304,7 @@ impl Process {
         path: &str,
         follow: bool,
         creds: &credentials::Credentials,
-    ) -> KResult<(Arc<dyn INode>, String)> {
+    ) -> KResult<(Arc<dyn Inode>, String)> {
         self.lookup_at(dirfd, path, follow, creds)
             .map(|(node, path, _)| (node, path))
     }
@@ -317,11 +316,11 @@ impl Process {
         dirfd: u64,
         path: &str,
         follow: bool,
-    ) -> KResult<(Arc<dyn INode>, String, Metadata)> {
+    ) -> KResult<(Arc<dyn Inode>, String, Metadata)> {
         let (node, path, meta) = self.lookup_at(dirfd, path, follow, &self.creds)?;
         let meta = match meta {
             Some(meta) => meta,
-            None => node.metadata().map_err(fserror_to_kerror)?,
+            None => node.metadata()?,
         };
         Ok((node, path, meta))
     }
@@ -332,7 +331,7 @@ impl Process {
         path: &str,
         follow: bool,
         creds: &credentials::Credentials,
-    ) -> KResult<(Arc<dyn INode>, String, Option<Metadata>)> {
+    ) -> KResult<(Arc<dyn Inode>, String, Option<Metadata>)> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -353,7 +352,7 @@ impl Process {
             FileObject::File(dir) if creds.mount_ns.is_some() => {
                 // Re-enter through the current root. A pre-pivot directory
                 // descriptor must not bypass a bind or read-only remount.
-                let old = dir.metadata().map_err(fserror_to_kerror)?;
+                let old = dir.metadata()?;
                 let (visible, base, _) = match walk(root(), "", &dir.path, true, creds) {
                     Err(Errno::ENOENT) => {
                         // bubblewrap retains its procfs descriptor while
@@ -368,7 +367,7 @@ impl Process {
                     }
                     result => result?,
                 };
-                let new = visible.metadata().map_err(fserror_to_kerror)?;
+                let new = visible.metadata()?;
                 if (old.dev, old.inode) != (new.dev, new.inode) {
                     return Err(Errno::ENOENT);
                 }
@@ -400,133 +399,29 @@ impl Process {
     }
 
     #[inline]
-    pub fn read_inode(&self, path: &str) -> KResult<Arc<dyn INode>> {
+    pub fn read_inode(&self, path: &str) -> KResult<Arc<dyn Inode>> {
         self.read_inode_at(AT_FDCWD as _, path, true)
     }
 }
 
-/// Check search permission before *each* component, including ".." and
-/// symlink targets. The returned path is absolute when starting at the root.
 fn walk(
-    mut node: Arc<dyn INode>,
+    node: Arc<dyn Inode>,
     base: &str,
     path: &str,
     follow: bool,
     creds: &credentials::Credentials,
-) -> KResult<(Arc<dyn INode>, String, Option<Metadata>)> {
+) -> KResult<(Arc<dyn Inode>, String, Option<Metadata>)> {
     let tree = creds.mount_ns.as_ref().map(|ns| ns.tree.read());
-    if let Some(t) = &tree {
-        node = t.point("/").ok_or(Errno::ENOENT)?;
-    }
-    let root = node.clone();
-    let mut ancestors = Vec::new();
-    let mut pending = Cow::Borrowed(path);
-    let mut remaining = MAXIMUM_FOLLOW;
-    let mut canonical = String::with_capacity((base.len() + path.len() + 1).min(4096));
-    canonical.push_str(base.trim_end_matches('/'));
-    loop {
-        if pending.len() + canonical.len() > 4096 {
-            return Err(Errno::ENAMETOOLONG);
-        }
-        let mut rest = pending.trim_start_matches('/');
-        let mut link = None;
-        let mut current_meta: Option<Metadata> = None;
-        while !rest.is_empty() {
-            let meta = match current_meta.take() {
-                Some(meta) => meta,
-                None => node.metadata().map_err(fserror_to_kerror)?,
-            };
-            if meta.type_ != FileType::Dir {
-                return Err(Errno::ENOTDIR);
-            }
-            creds.check(&meta, credentials::EXEC)?;
-            let (name, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            let mut next = if let Some(t) = &tree {
-                match name {
-                    "." => node.clone(),
-                    ".." => ancestors.pop().unwrap_or_else(|| root.clone()),
-                    _ => {
-                        let child = node.find(name).map_err(fserror_to_kerror)?;
-                        t.point(&alloc::format!("{canonical}/{name}"))
-                            .unwrap_or(child)
-                    }
-                }
-            } else {
-                node.find(name).map_err(fserror_to_kerror)?
-            };
-            if follow || !suffix.is_empty() {
-                current_meta = Some(next.metadata().map_err(fserror_to_kerror)?);
-            }
-            if current_meta
-                .as_ref()
-                .is_some_and(|m| m.type_ == FileType::SymLink)
-            {
-                remaining = remaining.checked_sub(1).ok_or(Errno::ELOOP)?;
-                crate::fs::proc::check_access(&*next, creds)?;
-                if let Some(target) = crate::fs::proc::namespace_target(&*next) {
-                    current_meta = Some(target.metadata().map_err(fserror_to_kerror)?);
-                    next = target;
-                }
-            }
-            if current_meta
-                .as_ref()
-                .is_some_and(|m| m.type_ == FileType::SymLink)
-            {
-                let mut buf = alloc::vec![0u8;4096];
-                let len = next.read_at(0, &mut buf).map_err(fserror_to_kerror)?;
-                if len == 0 {
-                    return Err(Errno::ENOENT);
-                }
-                let target = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EINVAL)?;
-                if target.starts_with('/') {
-                    node = if tree.is_some() {
-                        root.clone()
-                    } else {
-                        ROOT_INODE.clone()
-                    };
-                    ancestors.clear();
-                    canonical.clear();
-                }
-                link = Some(String::from(target) + suffix);
-                break;
-            }
-            match name {
-                "." => (),
-                ".." => canonical.truncate(canonical.rfind('/').unwrap_or(0)),
-                _ => {
-                    if tree.is_some() {
-                        ancestors.push(node.clone());
-                    }
-                    canonical.push('/');
-                    canonical.push_str(name);
-                }
-            }
-            node = next;
-            rest = suffix.trim_start_matches('/');
-        }
-        if let Some(target) = link {
-            pending = Cow::Owned(target);
-            continue;
-        }
-        if pending.ends_with('/') {
-            if current_meta.is_none() {
-                current_meta = Some(node.metadata().map_err(fserror_to_kerror)?);
-            }
-            if current_meta
-                .as_ref()
-                .is_some_and(|m| m.type_ != FileType::Dir)
-            {
-                return Err(Errno::ENOTDIR);
-            }
-        }
-        if canonical.is_empty() {
-            canonical.push('/');
-        }
-        if let Some(t) = &tree {
-            node = t.finish(&canonical, node);
-        }
-        return Ok((node, canonical, current_meta));
-    }
+    tree.as_deref()
+        .unwrap_or_else(|| crate::fs::boot_tree())
+        .walk(
+            node,
+            base,
+            path,
+            follow,
+            |meta| creds.check(meta, credentials::EXEC),
+            |link| crate::fs::proc::check_access(link, creds),
+        )
 }
 
 pub const INIT_PID: u64 = 1;

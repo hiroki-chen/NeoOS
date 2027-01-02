@@ -1,6 +1,6 @@
 //! Linux epoll interest lists. Keep only weak references: a watch must not
 //! prevent the last close of a pipe, socket or another epoll instance.
-use super::{devfs::tty::Pty, eventfd::EventFd, file::FileObject, pipe::PipeEnd};
+use super::file::{FileObject, OpenFile};
 use crate::{
     error::{Errno, KResult},
     process::{
@@ -16,10 +16,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, AtomicU16, Ordering},
-};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 pub type Description = Weak<dyn Send + Sync>;
 type Key = (u64, usize);
@@ -60,16 +57,12 @@ fn edge_source(file: &FileObject) -> Option<Weak<dyn EdgeSource>> {
             if let Some((tty, false)) = f.terminal() {
                 return Some(Arc::downgrade(tty) as Weak<dyn EdgeSource>);
             }
-            let inode: Arc<dyn Any + Send + Sync> = f.inode.clone();
-            let inode = match inode.downcast::<EventFd>() {
-                Ok(counter) => return Some(Arc::downgrade(&counter) as Weak<dyn EdgeSource>),
-                Err(inode) => inode,
-            };
-            let inode = match inode.downcast::<Pty>() {
-                Ok(master) => return Some(Arc::downgrade(&master) as Weak<dyn EdgeSource>),
-                Err(inode) => inode,
-            };
-            Some(Arc::downgrade(&inode.downcast::<PipeEnd>().ok()?) as Weak<dyn EdgeSource>)
+            match &f.io {
+                OpenFile::Event(event) => Some(Arc::downgrade(event) as Weak<dyn EdgeSource>),
+                OpenFile::Pty(pty) => Some(Arc::downgrade(pty) as Weak<dyn EdgeSource>),
+                OpenFile::Pipe(pipe) => Some(Arc::downgrade(pipe) as Weak<dyn EdgeSource>),
+                _ => None,
+            }
         }
         FileObject::Socket(s) => s.edge_source(),
         FileObject::Epoll(_) => None,
@@ -190,7 +183,7 @@ impl EpollInstance {
                 }
                 Some(Arc::downgrade(&e.set))
             }
-            FileObject::File(f) if !f.ty.is_stream() && f.terminal().is_none() => {
+            FileObject::File(f) if !f.io.is_stream() && f.terminal().is_none() => {
                 return Err(Errno::EPERM)
             }
             _ => None,

@@ -3,7 +3,7 @@
 //! ensures that the APFS catalog itself contains the committed data.
 use super::apfs::{AppleFileSystem, Device, JOURNAL_SIZE};
 use super::error::{Errno, KResult};
-use rcore_fs::vfs::{FileSystem, FileType, FsError, INode};
+use crate::vfs::{Change, Create, FileSystem, FileType, Inode, Patch};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -254,7 +254,7 @@ impl Device for Disk {
     }
 }
 
-fn contents(inode: &Arc<dyn INode>) -> Vec<u8> {
+fn contents(inode: &Arc<dyn Inode>) -> Vec<u8> {
     let mut bytes = vec![0; inode.metadata().unwrap().size];
     assert_eq!(inode.read_at(0, &mut bytes), Ok(bytes.len()));
     bytes
@@ -268,15 +268,12 @@ fn hard_link_to_symlink_survives_replay_and_checkpoint() {
     let disk = Disk::new();
     let root = disk.mount(true).root_inode();
     let source = root
-        .as_any_ref()
-        .downcast_ref::<AppleFileSystemInode>()
-        .unwrap()
-        .symlink("original", "missing", 1000, 100)
+        .create("original", Create::symlink("missing", 1000, 100))
         .unwrap();
     root.link("alias", &source).unwrap();
-    root.sync_all().unwrap();
+    root.sync().unwrap();
     let recovered = disk.mount(true);
-    let check = |root: Arc<dyn INode>| {
+    let check = |root: Arc<dyn Inode>| {
         let a = root.find("original").unwrap().metadata().unwrap();
         let alias = root.find("alias").unwrap();
         let b = alias.metadata().unwrap();
@@ -302,11 +299,15 @@ fn hard_link_to_symlink_survives_replay_and_checkpoint() {
 fn native_mount_and_reclaim() {
     let disk = Disk::new();
     let root = disk.mount(true).root_inode();
-    let dir = root.create("dir", FileType::Dir, 0o755).unwrap();
-    let file = dir.create("source", FileType::File, 0o640).unwrap();
+    let dir = root
+        .create("dir", Create::root(FileType::Dir, 0o755))
+        .unwrap();
+    let file = dir
+        .create("source", Create::root(FileType::File, 0o640))
+        .unwrap();
     file.write_at(BLOCK - 1, b"abc").unwrap();
     root.link("copy", &file).unwrap();
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(disk.header(0), (1024, 2));
     assert_eq!(disk.header(1), (1024, 2));
     let image = disk.mount(false);
@@ -315,29 +316,28 @@ fn native_mount_and_reclaim() {
     assert_eq!(&contents(&from_apfs)[BLOCK - 2..], b"\0abc");
     assert_eq!(from_apfs.metadata().unwrap().nlinks, 2);
     // Keep an old fd live while reusing its former journal sectors.
-    let other = root.create("other", FileType::File, 0o644).unwrap();
+    let other = root
+        .create("other", Create::root(FileType::File, 0o644))
+        .unwrap();
     other.write_at(0, &[77; BLOCK * 2]).unwrap();
     assert_eq!(&contents(&file)[BLOCK - 2..], b"\0abc");
     dir.unlink("source").unwrap();
     file.resize(BLOCK).unwrap();
-    file.sync_all().unwrap();
-    root.fs().sync().unwrap();
+    file.sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(disk.header(0), (1024, 3));
     assert_eq!(disk.state.lock().unwrap().publications, 2);
     let root = disk.mount(true).root_inode();
     let copy = root.find("copy").unwrap();
     assert_eq!(copy.metadata().unwrap().nlinks, 1);
     assert_eq!(contents(&copy)[BLOCK - 1], b'a');
-    assert!(matches!(
-        root.lookup("dir/source"),
-        Err(FsError::EntryNotFound)
-    ));
+    assert!(matches!(root.lookup("dir/source"), Err(Errno::ENOENT)));
     assert_eq!(contents(&root.find("other").unwrap()), vec![77; BLOCK * 2]);
     copy.write_at(0, b"updated").unwrap();
-    copy.sync_data().unwrap();
+    copy.sync().unwrap();
     let root = disk.mount(true).root_inode();
     assert_eq!(&contents(&root.find("copy").unwrap())[..7], b"updated");
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(disk.header(0), (1024, 4));
 }
 
@@ -352,14 +352,17 @@ fn crash_at_checkpoint_publication() {
         let disk = Disk::new();
         {
             let root = disk.mount(true).root_inode();
-            let file = root.create("first", FileType::File, 0o600).unwrap();
+            let file = root
+                .create("first", Create::root(FileType::File, 0o600))
+                .unwrap();
             file.write_at(0, b"before").unwrap();
-            root.fs().sync().unwrap();
+            root.fs().unwrap().sync().unwrap();
             file.write_at(0, b"after!").unwrap();
-            root.create("second", FileType::Dir, 0o755).unwrap();
+            root.create("second", Create::root(FileType::Dir, 0o755))
+                .unwrap();
             disk.state.lock().unwrap().fault = fault;
-            assert_eq!(root.fs().sync(), Err(FsError::DeviceError));
-            assert_eq!(file.write_at(0, b"later"), Err(FsError::DeviceError));
+            assert_eq!(root.fs().unwrap().sync(), Err(Errno::EIO));
+            assert_eq!(file.write_at(0, b"later"), Err(Errno::EIO));
         }
         disk.state.lock().unwrap().fault = Fault::None;
         let native = disk.mount(false).root_inode();
@@ -372,8 +375,9 @@ fn crash_at_checkpoint_publication() {
         let root = disk.mount(true).root_inode();
         assert!(root.find("second").is_ok());
         assert_eq!(contents(&root.find("first").unwrap()), b"after!");
-        root.create("third", FileType::Dir, 0o755).unwrap();
-        root.fs().sync().unwrap();
+        root.create("third", Create::root(FileType::Dir, 0o755))
+            .unwrap();
+        root.fs().unwrap().sync().unwrap();
         assert!(disk.mount(false).root_inode().find("third").is_ok());
     }
 }
@@ -392,12 +396,9 @@ fn oversized_catalog_replays_after_interrupted_publication_and_releases_space() 
     let target = "x".repeat(3200);
     {
         let root = fs.root_inode();
-        let dir = root
-            .as_any_ref()
-            .downcast_ref::<AppleFileSystemInode>()
-            .unwrap();
+        let dir = &root;
         for i in 0..7020 {
-            dir.symlink(&format!("link{i}"), &target, 1000, 100)
+            dir.create(&format!("link{i}"), Create::symlink(&target, 1000, 100))
                 .unwrap();
         }
         // Until publication the redo log holds the inline targets. The
@@ -418,7 +419,7 @@ fn oversized_catalog_replays_after_interrupted_publication_and_releases_space() 
         target.as_bytes()
     );
     fs.root_inode()
-        .create("new", FileType::File, 0o600)
+        .create("new", Create::root(FileType::File, 0o600))
         .unwrap()
         .write_at(0, b"data")
         .unwrap();
@@ -432,7 +433,7 @@ fn oversized_catalog_replays_after_interrupted_publication_and_releases_space() 
         state.checkpoint_sizes.clear();
         state.fault = Fault::TearDescriptor;
     }
-    assert_eq!(fs.sync(), Err(FsError::DeviceError));
+    assert_eq!(fs.sync(), Err(Errno::EIO));
     assert_eq!(fs.journal_info().unwrap().bavail, 0);
     {
         let mut state = disk.state.lock().unwrap();
@@ -453,7 +454,7 @@ fn oversized_catalog_replays_after_interrupted_publication_and_releases_space() 
     assert_eq!(replayed.info().bavail, remaining - 1);
     let root = replayed.root_inode();
     assert_eq!(contents(&root.find("new").unwrap()), b"data");
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(replayed.journal_info().unwrap().bavail, log_capacity);
     assert_eq!(disk.header(0), (1024, 3));
     assert_eq!(disk.header(1), (1024, 3));
@@ -470,7 +471,7 @@ fn oversized_catalog_replays_after_interrupted_publication_and_releases_space() 
     for i in 6000..7020 {
         root.unlink(&format!("link{i}")).unwrap();
     }
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(replayed.journal_info().unwrap().bavail, log_capacity);
     assert_eq!(replayed.info().bavail, capacity - 1);
     let fs = disk.mount(false);
@@ -484,27 +485,43 @@ fn oversized_catalog_replays_after_interrupted_publication_and_releases_space() 
 fn bulk_unlink_from_directory_snapshot_survives_replay_and_checkpoint() {
     let disk = Disk::new();
     let root = disk.mount(true).root_inode();
-    let dir = root.create("batch", FileType::Dir, 0o755).unwrap();
-    let other = root.create("other", FileType::Dir, 0o755).unwrap();
+    let dir = root
+        .create("batch", Create::root(FileType::Dir, 0o755))
+        .unwrap();
+    let other = root
+        .create("other", Create::root(FileType::Dir, 0o755))
+        .unwrap();
     // Make directory order differ from inode order.
     for i in 0..512 {
         let name = format!("file{:03}", (i * 37) % 512);
-        let file = dir.create(&name, FileType::File, 0o644).unwrap();
+        let file = dir
+            .create(&name, Create::root(FileType::File, 0o644))
+            .unwrap();
         file.write_at(0, name.as_bytes()).unwrap();
     }
     other.link("keep", &dir.find("file123").unwrap()).unwrap();
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
 
     let root = disk.mount(true).root_inode();
     let dir = root.find("batch").unwrap();
     let entries = dir.list().unwrap();
     assert_eq!(entries.len(), 514);
-    assert_eq!(entries[0].1, ".");
-    assert_eq!(entries[1].1, "..");
-    for (i, (ino, name)) in entries.into_iter().skip(2).enumerate() {
+    assert_eq!(entries[0].name, ".");
+    assert_eq!(entries[1].name, "..");
+    for (i, entry) in entries.into_iter().skip(2).enumerate() {
+        assert_eq!(entry.kind, FileType::File);
+        let (ino, name) = (entry.inode, entry.name);
         assert_eq!(name, format!("file{i:03}"));
         if i == 123 {
-            assert_eq!(dir.get_entry(ino).unwrap(), name);
+            assert_eq!(
+                dir.list()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry.inode == ino)
+                    .unwrap()
+                    .name,
+                name
+            );
             assert_eq!(
                 ino,
                 root.lookup("other/keep").unwrap().metadata().unwrap().inode
@@ -514,16 +531,16 @@ fn bulk_unlink_from_directory_snapshot_survives_replay_and_checkpoint() {
     }
     assert_eq!(dir.list().unwrap().len(), 2);
     root.unlink("batch").unwrap();
-    root.sync_all().unwrap();
+    root.sync().unwrap();
 
     for replay in [true, false] {
         let root = disk.mount(replay).root_inode();
-        assert!(matches!(root.find("batch"), Err(FsError::EntryNotFound)));
+        assert!(matches!(root.find("batch"), Err(Errno::ENOENT)));
         let keep = root.lookup("other/keep").unwrap();
         assert_eq!(contents(&keep), b"file123");
         assert_eq!(keep.metadata().unwrap().nlinks, 1);
         if replay {
-            root.fs().sync().unwrap();
+            root.fs().unwrap().sync().unwrap();
         }
     }
 }
@@ -533,28 +550,35 @@ fn bulk_unlink_from_directory_snapshot_survives_replay_and_checkpoint() {
 fn repeated_lookup_observes_directory_moves_and_name_reuse() {
     let disk = Disk::new();
     let root = disk.mount(true).root_inode();
-    let dir = root.create("source", FileType::Dir, 0o755).unwrap();
-    root.create("target", FileType::Dir, 0o755).unwrap();
-    let file = dir.create("item", FileType::File, 0o600).unwrap();
+    let dir = root
+        .create("source", Create::root(FileType::Dir, 0o755))
+        .unwrap();
+    root.create("target", Create::root(FileType::Dir, 0o755))
+        .unwrap();
+    let file = dir
+        .create("item", Create::root(FileType::File, 0o600))
+        .unwrap();
     file.write_at(0, b"first").unwrap();
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
 
     // First lookup after remount initializes the in-memory data and links.
     let root = disk.mount(false).root_inode();
     let dir = root.find("source").unwrap();
     let old = dir.find("item").unwrap();
     assert_eq!(contents(&old), b"first");
-    let ino = |node: &Arc<dyn INode>| node.metadata().unwrap().inode;
+    let ino = |node: &Arc<dyn Inode>| node.metadata().unwrap().inode;
     assert_eq!(ino(&dir.find("..").unwrap()), ino(&root));
     let target = root.find("target").unwrap();
-    root.move_("source", &target, "moved").unwrap();
-    assert!(matches!(root.find("source"), Err(FsError::EntryNotFound)));
+    root.rename("source", &target, "moved").unwrap();
+    assert!(matches!(root.find("source"), Err(Errno::ENOENT)));
     let moved = target.find("moved").unwrap();
     assert_eq!(ino(&moved.find(".").unwrap()), ino(&dir));
     assert_eq!(ino(&moved.find("..").unwrap()), ino(&target));
     assert_eq!(ino(&moved.find("item").unwrap()), ino(&old));
     moved.unlink("item").unwrap();
-    let new = moved.create("item", FileType::File, 0o644).unwrap();
+    let new = moved
+        .create("item", Create::root(FileType::File, 0o644))
+        .unwrap();
     new.write_at(0, b"second").unwrap();
     assert_eq!(contents(&dir.find("item").unwrap()), b"second");
     assert_eq!(contents(&old), b"first");
@@ -565,32 +589,36 @@ fn repeated_lookup_observes_directory_moves_and_name_reuse() {
 fn unlinked_handles_only_pin_their_own_blocks_until_close() {
     let disk = Disk::new();
     let root = disk.mount(true).root_inode();
-    let dir = root.create("removed", FileType::Dir, 0o755).unwrap();
-    let fd = dir.create("tmp", FileType::File, 0o600).unwrap();
+    let dir = root
+        .create("removed", Create::root(FileType::Dir, 0o755))
+        .unwrap();
+    let fd = dir
+        .create("tmp", Create::root(FileType::File, 0o600))
+        .unwrap();
     fd.write_at(0, b"before").unwrap();
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     fd.write_at(2, b"ZZ").unwrap();
     dir.unlink("tmp").unwrap();
     root.unlink("removed").unwrap();
     assert!(matches!(
-        dir.create("late", FileType::File, 0o600),
-        Err(FsError::EntryNotFound)
+        dir.create("late", Create::root(FileType::File, 0o600)),
+        Err(Errno::ENOENT)
     ));
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(disk.state.lock().unwrap().publications, 2);
     assert_eq!(disk.header(0), (1024, 3));
     assert!(disk.mount(false).root_inode().find("removed").is_err());
     assert_eq!(contents(&fd), b"beZZre");
     assert!(matches!(
         disk.mount(true).root_inode().find("removed"),
-        Err(FsError::EntryNotFound)
+        Err(Errno::ENOENT)
     ));
     drop(fd);
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(disk.header(0), (1024, 3));
     assert!(matches!(
         disk.mount(false).root_inode().find("removed"),
-        Err(FsError::EntryNotFound)
+        Err(Errno::ENOENT)
     ));
 }
 
@@ -599,16 +627,18 @@ fn unlinked_handles_only_pin_their_own_blocks_until_close() {
 fn oversize_live_set_keeps_the_log_and_retries_after_shrink() {
     let disk = Disk::new();
     let root = disk.mount(true).root_inode();
-    let file = root.create("sparse", FileType::File, 0o600).unwrap();
+    let file = root
+        .create("sparse", Create::root(FileType::File, 0o600))
+        .unwrap();
     file.write_at(0, b"head").unwrap();
     file.resize(disk.end).unwrap();
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(disk.state.lock().unwrap().publications, 0);
     let root = disk.mount(true).root_inode();
     let file = root.find("sparse").unwrap();
     assert_eq!(file.metadata().unwrap().size, disk.end);
     file.resize(4).unwrap();
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(disk.header(1), (1024, 2));
     let root = disk.mount(false).root_inode();
     assert_eq!(contents(&root.find("sparse").unwrap()), b"head");
@@ -626,21 +656,21 @@ fn concurrent_writes_and_sync_survive_remount() {
             let barrier = &barrier;
             threads.spawn(move || {
                 let file = root
-                    .create(&format!("file{i}"), FileType::File, 0o600)
+                    .create(&format!("file{i}"), Create::root(FileType::File, 0o600))
                     .unwrap();
                 barrier.wait();
                 for step in 0..8 {
                     file.write_at(step, &[i + step as u8]).unwrap();
                     if step % 2 == 0 {
-                        file.sync_data().unwrap();
+                        file.sync().unwrap();
                     }
                 }
-                file.sync_all().unwrap();
+                file.sync().unwrap();
             });
         }
     });
     let root = disk.mount(true).root_inode();
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     let root = disk.mount(false).root_inode();
     for i in 0..4 {
         let file = root.find(&format!("file{i}")).unwrap();
@@ -659,12 +689,14 @@ fn space_accounts_for_pending_writes_and_the_data_pool() {
     assert!(before.bavail > 0 && before.bavail < before.bfree);
     assert!(before.bfree < before.blocks);
     assert_eq!(before.bavail * BLOCK, disk.end - disk.data_start);
-    let file = root.create("data", FileType::File, 0o600).unwrap();
+    let file = root
+        .create("data", Create::root(FileType::File, 0o600))
+        .unwrap();
     file.write_at(BLOCK, b"x").unwrap();
     root.link("alias", &file).unwrap();
     assert_eq!(fs.info().bavail, before.bavail - 2);
     assert_eq!(fs.info().bfree, before.bfree - 2);
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     let committed = fs.info();
     let remount = disk.mount(true);
     assert_eq!(remount.info().bavail, committed.bavail);
@@ -689,7 +721,9 @@ fn statfs_tracks_cold_rename_replay_and_post_snapshot_growth() {
     let root = fs.root_inode();
     let capacity = fs.info().bavail;
     for (name, blocks) in [("src", 2), ("dst", 3)] {
-        let f = root.create(name, FileType::File, 0o600).unwrap();
+        let f = root
+            .create(name, Create::root(FileType::File, 0o600))
+            .unwrap();
         f.write_at((blocks - 1) * BLOCK, b"x").unwrap();
     }
     fs.sync().unwrap();
@@ -697,16 +731,13 @@ fn statfs_tracks_cold_rename_replay_and_post_snapshot_growth() {
     let root = fs.root_inode();
     assert_eq!(fs.info().bavail, capacity - 5);
     // The replaced inode has no FileData on this mount.
-    root.move_("src", &root, "dst").unwrap();
+    root.rename("src", &root, "dst").unwrap();
     assert_eq!(fs.info().bavail, capacity - 2);
     let f = root.find("dst").unwrap();
     root.link("alias", &f).unwrap();
     root.unlink("dst").unwrap();
     assert_eq!(fs.info().bavail, capacity - 2);
-    let node = f
-        .as_any_ref()
-        .downcast_ref::<AppleFileSystemInode>()
-        .unwrap();
+    let node = f.downcast_ref::<AppleFileSystemInode>().unwrap();
     node.write_direct_at(3 * BLOCK, b"end").unwrap();
     assert_eq!(fs.info().bavail, capacity - 4);
     let fs = disk.mount(true);
@@ -731,30 +762,38 @@ fn symlink_survives_replay_native_checkpoint_rename_and_unlink() {
     let long = "l".repeat(MAX_SYMLINK_TARGET);
     {
         let root = disk.mount(true).root_inode();
-        let dir = root
-            .as_any_ref()
-            .downcast_ref::<AppleFileSystemInode>()
-            .unwrap();
-        assert!(dir.symlink("bad", "", 0, 0).is_err());
+        let dir = &root;
+        assert!(dir.create("bad", Create::symlink("", 0, 0)).is_err());
         assert!(dir
-            .symlink("bad", &"l".repeat(MAX_SYMLINK_TARGET + 1), 0, 0)
+            .create(
+                "bad",
+                Create::symlink(&"l".repeat(MAX_SYMLINK_TARGET + 1), 0, 0)
+            )
             .is_err());
         assert!(root.find("bad").is_err());
-        let link = dir.symlink("sym", "../target", 1000, 100).unwrap();
+        let link = dir
+            .create("sym", Create::symlink("../target", 1000, 100))
+            .unwrap();
         assert!(matches!(
-            dir.symlink("sym", "other", 0, 0),
-            Err(FsError::EntryExist)
+            dir.create("sym", Create::symlink("other", 0, 0)),
+            Err(Errno::EEXIST)
         ));
         assert!(link.write_at(0, b"replacement").is_err());
         assert!(link.resize(0).is_err());
-        let mut meta = link.metadata().unwrap();
+        let meta = link.metadata().unwrap();
         assert_eq!((meta.uid, meta.gid), (1000, 100));
-        meta.gid = 101;
-        link.set_metadata(&meta).unwrap();
-        dir.symlink("long", &long, 1000, 100).unwrap();
-        link.sync_all().unwrap();
+        link.update(Change::Checked(&|_| {
+            Ok(Patch {
+                gid: Some(101),
+                ..Patch::default()
+            })
+        }))
+        .unwrap();
+        dir.create("long", Create::symlink(&long, 1000, 100))
+            .unwrap();
+        link.sync().unwrap();
     }
-    let check = |root: &Arc<dyn INode>, name: &str| {
+    let check = |root: &Arc<dyn Inode>, name: &str| {
         let link = root.find(name).unwrap();
         let m = link.metadata().unwrap();
         assert_eq!(m.type_, FileType::SymLink);
@@ -768,20 +807,20 @@ fn symlink_survives_replay_native_checkpoint_rename_and_unlink() {
     };
     let root = disk.mount(true).root_inode();
     check(&root, "sym");
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert_eq!(disk.header(0), (1024, 2));
     check(&disk.mount(false).root_inode(), "sym");
     let root = disk.mount(true).root_inode();
-    root.move_("sym", &root, "moved").unwrap();
-    root.fs().sync().unwrap();
+    root.rename("sym", &root, "moved").unwrap();
+    root.fs().unwrap().sync().unwrap();
     check(&disk.mount(false).root_inode(), "moved");
     let root = disk.mount(true).root_inode();
     root.unlink("long").unwrap();
     root.unlink("moved").unwrap();
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     let root = disk.mount(false).root_inode();
     for name in ["sym", "moved", "long"] {
-        assert!(matches!(root.find(name), Err(FsError::EntryNotFound)));
+        assert!(matches!(root.find(name), Err(Errno::ENOENT)));
     }
 }
 
@@ -791,16 +830,22 @@ fn fifo_survives_journal_replay_and_native_checkpoint() {
     let disk = Disk::new();
     {
         let root = disk.mount(true).root_inode();
-        let fifo = root.create("jobs", FileType::NamedPipe, 0o600).unwrap();
-        let mut meta = fifo.metadata().unwrap();
-        meta.uid = 1000;
-        meta.gid = 100;
-        meta.mode = 0o620;
-        fifo.set_metadata(&meta).unwrap();
-        fifo.sync_all().unwrap();
+        let fifo = root
+            .create("jobs", Create::root(FileType::NamedPipe, 0o600))
+            .unwrap();
+        fifo.update(Change::Checked(&|_| {
+            Ok(Patch {
+                uid: Some(1000),
+                gid: Some(100),
+                mode: Some(0o620),
+                ..Patch::default()
+            })
+        }))
+        .unwrap();
+        fifo.sync().unwrap();
         assert!(fifo.write_at(0, b"not file data").is_err());
     }
-    let check = |root: &Arc<dyn INode>| {
+    let check = |root: &Arc<dyn Inode>| {
         let meta = root.find("jobs").unwrap().metadata().unwrap();
         assert_eq!(meta.type_, FileType::NamedPipe);
         assert_eq!((meta.uid, meta.gid, meta.mode & 0o777), (1000, 100, 0o620));
@@ -808,14 +853,14 @@ fn fifo_survives_journal_replay_and_native_checkpoint() {
     };
     let root = disk.mount(true).root_inode();
     check(&root);
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     check(&disk.mount(false).root_inode());
     let root = disk.mount(true).root_inode();
     root.unlink("jobs").unwrap();
-    root.fs().sync().unwrap();
+    root.fs().unwrap().sync().unwrap();
     assert!(matches!(
         disk.mount(false).root_inode().find("jobs"),
-        Err(FsError::EntryNotFound)
+        Err(Errno::ENOENT)
     ));
 }
 
@@ -825,7 +870,9 @@ fn delayed_commit_visibility_barriers_and_checkpoint_batches() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let file = root.create("batch", FileType::File, 0o600).unwrap();
+    let file = root
+        .create("batch", Create::root(FileType::File, 0o600))
+        .unwrap();
     let mut expected = Vec::new();
     for i in 0..32 {
         let payload = vec![i; BLOCK];
@@ -838,10 +885,10 @@ fn delayed_commit_visibility_barriers_and_checkpoint_batches() {
     assert_eq!(disk.state.lock().unwrap().journal_writes, 0);
     assert!(matches!(
         disk.mount(true).root_inode().find("batch"),
-        Err(FsError::EntryNotFound)
+        Err(Errno::ENOENT)
     ));
-    file.sync_data().unwrap();
-    file.sync_all().unwrap();
+    file.sync().unwrap();
+    file.sync().unwrap();
     {
         let state = disk.state.lock().unwrap();
         assert_eq!(
@@ -886,13 +933,16 @@ fn streamed_checkpoint_reuses_only_unchanged_published_data() {
     let disk = Disk::with_transfer_size(LIMIT);
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let file = root.create("payload", FileType::File, 0o600).unwrap();
+    let file = root
+        .create("payload", Create::root(FileType::File, 0o600))
+        .unwrap();
     let mut expected: Vec<u8> = (0..2 * LIMIT + 33).map(|i| (i % 251) as u8).collect();
     for (i, chunk) in expected.chunks(LIMIT).enumerate() {
         assert_eq!(file.write_at(i * LIMIT, chunk), Ok(chunk.len()));
     }
     fs.sync().unwrap();
-    root.create("first", FileType::Dir, 0o755).unwrap();
+    root.create("first", Create::root(FileType::Dir, 0o755))
+        .unwrap();
     fs.sync().unwrap();
     {
         let mut state = disk.state.lock().unwrap();
@@ -901,7 +951,8 @@ fn streamed_checkpoint_reuses_only_unchanged_published_data() {
         state.checkpoint_reads.clear();
         state.checkpoint_sizes.clear();
     }
-    root.create("second", FileType::Dir, 0o755).unwrap();
+    root.create("second", Create::root(FileType::Dir, 0o755))
+        .unwrap();
     fs.sync().unwrap();
     {
         let state = disk.state.lock().unwrap();
@@ -920,7 +971,8 @@ fn streamed_checkpoint_reuses_only_unchanged_published_data() {
     expected[LIMIT - 1..LIMIT + 8].copy_from_slice(b"different");
     fs.sync().unwrap();
     check_native(&expected);
-    root.create("third", FileType::Dir, 0o755).unwrap();
+    root.create("third", Create::root(FileType::Dir, 0o755))
+        .unwrap();
     fs.sync().unwrap();
     check_native(&expected);
     // Regrowth must not expose the discarded suffix of a retained block.
@@ -933,7 +985,8 @@ fn streamed_checkpoint_reuses_only_unchanged_published_data() {
     // The published extent map must also be reusable after a remount.
     let remounted = disk.mount(true);
     let root = remounted.root_inode();
-    root.create("fourth", FileType::Dir, 0o755).unwrap();
+    root.create("fourth", Create::root(FileType::Dir, 0o755))
+        .unwrap();
     remounted.sync().unwrap();
     check_native(&expected);
     root.find("payload").unwrap().write_at(5, b"edit").unwrap();
@@ -949,19 +1002,24 @@ fn failed_staging_preserves_all_published_extents() {
         let disk = Disk::new();
         let fs = disk.mount(true);
         let root = fs.root_inode();
-        let a = root.create("a", FileType::File, 0o600).unwrap();
-        let b = root.create("b", FileType::File, 0o600).unwrap();
+        let a = root
+            .create("a", Create::root(FileType::File, 0o600))
+            .unwrap();
+        let b = root
+            .create("b", Create::root(FileType::File, 0o600))
+            .unwrap();
         a.write_at(0, &[11; BLOCK]).unwrap();
         b.write_at(0, &[22; BLOCK * 2]).unwrap();
         fs.sync().unwrap();
-        root.create("second", FileType::Dir, 0o755).unwrap();
+        root.create("second", Create::root(FileType::Dir, 0o755))
+            .unwrap();
         fs.sync().unwrap();
         // Growing a must leave the published copies of both files intact.
         // Fail during staging after the redo log is already durable.
         a.write_at(BLOCK, &[33; BLOCK]).unwrap();
-        a.sync_data().unwrap();
+        a.sync().unwrap();
         disk.state.lock().unwrap().fault = fault;
-        assert_eq!(fs.sync(), Err(FsError::DeviceError));
+        assert_eq!(fs.sync(), Err(Errno::EIO));
         disk.state.lock().unwrap().fault = Fault::None;
         assert_eq!(disk.state.lock().unwrap().publications, 2);
         let replay = disk.mount(true).root_inode();
@@ -983,16 +1041,16 @@ fn failed_writeback_is_reported_and_pending_data_is_still_readable() {
     let fs = disk.mount(true);
     let file = fs
         .root_inode()
-        .create("file", FileType::File, 0o600)
+        .create("file", Create::root(FileType::File, 0o600))
         .unwrap();
     file.write_at(0, b"old").unwrap();
-    file.sync_all().unwrap();
+    file.sync().unwrap();
     file.write_at(0, b"new").unwrap();
     disk.state.lock().unwrap().fault = Fault::NextFlush;
     assert!(fs.try_writeback());
-    assert_eq!(file.sync_data(), Err(FsError::DeviceError));
-    assert_eq!(file.write_at(3, b"!"), Err(FsError::DeviceError));
-    assert_eq!(fs.sync(), Err(FsError::DeviceError));
+    assert_eq!(file.sync(), Err(Errno::EIO));
+    assert_eq!(file.write_at(3, b"!"), Err(Errno::EIO));
+    assert_eq!(fs.sync(), Err(Errno::EIO));
     assert_eq!(contents(&file), b"new");
     assert_eq!(
         contents(&disk.mount(true).root_inode().find("file").unwrap()),
@@ -1004,33 +1062,46 @@ fn failed_writeback_is_reported_and_pending_data_is_still_readable() {
 #[ignore = "requires a fresh 128 or 400 MiB Linux mkapfs image named untitled"]
 fn timestamps_survive_replay_and_reads_do_not_dirty_the_volume() {
     use super::apfs::AppleFileSystemInode;
-    use rcore_fs::vfs::Timespec;
+    use crate::vfs::Timestamp;
     use std::time::Duration;
 
     let disk = Disk::new();
     let fs = disk.mount(true);
     let file = fs
         .root_inode()
-        .create("header.h", FileType::File, 0o600)
+        .create("header.h", Create::root(FileType::File, 0o600))
         .unwrap();
     let mut meta = file.metadata().unwrap();
-    meta.mtime = Timespec {
+    meta.mtime = Timestamp {
         sec: -1,
         nsec: 999_000_001,
     };
-    meta.ctime = Timespec {
-        sec: 200,
+    meta.ctime = Timestamp {
+        sec: meta.ctime.sec + 200,
         nsec: 543,
     };
-    file.set_metadata(&meta).unwrap();
-    file.sync_all().unwrap();
-    meta.atime = Timespec {
+    file.update(Change::Checked(&|_| {
+        Ok(Patch {
+            mtime: Some(meta.mtime),
+            ctime: Some(meta.ctime),
+            ..Patch::default()
+        })
+    }))
+    .unwrap();
+    file.sync().unwrap();
+    meta.atime = Timestamp {
         sec: 100,
         nsec: 123,
     };
-    file.set_metadata(&meta).unwrap();
-    file.sync_data().unwrap();
-    let check = |node: Arc<dyn INode>| {
+    file.update(Change::Checked(&|_| {
+        Ok(Patch {
+            atime: Some(meta.atime),
+            ..Patch::default()
+        })
+    }))
+    .unwrap();
+    file.sync().unwrap();
+    let check = |node: Arc<dyn Inode>| {
         let disk = node.metadata().unwrap();
         assert_eq!(
             (disk.atime, disk.mtime, disk.ctime),
@@ -1041,10 +1112,7 @@ fn timestamps_survive_replay_and_reads_do_not_dirty_the_volume() {
     fs.sync().unwrap();
     check(disk.mount(false).root_inode().find("header.h").unwrap());
     let before = disk.state.lock().unwrap().journal_writes;
-    let node = file
-        .as_any_ref()
-        .downcast_ref::<AppleFileSystemInode>()
-        .unwrap();
+    let node = file.downcast_ref::<AppleFileSystemInode>().unwrap();
     for sec in 100..1100 {
         assert!(!node.access_due(Duration::from_secs(sec)));
         node.access_at(Duration::from_secs(sec));
@@ -1054,11 +1122,18 @@ fn timestamps_survive_replay_and_reads_do_not_dirty_the_volume() {
     node.access_at(Duration::from_secs(86_501));
     assert!(!node.access_due(Duration::from_secs(86_502)));
     assert_eq!(file.metadata().unwrap().atime.sec, 86_501);
-    file.sync_all().unwrap();
+    file.sync().unwrap();
     fs.sync().unwrap();
     assert_eq!(disk.state.lock().unwrap().journal_writes, before);
     meta.mtime.sec = 300;
-    file.set_metadata(&meta).unwrap();
+    file.update(Change::Checked(&|_| {
+        Ok(Patch {
+            atime: Some(meta.atime),
+            mtime: Some(meta.mtime),
+            ..Patch::default()
+        })
+    }))
+    .unwrap();
     assert!(node.access_due(Duration::from_secs(400)));
     node.access_at(Duration::from_secs(400));
     assert_eq!(file.metadata().unwrap().atime.sec, 400);
@@ -1071,7 +1146,7 @@ fn buffered_pages_coalesce_across_the_log_batch_boundary() {
     let fs = disk.mount(true);
     let file = fs
         .root_inode()
-        .create("limit", FileType::File, 0o600)
+        .create("limit", Create::root(FileType::File, 0o600))
         .unwrap();
     let persisted = || contents(&disk.mount(true).root_inode().find("limit").unwrap());
     // One MiB of adjacent pages fits in the cache. No addresses are
@@ -1083,7 +1158,7 @@ fn buffered_pages_coalesce_across_the_log_batch_boundary() {
     assert!(contents(&file) == vec![0x55; MIB]);
     assert!(matches!(
         disk.mount(true).root_inode().find("limit"),
-        Err(FsError::EntryNotFound)
+        Err(Errno::ENOENT)
     ));
     assert_eq!(disk.state.lock().unwrap().journal_writes, 0);
     assert_eq!(disk.state.lock().unwrap().flushes, 0);
@@ -1099,7 +1174,7 @@ fn buffered_pages_coalesce_across_the_log_batch_boundary() {
     file.write_at(BLOCK, b"ok").unwrap();
     assert_eq!(file.read_at(BLOCK - 2, &mut bytes).unwrap(), 6);
     assert_eq!(bytes, [0xaa, 0xaa, b'o', b'k', 0xaa, 0xaa]);
-    file.sync_all().unwrap();
+    file.sync().unwrap();
     assert_eq!(persisted(), contents(&file));
     assert_eq!(disk.state.lock().unwrap().journal_writes, 6);
 }
@@ -1112,12 +1187,9 @@ fn direct_io_preserves_buffered_changes_and_spans_dma_boundaries() {
     let fs = disk.mount(true);
     let file = fs
         .root_inode()
-        .create("direct", FileType::File, 0o600)
+        .create("direct", Create::root(FileType::File, 0o600))
         .unwrap();
-    let node = file
-        .as_any_ref()
-        .downcast_ref::<AppleFileSystemInode>()
-        .unwrap();
+    let node = file.downcast_ref::<AppleFileSystemInode>().unwrap();
     file.write_at(0, b"abc").unwrap();
     let mut prefix = [0; 3];
     assert_eq!(node.read_direct_at(0, &mut prefix).unwrap(), 3);
@@ -1143,9 +1215,9 @@ fn direct_io_preserves_buffered_changes_and_spans_dma_boundaries() {
         expected
     );
     disk.state.lock().unwrap().fault = Fault::NextFlush;
-    assert_eq!(node.write_direct_at(0, &input), Err(FsError::DeviceError));
+    assert_eq!(node.write_direct_at(0, &input), Err(Errno::EIO));
     assert_eq!(contents(&file), expected);
-    assert_eq!(file.sync_all(), Err(FsError::DeviceError));
+    assert_eq!(file.sync(), Err(Errno::EIO));
 }
 
 #[path = "transactions.rs"]
@@ -1159,7 +1231,9 @@ fn unicode_directory_keys_survive_native_remount_and_defer_conflicts() {
     let root = fs.root_inode();
     let names = ["oﬃce", "Σίσυφος", "Straße", "目录", "Cafe\u{301}", "Աﬓ"];
     for name in names {
-        let file = root.create(name, FileType::File, 0o600).unwrap();
+        let file = root
+            .create(name, Create::root(FileType::File, 0o600))
+            .unwrap();
         assert_eq!(file.write_at(0, name.as_bytes()), Ok(name.len()));
     }
     fs.sync().unwrap();
@@ -1170,7 +1244,8 @@ fn unicode_directory_keys_survive_native_remount_and_defer_conflicts() {
 
     // Both mkapfs profiles normalize to NFD and require Unicode 9.
     for name in ["Café", "\u{1fae0}"] {
-        root.create(name, FileType::File, 0o600).unwrap();
+        root.create(name, Create::root(FileType::File, 0o600))
+            .unwrap();
         fs.sync().unwrap();
         assert!(disk.mount(false).root_inode().find(name).is_err());
         let replayed = disk.mount(true).root_inode();
@@ -1184,7 +1259,8 @@ fn unicode_directory_keys_survive_native_remount_and_defer_conflicts() {
     }
 
     // Full case folding also expands ligatures. NFD alone keeps them distinct.
-    root.create("office", FileType::File, 0o600).unwrap();
+    root.create("office", Create::root(FileType::File, 0o600))
+        .unwrap();
     fs.sync().unwrap();
     let native = disk.mount(false).root_inode();
     assert_eq!(contents(&native.find("oﬃce").unwrap()), "oﬃce".as_bytes());
@@ -1198,24 +1274,26 @@ fn case_conflict_replays_after_torn_checkpoint_and_reclaims_the_log() {
     let fs = disk.mount(true);
     let capacity = fs.journal_info().unwrap().blocks;
     let root = fs.root_inode();
-    let dir = root.create("Docs", FileType::Dir, 0o755).unwrap();
+    let dir = root
+        .create("Docs", Create::root(FileType::Dir, 0o755))
+        .unwrap();
     let upper = "fn.Q6_P_equals_P.html";
     let lower = "fn.Q6_p_equals_p.html";
-    dir.create(upper, FileType::File, 0o600)
+    dir.create(upper, Create::root(FileType::File, 0o600))
         .unwrap()
         .write_at(0, b"upper")
         .unwrap();
-    dir.create("Archive", FileType::File, 0o600)
+    dir.create("Archive", Create::root(FileType::File, 0o600))
         .unwrap()
         .write_at(0, b"tar")
         .unwrap();
     fs.sync().unwrap();
-    dir.create(lower, FileType::File, 0o600)
+    dir.create(lower, Create::root(FileType::File, 0o600))
         .unwrap()
         .write_at(0, b"lower")
         .unwrap();
     disk.state.lock().unwrap().fault = Fault::TearDescriptor;
-    assert_eq!(fs.sync(), Err(FsError::DeviceError));
+    assert_eq!(fs.sync(), Err(Errno::EIO));
     disk.state.lock().unwrap().fault = Fault::None;
 
     // The previous volume flags and keys must still agree. Recovery sees
@@ -1230,7 +1308,7 @@ fn case_conflict_replays_after_torn_checkpoint_and_reclaims_the_log() {
     let root = recovered.root_inode();
     root.find("Docs")
         .unwrap()
-        .move_("Archive", &root, "Archive")
+        .rename("Archive", &root, "Archive")
         .unwrap();
     recovered.sync().unwrap();
     assert_eq!(recovered.journal_info().unwrap().bavail, capacity);
@@ -1254,7 +1332,9 @@ fn concurrent_suffix_survives_both_sides_of_publication() {
         let disk = Disk::new();
         let fs = disk.mount(true);
         let root = fs.root_inode();
-        let file = root.create("file", FileType::File, 0o600).unwrap();
+        let file = root
+            .create("file", Create::root(FileType::File, 0o600))
+            .unwrap();
         file.write_at(0, b"abcdefghij").unwrap();
         root.link("alias", &file).unwrap();
         let (staged, ready) = mpsc::channel();
@@ -1271,12 +1351,12 @@ fn concurrent_suffix_survives_both_sides_of_publication() {
         file.write_at(2, b"XY").unwrap();
         file.write_at(8, b"Z").unwrap();
         assert_eq!(contents(&file), b"abXYe\0\0\0Z\0");
-        root.create("tmp", FileType::File, 0o644)
+        root.create("tmp", Create::root(FileType::File, 0o644))
             .unwrap()
             .write_at(0, b"new")
             .unwrap();
-        root.move_("tmp", &root, "result").unwrap();
-        file.sync_data().unwrap();
+        root.rename("tmp", &root, "result").unwrap();
+        file.sync().unwrap();
         disk.state.lock().unwrap().fault = fault;
         resume.send(()).unwrap();
         let result = task.join().unwrap();
@@ -1290,7 +1370,7 @@ fn concurrent_suffix_survives_both_sides_of_publication() {
         if fault == Fault::None {
             assert_eq!(contents(&file), b"abXYe\0\0\0Z\0");
             file.write_at(0, b"A").unwrap();
-            file.sync_data().unwrap();
+            file.sync().unwrap();
         }
         let recovered = disk.mount(true);
         let root = recovered.root_inode();
@@ -1318,15 +1398,19 @@ fn incremental_updates_survive_ring_wrap_and_name_conflicts() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let dir = root.create("stable", FileType::Dir, 0o700).unwrap();
+    let dir = root
+        .create("stable", Create::root(FileType::Dir, 0o700))
+        .unwrap();
     for i in 0..2048 {
         let f = dir
-            .create(&format!("file{i:04}"), FileType::File, 0o600)
+            .create(&format!("file{i:04}"), Create::root(FileType::File, 0o600))
             .unwrap();
         f.write_at(0, &(i as u32).to_le_bytes()).unwrap();
     }
     let edit = dir.find("file1234").unwrap();
-    let hard = root.create("hard", FileType::File, 0o600).unwrap();
+    let hard = root
+        .create("hard", Create::root(FileType::File, 0o600))
+        .unwrap();
     hard.write_at(0, b"original").unwrap();
     root.link("alias", &hard).unwrap();
     let first_log = fs.journal_info().unwrap().blocks;
@@ -1340,9 +1424,13 @@ fn incremental_updates_survive_ring_wrap_and_name_conflicts() {
         .sum::<usize>();
     root.unlink("alias").unwrap();
     drop(hard);
-    let scratch = root.create("scratch", FileType::Dir, 0o700).unwrap();
-    scratch.create("dest", FileType::File, 0o666).unwrap();
-    dir.move_("file0001", &scratch, "dest").unwrap();
+    let scratch = root
+        .create("scratch", Create::root(FileType::Dir, 0o700))
+        .unwrap();
+    scratch
+        .create("dest", Create::root(FileType::File, 0o666))
+        .unwrap();
+    dir.rename("file0001", &scratch, "dest").unwrap();
     fs.sync().unwrap();
     let read = disk.mount(false).root_inode();
     assert_eq!(
@@ -1366,7 +1454,7 @@ fn incremental_updates_survive_ring_wrap_and_name_conflicts() {
         assert!(written < 64 * BLOCK && written * 8 < full);
         assert_eq!(fs.journal_info().unwrap().bavail, first_log);
     }
-    dir.create("FILE1234", FileType::File, 0o600)
+    dir.create("FILE1234", Create::root(FileType::File, 0o600))
         .unwrap()
         .write_at(0, b"distinct")
         .unwrap();
@@ -1402,7 +1490,7 @@ fn retry_merges_edits_on_both_sides_of_a_failed_incremental_snapshot() {
     let fs = disk.mount(true);
     let root = fs.root_inode();
     for i in 0..64 {
-        root.create(&format!("f{i}"), FileType::File, 0o600)
+        root.create(&format!("f{i}"), Create::root(FileType::File, 0o600))
             .unwrap()
             .write_at(0, b"old")
             .unwrap();
@@ -1412,17 +1500,17 @@ fn retry_merges_edits_on_both_sides_of_a_failed_incremental_snapshot() {
     let live = root.clone();
     *disk.on_stage.lock().unwrap() = Some(Box::new(move || {
         live.find("f1").unwrap().write_at(0, b"second").unwrap();
-        live.move_("f2", &live, "renamed").unwrap();
-        live.sync_data().unwrap();
+        live.rename("f2", &live, "renamed").unwrap();
+        live.sync().unwrap();
     }));
     disk.state.lock().unwrap().fault = Fault::ShortStage;
-    assert_eq!(fs.sync(), Err(FsError::DeviceError));
+    assert_eq!(fs.sync(), Err(Errno::EIO));
     disk.state.lock().unwrap().fault = Fault::None;
     let old = disk.mount(false).root_inode();
     assert_eq!(contents(&old.find("f0").unwrap()), b"old");
     assert_eq!(contents(&old.find("f1").unwrap()), b"old");
     assert!(old.find("renamed").is_err());
-    let verify = |view: Arc<dyn INode>| {
+    let verify = |view: Arc<dyn Inode>| {
         assert_eq!(contents(&view.find("f0").unwrap()), b"first");
         assert_eq!(contents(&view.find("f1").unwrap()), b"second");
         assert!(view.find("f2").is_err());
@@ -1441,7 +1529,7 @@ fn concurrent_suffix_preserves_untouched_and_direct_writes_across_two_rotations(
     let fs = disk.mount(true);
     let root = fs.root_inode();
     for i in 0..32 {
-        root.create(&format!("f{i}"), FileType::File, 0o600)
+        root.create(&format!("f{i}"), Create::root(FileType::File, 0o600))
             .unwrap()
             .write_at(0, b"old-value")
             .unwrap();
@@ -1452,10 +1540,7 @@ fn concurrent_suffix_preserves_untouched_and_direct_writes_across_two_rotations(
         let child = root.clone();
         *disk.on_stage.lock().unwrap() = Some(Box::new(move || {
             let prior = child.find("f1").unwrap();
-            let direct = prior
-                .as_any_ref()
-                .downcast_ref::<AppleFileSystemInode>()
-                .unwrap();
+            let direct = prior.downcast_ref::<AppleFileSystemInode>().unwrap();
             direct.write_direct_at(0, &[round + 5]).unwrap();
             child.find("f0").unwrap().write_at(3, b"suffix").unwrap();
             child.find("f2").unwrap().resize(2).unwrap();
@@ -1493,19 +1578,23 @@ fn orphan_keeps_native_and_journal_bytes_after_reuse_and_releases_on_close() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let fd = root.create("old", FileType::File, 0o600).unwrap();
+    let fd = root
+        .create("old", Create::root(FileType::File, 0o600))
+        .unwrap();
     let mut expected = vec![0x37; 48 * BLOCK];
     fd.write_at(0, &expected).unwrap();
     fs.sync().unwrap();
     fd.write_at(97, &vec![0x62; 19 * BLOCK]).unwrap();
     expected[97..97 + 19 * BLOCK].fill(0x62);
-    fd.sync_data().unwrap();
+    fd.sync().unwrap();
     fd.write_at(101, b"page").unwrap();
     expected[101..105].copy_from_slice(b"page");
     root.unlink("old").unwrap();
     fs.sync().unwrap();
     assert!(disk.mount(false).root_inode().find("old").is_err());
-    let next = root.create("next", FileType::File, 0o600).unwrap();
+    let next = root
+        .create("next", Create::root(FileType::File, 0o600))
+        .unwrap();
     for round in 0..5 {
         next.write_at(0, &vec![round; 80 * BLOCK]).unwrap();
         fs.sync().unwrap();
@@ -1541,16 +1630,20 @@ fn orphan_created_during_staging_survives_suffix_rotation() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let orphan = root.create("out", FileType::File, 0o644).unwrap();
+    let orphan = root
+        .create("out", Create::root(FileType::File, 0o644))
+        .unwrap();
     orphan.write_at(0, b"before").unwrap();
-    let src = root.create("obj", FileType::File, 0o644).unwrap();
+    let src = root
+        .create("obj", Create::root(FileType::File, 0o644))
+        .unwrap();
     src.write_at(0, b"new").unwrap();
     let worker = root.clone();
     *disk.on_stage.lock().unwrap() = Some(Box::new(move || {
         let old = worker.find("out").unwrap();
         old.write_at(3, b"LATE").unwrap();
-        old.sync_all().unwrap();
-        worker.move_("obj", &worker, "out").unwrap();
+        old.sync().unwrap();
+        worker.rename("obj", &worker, "out").unwrap();
     }));
     fs.sync().unwrap();
     assert_eq!(disk.state.lock().unwrap().publications, 1);
@@ -1574,13 +1667,15 @@ fn orphan_copy_failure_never_recycles_its_source() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let fd = root.create("deleted", FileType::File, 0o600).unwrap();
+    let fd = root
+        .create("deleted", Create::root(FileType::File, 0o600))
+        .unwrap();
     let payload = vec![0x49; CHUNK + 12];
     fd.write_at(0, &payload).unwrap();
-    fd.sync_all().unwrap();
+    fd.sync().unwrap();
     root.unlink("deleted").unwrap();
     disk.state.lock().unwrap().fault = Fault::ShortRead;
-    assert_eq!(fs.sync(), Err(FsError::DeviceError));
+    assert_eq!(fs.sync(), Err(Errno::EIO));
     assert_eq!(disk.state.lock().unwrap().publications, 0);
     let log = fs.journal_info().unwrap();
     assert!(log.bfree < log.blocks);
@@ -1602,35 +1697,44 @@ fn incremental_names_follow_links_replacement_and_concurrent_creation() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let a = root.create("a", FileType::Dir, 0o755).unwrap();
-    let b = root.create("b", FileType::Dir, 0o755).unwrap();
+    let a = root
+        .create("a", Create::root(FileType::Dir, 0o755))
+        .unwrap();
+    let b = root
+        .create("b", Create::root(FileType::Dir, 0o755))
+        .unwrap();
     let symlink = |name| {
-        root.as_any_ref()
-            .downcast_ref::<AppleFileSystemInode>()
-            .unwrap()
-            .symlink(name, "b/out", 1000, 100)
+        root.create(name, Create::symlink("b/out", 1000, 100))
             .unwrap();
     };
     symlink("stable");
     symlink("move-me");
-    let f = a.create("original", FileType::File, 0o600).unwrap();
+    let f = a
+        .create("original", Create::root(FileType::File, 0o600))
+        .unwrap();
     f.write_at(0, b"first").unwrap();
-    let stale = b.create("out", FileType::File, 0o600).unwrap();
+    let stale = b
+        .create("out", Create::root(FileType::File, 0o600))
+        .unwrap();
     stale.write_at(0, b"stale").unwrap();
     for i in 0..64 {
         let name = format!("keep-{i}");
-        let stable = root.create(&name, FileType::File, 0o600).unwrap();
+        let stable = root
+            .create(&name, Create::root(FileType::File, 0o600))
+            .unwrap();
         root.link(&format!("link-{i}"), &stable).unwrap();
     }
     fs.sync().unwrap();
     let free = fs.journal_info().unwrap().blocks;
     b.link("alias", &f).unwrap();
-    a.move_("original", &b, "out").unwrap();
+    a.rename("original", &b, "out").unwrap();
     let live = a.clone();
     *disk.on_stage.lock().unwrap() = Some(Box::new(move || {
-        let next = live.create("next", FileType::File, 0o600).unwrap();
+        let next = live
+            .create("next", Create::root(FileType::File, 0o600))
+            .unwrap();
         next.write_at(0, b"second").unwrap();
-        next.sync_data().unwrap();
+        next.sync().unwrap();
     }));
     fs.sync().unwrap();
     let native = disk.mount(false).root_inode();
@@ -1647,10 +1751,11 @@ fn incremental_names_follow_links_replacement_and_concurrent_creation() {
     assert_eq!(contents(&recovered.lookup("b/alias").unwrap()), b"first");
     b.unlink("out").unwrap();
     f.write_at(0, b"third").unwrap();
-    b.move_("alias", &b, "out").unwrap();
-    root.move_("move-me", &a, "moved").unwrap();
-    a.create("fifo", FileType::NamedPipe, 0o600).unwrap();
-    b.create("tmp", FileType::Dir, 0o700).unwrap();
+    b.rename("alias", &b, "out").unwrap();
+    root.rename("move-me", &a, "moved").unwrap();
+    a.create("fifo", Create::root(FileType::NamedPipe, 0o600))
+        .unwrap();
+    b.create("tmp", Create::root(FileType::Dir, 0o700)).unwrap();
     fs.sync().unwrap();
     assert_eq!(fs.journal_info().unwrap().bavail, free);
     let native = disk.mount(false).root_inode();

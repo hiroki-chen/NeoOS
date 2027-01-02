@@ -46,7 +46,12 @@ rules apply to both parent and sibling processes.
 * Reading `auxv`, `io` or the `exe` link and following `exe` also require
   the caller's effective GID to match all three target GIDs and the
   target to be dumpable.
-* `maps`, `cwd`, `root` and `fd` require self access or global `CAP_SYS_PTRACE`.
+* `maps`, `cwd`, `root`, `fd` and namespace links require self access or
+  global `CAP_SYS_PTRACE`.
+
+Reading a namespace link returns a name such as `mnt:[2]`. Following the
+link opens the namespace object directly. Its inode number identifies
+the namespace.
 
 Use `prctl(PR_GET_DUMPABLE)` and `prctl(PR_SET_DUMPABLE, 0L)` or
 `prctl(PR_SET_DUMPABLE, 1L)` to query or change the inspection flag.

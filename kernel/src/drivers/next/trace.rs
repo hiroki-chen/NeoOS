@@ -10,7 +10,6 @@ use crate::{
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use neoos_next::{abi, trace::*};
-use rcore_fs::vfs::{self, FsError};
 use spin::Mutex;
 
 const _: () = assert!(SLOTS <= 32);
@@ -320,8 +319,8 @@ impl Probe {
         copied
     }
 
-    pub(super) fn write(&self, src: &[u8]) -> vfs::Result<usize> {
-        let pid = u64::from_le_bytes(src.try_into().map_err(|_| FsError::InvalidParam)?);
+    pub(super) fn write(&self, src: &[u8]) -> KResult<usize> {
+        let pid = u64::from_le_bytes(src.try_into().map_err(|_| Errno::EINVAL)?);
         self.configure((pid != u64::MAX).then_some(pid));
         Ok(src.len())
     }

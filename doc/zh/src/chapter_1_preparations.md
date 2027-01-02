@@ -69,7 +69,7 @@ cargo x setup --dry-run
 cargo x setup
 ```
 
-Ubuntu 上使用 apt 安装系统包。也可以执行 `cargo x setup --fs sfs`，安装用于制作 SFS 镜像的工具。
+Ubuntu 上使用 apt 安装系统包。也可以执行 `cargo x setup --fs sfs`，安装系统依赖。制作 SFS 镜像的工具在仓库的 `tools/mksfs` 目录中。
 
 ## 构建和运行 NeoOS
 

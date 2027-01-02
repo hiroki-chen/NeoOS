@@ -1,8 +1,9 @@
 //! Mount operations are confined to a private namespace owned by the
 //! caller's user namespace. The boot mount tree is never mutated.
 use super::{fs::read_path, SYS_MOUNT, SYS_PIVOT_ROOT, SYS_UMOUNT2};
+use crate::vfs::{FileSystem, FileType};
 use crate::{
-    error::{fserror_to_kerror, Errno, KResult},
+    error::{Errno, KResult},
     fs::{
         cgroup,
         mount::{NODEV, NOEXEC, NOSUID, RDONLY},
@@ -11,7 +12,6 @@ use crate::{
     },
     process::{capabilities::SYS_ADMIN, thread::Thread},
 };
-use rcore_fs::vfs::{FileSystem, FileType};
 
 const REMOUNT: u64 = 32;
 const BIND: u64 = 4096;
@@ -105,8 +105,7 @@ pub fn syscall(thread: &Thread, op: u64, [a, b, c, d, e, _]: [u64; 6]) -> KResul
                 return Err(Errno::EINVAL);
             }
         }
-        let node = tmpfs::root(p.creds.uid.effective as _, p.creds.gid.effective as _, mode)
-            .map_err(fserror_to_kerror)?;
+        let node = tmpfs::root(p.creds.uid.effective, p.creds.gid.effective, mode)?;
         ns.tree
             .write()
             .attach(path, node, "tmpfs", flags | NODEV, None)?;

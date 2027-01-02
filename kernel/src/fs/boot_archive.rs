@@ -1,9 +1,9 @@
 //! Linux hosts without an APFS write driver can place a ustar archive
 //! immediately after the container. Only import into a freshly formatted root.
 use super::apfs::{AppleFileSystemInode, Device};
-use crate::error::{fserror_to_kerror, Errno, KResult};
+use crate::error::{Errno, KResult};
+use crate::vfs::{Create, FileType, Inode};
 use alloc::sync::Arc;
-use rcore_fs::vfs::{FileType, INode};
 
 fn field(bytes: &[u8]) -> KResult<&str> {
     core::str::from_utf8(bytes.split(|&b| b == 0).next().unwrap()).map_err(|_| Errno::EINVAL)
@@ -13,7 +13,7 @@ fn octal(bytes: &[u8]) -> KResult<usize> {
     usize::from_str_radix(field(bytes)?.trim(), 8).map_err(|_| Errno::EINVAL)
 }
 
-pub fn import(device: &dyn Device, offset: usize, root: &Arc<dyn INode>) -> KResult<()> {
+pub fn import(device: &dyn Device, offset: usize, root: &Arc<dyn Inode>) -> KResult<()> {
     let mut header = [0; 512];
     if device.read_buf_at(offset, &mut header)? != 512 || &header[..8] != b"NEOTAR01" {
         return Ok(());
@@ -72,11 +72,12 @@ pub fn import(device: &dyn Device, offset: usize, root: &Arc<dyn INode>) -> KRes
         let name = parts.next_back().ok_or(Errno::EINVAL)?;
         let mut parent = root.clone();
         for part in parts {
-            parent = parent.find(part).map_err(fserror_to_kerror)?;
+            parent = parent.find(part)?;
         }
-        let inode = parent
-            .create(name, ty, octal(&header[100..108])? as u32 & 0o777)
-            .map_err(fserror_to_kerror)?;
+        let inode = parent.create(
+            name,
+            Create::root(ty, octal(&header[100..108])? as u16 & 0o777),
+        )?;
         if path == "busybox" && len <= 2 * 1024 * 1024 {
             // Every applet starts the same program. Keep this one bounded
             // executable hot, especially on the emulated AHCI controller.
@@ -84,10 +85,7 @@ pub fn import(device: &dyn Device, offset: usize, root: &Arc<dyn INode>) -> KRes
             for offset in (0..len).step_by(buf.len()) {
                 let n = (len - offset).min(buf.len());
                 if device.read_buf_at(pos + offset, &mut buf[..n])? != n
-                    || inode
-                        .write_at(offset, &buf[..n])
-                        .map_err(fserror_to_kerror)?
-                        != n
+                    || inode.write_at(offset, &buf[..n])? != n
                 {
                     return Err(Errno::EIO);
                 }
@@ -95,7 +93,7 @@ pub fn import(device: &dyn Device, offset: usize, root: &Arc<dyn INode>) -> KRes
             pos += len.next_multiple_of(512);
         } else if len > 0 {
             // The archive stays outside the writable area for the entire mount.
-            AppleFileSystemInode::map_disk_range(&inode, 0, pos, len).map_err(fserror_to_kerror)?;
+            AppleFileSystemInode::map_disk_range(&inode, 0, pos, len)?;
             pos += len.next_multiple_of(512);
         }
     }

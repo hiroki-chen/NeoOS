@@ -3,7 +3,7 @@
 use super::file::{FileObject, FileOpenOption};
 use crate::{
     arch::interrupt::SYSCALL_REGS_NUM,
-    error::{fserror_to_kerror, Errno, KResult},
+    error::{Errno, KResult},
     process::{scheduler::wait_for_interrupt, thread::Thread},
     sync::mutex::SpinLockNoInterrupt as Mutex,
     syscall::write_user_record,
@@ -130,7 +130,7 @@ impl Record {
 
 pub(crate) fn close(pid: u64, file: &FileObject) {
     let FileObject::File(file) = file else { return };
-    if file.ty.is_stream() || LOCKS.lock().is_empty() {
+    if file.io.is_stream() || LOCKS.lock().is_empty() {
         return;
     }
     let Ok(meta) = file.metadata() else { return };
@@ -169,7 +169,7 @@ pub(crate) async fn fcntl(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KRe
     let lock = unsafe { bytes.as_ptr().cast::<Flock>().read_unaligned() };
     let (mode, offset) = {
         let options = options.read();
-        (options.open_option, options.offset)
+        (options.open_option, options.cursor.offset)
     };
     match lock.kind {
         F_RDLCK | F_WRLCK if cmd == F_GETLK => {}
@@ -179,8 +179,8 @@ pub(crate) async fn fcntl(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KRe
         F_UNLCK if cmd != F_GETLK => {}
         _ => return Err(Errno::EINVAL),
     }
-    let meta = inode.metadata().map_err(fserror_to_kerror)?;
-    if meta.type_ != rcore_fs::vfs::FileType::File {
+    let meta = inode.metadata()?;
+    if meta.type_ != crate::vfs::FileType::File {
         return Err(Errno::EBADF);
     }
     let key = (meta.dev, meta.inode);

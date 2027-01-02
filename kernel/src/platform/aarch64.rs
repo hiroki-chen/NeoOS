@@ -1,6 +1,11 @@
 //! QEMU virt, one CPU, coherent VirtIO-MMIO, no IOMMU.
 use crate::arch::{halt, init, mm, print};
 use crate::sfs::SimpleFileSystem;
+use crate::{
+    error::{Errno, KResult},
+    sfs::Device,
+    vfs::FileSystem,
+};
 use alloc::{
     alloc::{alloc_zeroed, dealloc, Layout},
     sync::Arc,
@@ -11,10 +16,6 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use fdt::Fdt;
-use rcore_fs::{
-    dev::{self, DevError, Device},
-    vfs::FileSystem,
-};
 use spin::Mutex;
 use virtio_drivers::{
     device::blk::VirtIOBlk,
@@ -121,12 +122,12 @@ struct Disk(Mutex<VirtIOBlk<Dma, MmioTransport<'static>>>);
 impl Device for Disk {
     // Read a complete SFS block per request, even when a structure only
     // occupies a few bytes. Avoid hundreds of sector-sized freemap reads.
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> dev::Result<usize> {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
         let mut disk = self.0.lock();
         let mut block = [0; crate::sfs::BLKSIZE];
-        let end = offset.checked_add(buf.len()).ok_or(DevError)?;
+        let end = offset.checked_add(buf.len()).ok_or(Errno::EIO)?;
         if end.div_ceil(512) as u64 > disk.capacity() {
-            return Err(DevError);
+            return Err(Errno::EIO);
         }
         let mut done = 0;
         while done < buf.len() {
@@ -134,16 +135,16 @@ impl Device for Disk {
             let skip = pos % block.len();
             let n = (block.len() - skip).min(buf.len() - done);
             disk.read_blocks((pos - skip) / 512, &mut block)
-                .map_err(|_| DevError)?;
+                .map_err(|_| Errno::EIO)?;
             buf[done..done + n].copy_from_slice(&block[skip..skip + n]);
             done += n;
         }
         Ok(done)
     }
-    fn write_at(&self, _: usize, _: &[u8]) -> dev::Result<usize> {
-        Err(DevError)
+    fn write_at(&self, _: usize, _: &[u8]) -> KResult<usize> {
+        Err(Errno::EIO)
     }
-    fn sync(&self) -> dev::Result<()> {
+    fn sync(&self) -> KResult<()> {
         Ok(())
     }
 }

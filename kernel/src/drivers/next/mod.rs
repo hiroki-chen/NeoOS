@@ -4,18 +4,18 @@ pub(crate) mod trace;
 
 use neoos_next::abi::{self as format, Entry, Request, MAX_TRANSFER, READ, START, WRITE};
 
+use crate::vfs::{self, make_dev, FileType, Inode, Metadata, Timestamp};
 use crate::{
     arch::{
         interrupt::{timer::monotonic, SYSCALL_REGS_NUM},
         mm::extension::{Image, SLOTS},
     },
-    error::{fserror_to_kerror, Errno, KResult},
+    error::{Errno, KResult},
     fs::{devfs, file::FileObject, INODE_COUNT},
     process::{capabilities as cap, thread::Thread},
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{fmt::Write, sync::atomic::Ordering};
-use rcore_fs::vfs::{self, make_rdev, FileType, FsError, INode, Metadata, PollStatus, Timespec};
 use spin::{Mutex, RwLock};
 
 static LOADED: RwLock<Vec<Arc<Extension>>> = RwLock::new(Vec::new());
@@ -37,7 +37,7 @@ struct Extension {
 }
 
 impl Extension {
-    fn call(&self, op: u16, offset: usize, data: &mut [u8]) -> vfs::Result<usize> {
+    fn call(&self, op: u16, offset: usize, data: &mut [u8]) -> KResult<usize> {
         let mut state = self.state.lock();
         let req = Request {
             abi: format::ABI,
@@ -54,10 +54,10 @@ impl Extension {
         let result = unsafe { (self.entry)(&req) };
         match result {
             n if n >= 0 && n as usize <= data.len() => Ok(n as usize),
-            -22 => Err(FsError::InvalidParam),
-            -28 => Err(FsError::NoDeviceSpace),
-            -95 => Err(FsError::NotSupported),
-            _ => Err(FsError::DeviceError),
+            -22 => Err(Errno::EINVAL),
+            -28 => Err(Errno::ENOSPC),
+            -95 => Err(Errno::EOPNOTSUPP),
+            _ => Err(Errno::EIO),
         }
     }
 }
@@ -100,7 +100,7 @@ fn install(bytes: &mut [u8]) -> KResult<usize> {
         state: Mutex::new(state),
     });
     if !spec.trace {
-        module.call(START, 0, &mut []).map_err(fserror_to_kerror)?;
+        module.call(START, 0, &mut [])?;
     }
     if spec.character || spec.trace {
         devfs::DEV_FS.add_extension(module.name.clone(), module.clone())?;
@@ -137,7 +137,7 @@ pub(crate) async fn load(thread: &Thread, regs: [u64; SYSCALL_REGS_NUM]) -> KRes
     if file.path_only() {
         return Err(Errno::EBADF);
     }
-    let meta = file.metadata().map_err(fserror_to_kerror)?;
+    let meta = file.metadata()?;
     if meta.type_ != FileType::File || meta.size <= format::HEADER {
         return Err(Errno::ENOEXEC);
     }
@@ -182,8 +182,8 @@ pub(crate) fn list() -> String {
     out
 }
 
-impl INode for Extension {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> vfs::Result<usize> {
+impl Inode for Extension {
+    fn read(&self, offset: usize, buf: &mut [u8], _direct: bool) -> KResult<usize> {
         let mut data = alloc::vec![0; buf.len().min(MAX_TRANSFER)];
         let n = match &self.probe {
             Some(probe) => probe.read(offset, &mut data),
@@ -193,7 +193,7 @@ impl INode for Extension {
         Ok(n)
     }
 
-    fn write_at(&self, offset: usize, buf: &[u8]) -> vfs::Result<usize> {
+    fn write(&self, offset: usize, buf: &[u8], _direct: bool) -> KResult<usize> {
         let mut data = buf[..buf.len().min(MAX_TRANSFER)].to_vec();
         match &self.probe {
             Some(probe) => probe.write(&data),
@@ -201,42 +201,31 @@ impl INode for Extension {
         }
     }
 
-    fn poll(&self) -> vfs::Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: true,
-            error: false,
-        })
+    fn fs(&self) -> Option<Arc<dyn vfs::FileSystem>> {
+        Some(devfs::DEV_FS.clone())
     }
 
-    fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn fs(&self) -> Arc<dyn vfs::FileSystem> {
-        devfs::DEV_FS.clone()
-    }
-
-    fn metadata(&self) -> vfs::Result<Metadata> {
+    fn metadata(&self) -> KResult<Metadata> {
         Ok(Metadata {
             dev: devfs::DEVICE_ID,
             inode: self.inode,
             size: 0,
             blk_size: MAX_TRANSFER,
             blocks: 0,
-            atime: Timespec { sec: 0, nsec: 0 },
-            mtime: Timespec { sec: 0, nsec: 0 },
-            ctime: Timespec { sec: 0, nsec: 0 },
+            atime: Timestamp { sec: 0, nsec: 0 },
+            mtime: Timestamp { sec: 0, nsec: 0 },
+            ctime: Timestamp { sec: 0, nsec: 0 },
             type_: FileType::CharDevice,
             mode: 0o600,
             nlinks: 1,
             uid: 0,
             gid: 0,
-            rdev: make_rdev(240, self.minor),
+            rdev: make_dev(240, self.minor),
         })
     }
 
-    fn set_metadata(&self, _: &Metadata) -> vfs::Result<()> {
+    fn update(&self, change: crate::vfs::Change<'_>) -> KResult<()> {
+        change.resolve(self.metadata()?.permissions())?;
         Ok(())
     }
 }

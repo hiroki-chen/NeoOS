@@ -3,7 +3,8 @@
 
 use core::sync::atomic::Ordering;
 
-use rcore_fs::vfs::{make_rdev, FileType, INode, Metadata, Timespec};
+use crate::error::KResult;
+use crate::vfs::{make_dev, FileType, Inode, Metadata, Timestamp};
 
 use crate::fs::INODE_COUNT;
 
@@ -20,47 +21,40 @@ impl NullINode {
     }
 }
 
-impl INode for NullINode {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> rcore_fs::vfs::Result<usize> {
+impl Inode for NullINode {
+    fn read(&self, offset: usize, buf: &mut [u8], _direct: bool) -> KResult<usize> {
         Ok(0)
     }
 
-    fn write_at(&self, offset: usize, buf: &[u8]) -> rcore_fs::vfs::Result<usize> {
+    fn write(&self, offset: usize, buf: &[u8], _direct: bool) -> KResult<usize> {
         Ok(buf.len())
     }
 
-    fn poll(&self) -> rcore_fs::vfs::Result<rcore_fs::vfs::PollStatus> {
-        Ok(rcore_fs::vfs::PollStatus {
-            read: false,
-            write: true,
-            error: false,
-        })
+    fn open(&self, _: &mut crate::fs::file::OpenContext) -> KResult<crate::fs::file::OpenFile> {
+        Ok(crate::fs::file::OpenFile::regular(false, true))
     }
 
-    fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
+    fn metadata(&self) -> KResult<Metadata> {
         Ok(Metadata {
             dev: super::DEVICE_ID,
             inode: self.id as usize,
             size: 0,
             blk_size: 0,
             blocks: 0,
-            atime: Timespec { sec: 0, nsec: 0 },
-            mtime: Timespec { sec: 0, nsec: 0 },
-            ctime: Timespec { sec: 0, nsec: 0 },
+            atime: Timestamp { sec: 0, nsec: 0 },
+            mtime: Timestamp { sec: 0, nsec: 0 },
+            ctime: Timestamp { sec: 0, nsec: 0 },
             type_: FileType::CharDevice,
             mode: 0o666,
             nlinks: 1,
             uid: 0,
             gid: 0,
-            rdev: make_rdev(1, 3),
+            rdev: make_dev(1, 3),
         })
     }
 
-    fn set_metadata(&self, _metadata: &Metadata) -> rcore_fs::vfs::Result<()> {
+    fn update(&self, change: crate::vfs::Change<'_>) -> KResult<()> {
+        change.resolve(self.metadata()?.permissions())?;
         Ok(())
     }
 }

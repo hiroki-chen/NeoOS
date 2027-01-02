@@ -1,8 +1,9 @@
-use core::{
-    any::Any,
-    fmt::{Debug, Error, Formatter},
-};
+use core::fmt::{Debug, Error, Formatter};
 
+use crate::{
+    error::{Errno, KResult},
+    vfs::{self, Create, DirEntry, Inode},
+};
 use alloc::{
     collections::BTreeMap,
     string::String,
@@ -10,12 +11,9 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use rcore_fs::{
-    dev::Device,
-    dirty::Dirty,
-    util::{BlockIter, BlockRange},
-    vfs::{self, FsError, INode, MMapArea, Metadata},
-};
+mod device;
+pub use device::Device;
+use device::Dirty;
 use spin::RwLock;
 
 pub mod structs;
@@ -24,31 +22,30 @@ pub use structs::*;
 use bitvec::{order::Lsb0, vec::BitVec};
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-use crate::{function, ktrace, kwarn};
+use crate::{function, ktrace};
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-use log::{trace as ktrace, warn as kwarn};
+use log::trace as ktrace;
 
 trait DeviceExt: Device {
-    fn read_block(&self, id: BlockId, offset: usize, buf: &mut [u8]) -> vfs::Result<()> {
+    fn read_block(&self, id: BlockId, offset: usize, buf: &mut [u8]) -> KResult<()> {
         debug_assert!(offset + buf.len() <= BLKSIZE);
         match self.read_at(id * BLKSIZE + offset, buf) {
             Ok(len) if len == buf.len() => Ok(()),
-            _ => panic!("cannot read block {} offset {} from device", id, offset),
+            _ => Err(Errno::EIO),
         }
     }
 
-    fn write_block(&self, id: BlockId, offset: usize, buf: &[u8]) -> vfs::Result<()> {
+    fn write_block(&self, id: BlockId, offset: usize, buf: &[u8]) -> KResult<()> {
         debug_assert!(offset + buf.len() <= BLKSIZE);
         match self.write_at(id * BLKSIZE + offset, buf) {
             Ok(len) if len == buf.len() => Ok(()),
-            _ => panic!("cannot write block {} offset {} to device", id, offset),
+            _ => Err(Errno::EIO),
         }
     }
 
     /// Load struct `T` from given block in device
-    fn load_struct<T: AsBuf>(&self, id: BlockId) -> vfs::Result<T> {
-        // All SFS records have a valid zero representation, including
-        // FileType::Invalid. Do not materialize an uninitialized enum.
+    fn load_struct<T: AsBuf>(&self, id: BlockId) -> KResult<T> {
+        // AsBuf guarantees all byte patterns are valid, including zeros.
         let mut s: T = unsafe { core::mem::zeroed() };
         self.read_block(id, 0, s.as_buf_mut())?;
         Ok(s)
@@ -68,13 +65,11 @@ pub struct SimpleFileSystem {
     device: Arc<dyn Device>,
     /// Pointer to self, used by INodes
     self_ptr: Weak<SimpleFileSystem>,
-    /// device inode
-    device_inodes: RwLock<BTreeMap<usize, Arc<DeviceINode>>>,
 }
 
 impl vfs::FileSystem for SimpleFileSystem {
     /// Write back super block if dirty
-    fn sync(&self) -> vfs::Result<()> {
+    fn sync(&self) -> KResult<()> {
         // order is important, see issue #18
         let mut free_map = self.free_map.write();
         let mut super_block = self.super_block.write();
@@ -84,7 +79,7 @@ impl vfs::FileSystem for SimpleFileSystem {
             super_block.sync();
         }
         if free_map.dirty() {
-            let data = free_map.as_buf();
+            let data = free_map.as_raw_slice();
             for i in 0..super_block.freemap_blocks as usize {
                 self.device.write_at(
                     BLKSIZE * (BLKN_FREEMAP + i),
@@ -93,21 +88,20 @@ impl vfs::FileSystem for SimpleFileSystem {
             }
             free_map.sync();
         }
+        drop(super_block);
+        drop(free_map);
         self.flush_weak_inodes();
         for inode in self.inodes.read().values() {
             if let Some(inode) = inode.upgrade() {
-                inode.sync_all()?;
+                inode.sync()?;
             }
         }
         self.device.sync()?;
         Ok(())
     }
 
-    fn root_inode(&self) -> Arc<dyn vfs::INode> {
+    fn root_inode(&self) -> Arc<dyn vfs::Inode> {
         self.get_inode(BLKN_ROOT)
-        // let root = self.get_inode(BLKN_ROOT);
-        // root.create("dev", vfs::FileType::Dir, 0).expect("fail to create dev"); // what's mode?
-        // return root;
     }
 
     fn info(&self) -> vfs::FsInfo {
@@ -127,10 +121,10 @@ impl vfs::FileSystem for SimpleFileSystem {
 
 impl SimpleFileSystem {
     /// Load SFS from device
-    pub fn open(device: Arc<dyn Device>) -> vfs::Result<Arc<Self>> {
+    pub fn open(device: Arc<dyn Device>) -> KResult<Arc<Self>> {
         let super_block = device.load_struct::<SuperBlock>(BLKN_SUPER)?;
         if !super_block.check() {
-            return Err(FsError::WrongFs);
+            return Err(Errno::EINVAL);
         }
         let mut freemap_disk = vec![0u8; BLKSIZE * super_block.freemap_blocks as usize];
         for i in 0..super_block.freemap_blocks as usize {
@@ -147,12 +141,11 @@ impl SimpleFileSystem {
             inodes: RwLock::new(BTreeMap::new()),
             device,
             self_ptr: Weak::default(),
-            device_inodes: RwLock::new(BTreeMap::new()),
         }
         .wrap())
     }
     /// Create a new SFS on blank disk
-    pub fn create(device: Arc<dyn Device>, space: usize) -> vfs::Result<Arc<Self>> {
+    pub fn create(device: Arc<dyn Device>, space: usize) -> KResult<Arc<Self>> {
         let blocks = space.div_ceil(BLKSIZE);
         let freemap_blocks = blocks.div_ceil(BLKBITS);
         assert!(blocks >= 16, "space too small");
@@ -176,31 +169,25 @@ impl SimpleFileSystem {
             inodes: RwLock::new(BTreeMap::new()),
             device,
             self_ptr: Weak::default(),
-            device_inodes: RwLock::new(BTreeMap::new()),
         }
         .wrap();
 
-        // Init root INode
-        let root = sfs._new_inode(BLKN_ROOT, Dirty::new_dirty(DiskINode::new_dir()));
+        // Init root Inode
+        let root = sfs._new_inode(BLKN_ROOT, Dirty::new_dirty(DiskINode::new(FileType::DIR)));
         root.init_direntry(BLKN_ROOT)?;
         root.nlinks_inc(); //for .
         root.nlinks_inc(); //for ..(root's parent is itself)
-        root.sync_all()?;
+        root.sync()?;
 
         Ok(sfs)
     }
     /// Wrap pure SimpleFileSystem with Arc
     /// Used in constructors
     fn wrap(self) -> Arc<Self> {
-        // Create an Arc, make a Weak from it, then put it into the struct.
-        // It's a little tricky.
-        let fs = Arc::new(self);
-        let weak = Arc::downgrade(&fs);
-        let ptr = Arc::into_raw(fs) as *mut Self;
-        unsafe {
-            (*ptr).self_ptr = weak;
-        }
-        unsafe { Arc::from_raw(ptr) }
+        Arc::new_cyclic(|this| Self {
+            self_ptr: this.clone(),
+            ..self
+        })
     }
 
     /// Allocate a block, return block id
@@ -215,9 +202,6 @@ impl SimpleFileSystem {
             }
             super_block.unused_blocks -= 1; // will not underflow
             ktrace!("alloc block {:#x}", block_id);
-        } else {
-            let super_block = self.super_block.read();
-            panic!("{:?}", super_block)
         }
         id
     }
@@ -230,15 +214,12 @@ impl SimpleFileSystem {
         ktrace!("free block {:#x}", block_id);
     }
 
-    pub fn new_device_inode(&self, device_inode_id: usize, device_inode: Arc<DeviceINode>) {
-        self.device_inodes
-            .write()
-            .insert(device_inode_id, device_inode);
-    }
-
-    /// Create a new INode struct, then insert it to self.inodes
-    /// Private used for load or create INode
+    // Concurrent misses must agree on one lock for the inode.
     fn _new_inode(&self, id: INodeId, disk_inode: Dirty<DiskINode>) -> Arc<INodeImpl> {
+        let mut inodes = self.inodes.write();
+        if let Some(cached) = inodes.get(&id).and_then(Weak::upgrade) {
+            return cached;
+        }
         let device_inode_id = disk_inode.device_inode_id;
         let inode = Arc::new(INodeImpl {
             id,
@@ -246,12 +227,12 @@ impl SimpleFileSystem {
             fs: self.self_ptr.upgrade().unwrap(),
             device_inode_id,
         });
-        self.inodes.write().insert(id, Arc::downgrade(&inode));
+        inodes.insert(id, Arc::downgrade(&inode));
         inode
     }
 
     /// Get inode by id. Load if not in memory.
-    /// ** Must ensure it's a valid INode **
+    /// ** Must ensure it's a valid Inode **
     fn get_inode(&self, id: INodeId) -> Arc<INodeImpl> {
         assert!(!self.free_map.read()[id]);
 
@@ -264,33 +245,6 @@ impl SimpleFileSystem {
         // Load if not in set, or is weak ref.
         let disk_inode = Dirty::new(self.device.load_struct::<DiskINode>(id).unwrap());
         self._new_inode(id, disk_inode)
-    }
-    /// Create a new INode file
-    fn new_inode_file(&self) -> vfs::Result<Arc<INodeImpl>> {
-        let id = self.alloc_block().ok_or(FsError::NoDeviceSpace)?;
-        let disk_inode = Dirty::new_dirty(DiskINode::new_file());
-        Ok(self._new_inode(id, disk_inode))
-    }
-    /// Create a new INode symlink
-    fn new_inode_symlink(&self) -> vfs::Result<Arc<INodeImpl>> {
-        let id = self.alloc_block().ok_or(FsError::NoDeviceSpace)?;
-        let disk_inode = Dirty::new_dirty(DiskINode::new_symlink());
-        Ok(self._new_inode(id, disk_inode))
-    }
-    /// Create a new INode dir
-    fn new_inode_dir(&self, parent: INodeId) -> vfs::Result<Arc<INodeImpl>> {
-        let id = self.alloc_block().ok_or(FsError::NoDeviceSpace)?;
-        let disk_inode = Dirty::new_dirty(DiskINode::new_dir());
-        let inode = self._new_inode(id, disk_inode);
-        inode.init_direntry(parent)?;
-        Ok(inode)
-    }
-    /// Create a new INode chardevice
-    pub fn new_inode_chardevice(&self, device_inode_id: usize) -> vfs::Result<Arc<INodeImpl>> {
-        let id = self.alloc_block().ok_or(FsError::NoDeviceSpace)?;
-        let disk_inode = Dirty::new_dirty(DiskINode::new_chardevice(device_inode_id));
-        let new_inode = self._new_inode(id, disk_inode);
-        Ok(new_inode)
     }
     fn flush_weak_inodes(&self) {
         let mut inodes = self.inodes.write();
@@ -305,11 +259,11 @@ impl SimpleFileSystem {
     }
 }
 
-/// INode for SFS
+/// Inode for SFS
 pub struct INodeImpl {
-    /// INode number
+    /// Inode number
     id: INodeId,
-    /// On-disk INode
+    /// On-disk Inode
     disk_inode: RwLock<Dirty<DiskINode>>,
     /// Reference to SFS, used by almost all operations
     fs: Arc<SimpleFileSystem>,
@@ -320,10 +274,10 @@ pub struct INodeImpl {
 
 impl INodeImpl {
     /// Map file block id to disk block id
-    fn get_disk_block_id(&self, file_block_id: BlockId) -> vfs::Result<BlockId> {
+    fn get_disk_block_id(&self, file_block_id: BlockId) -> KResult<BlockId> {
         let disk_inode = self.disk_inode.read();
         match file_block_id {
-            id if id >= disk_inode.blocks as BlockId => Err(FsError::InvalidParam),
+            id if id >= disk_inode.blocks as BlockId => Err(Errno::EINVAL),
             id if id < MAX_NBLOCK_DIRECT => Ok(disk_inode.direct[id] as BlockId),
             id if id < MAX_NBLOCK_INDIRECT => {
                 let mut disk_block_id: u32 = 0;
@@ -356,9 +310,9 @@ impl INodeImpl {
             _ => unimplemented!("triple indirect blocks is not supported"),
         }
     }
-    fn set_disk_block_id(&self, file_block_id: BlockId, disk_block_id: BlockId) -> vfs::Result<()> {
+    fn set_disk_block_id(&self, file_block_id: BlockId, disk_block_id: BlockId) -> KResult<()> {
         match file_block_id {
-            id if id >= self.disk_inode.read().blocks as BlockId => Err(FsError::InvalidParam),
+            id if id >= self.disk_inode.read().blocks as BlockId => Err(Errno::EINVAL),
             id if id < MAX_NBLOCK_DIRECT => {
                 self.disk_inode.write().direct[id] = disk_block_id as u32;
                 Ok(())
@@ -406,7 +360,7 @@ impl INodeImpl {
     }
     /// Init dir content. Insert 2 init entries.
     /// This do not init nlinks, please modify the nlinks in the invoker.
-    fn init_direntry(&self, parent: INodeId) -> vfs::Result<()> {
+    fn init_direntry(&self, parent: INodeId) -> KResult<()> {
         // Insert entries: '.' '..'
         self._resize(DIRENT_SIZE * 2)?;
         self.write_direntry(
@@ -425,7 +379,7 @@ impl INodeImpl {
         )?;
         Ok(())
     }
-    fn read_direntry(&self, id: usize) -> vfs::Result<DiskEntry> {
+    fn read_direntry(&self, id: usize) -> KResult<DiskEntry> {
         let mut direntry = DiskEntry {
             id: 0,
             name: Str256([0; 256]),
@@ -433,11 +387,11 @@ impl INodeImpl {
         self._read_at(DIRENT_SIZE * id, direntry.as_buf_mut())?;
         Ok(direntry)
     }
-    fn write_direntry(&self, id: usize, direntry: &DiskEntry) -> vfs::Result<()> {
+    fn write_direntry(&self, id: usize, direntry: &DiskEntry) -> KResult<()> {
         self._write_at(DIRENT_SIZE * id, direntry.as_buf())?;
         Ok(())
     }
-    fn append_direntry(&self, direntry: &DiskEntry) -> vfs::Result<()> {
+    fn append_direntry(&self, direntry: &DiskEntry) -> KResult<()> {
         let size = self.disk_inode.read().size as usize;
         let dirent_count = size / DIRENT_SIZE;
         self._resize(size + DIRENT_SIZE)?;
@@ -446,7 +400,7 @@ impl INodeImpl {
     }
     /// remove a direntry in middle of file and insert the last one here, useful for direntry remove
     /// should be only used in unlink
-    fn remove_direntry(&self, id: usize) -> vfs::Result<()> {
+    fn remove_direntry(&self, id: usize) -> KResult<()> {
         let size = self.disk_inode.read().size as usize;
         let dirent_count = size / DIRENT_SIZE;
         debug_assert!(id < dirent_count);
@@ -456,13 +410,13 @@ impl INodeImpl {
         Ok(())
     }
     /// Resize content size, no matter what type it is.
-    fn _resize(&self, len: usize) -> vfs::Result<()> {
+    fn _resize(&self, len: usize) -> KResult<()> {
         if len > MAX_FILE_SIZE {
-            return Err(FsError::InvalidParam);
+            return Err(Errno::EINVAL);
         }
         let blocks = len.div_ceil(BLKSIZE) as u32;
         if blocks > MAX_NBLOCK_DOUBLE_INDIRECT as u32 {
-            return Err(FsError::InvalidParam);
+            return Err(Errno::EINVAL);
         }
         use core::cmp::Ordering;
         let old_blocks = self.disk_inode.read().blocks;
@@ -559,51 +513,44 @@ impl INodeImpl {
         }
         Ok(())
     }
-    // Note: the _\w*_at method always return begin>size?0:begin<end?0:(min(size,end)-begin) when success
-    /// Read/Write content, no matter what type it is
-    fn _io_at<F>(&self, begin: usize, end: usize, mut f: F) -> vfs::Result<usize>
-    where
-        F: FnMut(&Arc<dyn Device>, &BlockRange, usize) -> vfs::Result<()>,
-    {
-        let size = self.disk_inode.read().size as usize;
-        let iter = BlockIter {
-            begin: size.min(begin),
-            end: size.min(end),
-            block_size_log2: BLKSIZE_LOG2,
-        };
-
-        // For each block
-        let mut buf_offset = 0usize;
-        for mut range in iter {
-            range.block = self.get_disk_block_id(range.block)?;
-            f(&self.fs.device, &range, buf_offset)?;
-            buf_offset += range.len();
+    fn io_at(
+        &self,
+        begin: usize,
+        end: usize,
+        mut transfer: impl FnMut(BlockId, usize, core::ops::Range<usize>) -> KResult<()>,
+    ) -> KResult<usize> {
+        let end = end.min(self.disk_inode.read().size as usize);
+        let mut done = 0;
+        while begin + done < end {
+            let pos = begin + done;
+            let block = self.get_disk_block_id(pos / BLKSIZE)?;
+            let offset = pos % BLKSIZE;
+            let n = (BLKSIZE - offset).min(end - pos);
+            transfer(block, offset, done..done + n)?;
+            done += n;
         }
-        Ok(buf_offset)
+        Ok(done)
     }
-    /// Read content, no matter what type it is
-    fn _read_at(&self, offset: usize, buf: &mut [u8]) -> vfs::Result<usize> {
-        self._io_at(offset, offset + buf.len(), |device, range, offset| {
-            device.read_block(
-                range.block,
-                range.begin,
-                &mut buf[offset..offset + range.len()],
-            )
+
+    fn _read_at(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
+        self.io_at(offset, offset.saturating_add(buf.len()), |id, at, range| {
+            self.fs.device.read_block(id, at, &mut buf[range])
         })
     }
-    /// Write content, no matter what type it is
-    fn _write_at(&self, offset: usize, buf: &[u8]) -> vfs::Result<usize> {
-        self._io_at(offset, offset + buf.len(), |device, range, offset| {
-            device.write_block(range.block, range.begin, &buf[offset..offset + range.len()])
+
+    fn _write_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
+        self.io_at(offset, offset.saturating_add(buf.len()), |id, at, range| {
+            self.fs.device.write_block(id, at, &buf[range])
         })
     }
-    /// Clean content, no matter what type it is
-    fn _clean_at(&self, begin: usize, end: usize) -> vfs::Result<usize> {
+
+    fn _clean_at(&self, begin: usize, end: usize) -> KResult<usize> {
         static ZEROS: [u8; BLKSIZE] = [0; BLKSIZE];
-        self._io_at(begin, end, |device, range, _| {
-            device.write_block(range.block, range.begin, &ZEROS[..range.len()])
+        self.io_at(begin, end, |id, at, range| {
+            self.fs.device.write_block(id, at, &ZEROS[..range.len()])
         })
     }
+
     fn nlinks_inc(&self) {
         self.disk_inode.write().nlinks += 1;
     }
@@ -612,121 +559,116 @@ impl INodeImpl {
         assert!(disk_inode.nlinks > 0);
         disk_inode.nlinks -= 1;
     }
-
-    pub fn link_inodeimpl(&self, name: &str, other: &Arc<INodeImpl>) -> vfs::Result<()> {
-        let info = self.metadata()?;
-        if info.type_ != vfs::FileType::Dir {
-            return Err(FsError::NotDir);
-        }
-        if info.nlinks == 0 {
-            return Err(FsError::DirRemoved);
-        }
-        if self.get_file_inode_id(name).is_some() {
-            return Err(FsError::EntryExist);
-        }
-        let child = other;
-        if !Arc::ptr_eq(&self.fs, &child.fs) {
-            return Err(FsError::NotSameFs);
-        }
-        if child.metadata()?.type_ == vfs::FileType::Dir {
-            return Err(FsError::IsDir);
-        }
-        let entry = DiskEntry {
-            id: child.id as u32,
-            name: Str256::from(name),
-        };
-        let disk_inode = self.disk_inode.write();
-        let old_size = disk_inode.size as usize;
-        self._resize(old_size + BLKSIZE)?;
-        self._write_at(old_size, entry.as_buf()).unwrap();
-        child.nlinks_inc();
-        Ok(())
-    }
 }
 
-impl vfs::INode for INodeImpl {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> vfs::Result<usize> {
-        match self.disk_inode.read().type_ {
-            FileType::File => self._read_at(offset, buf),
-            FileType::SymLink => self._read_at(offset, buf),
-            FileType::CharDevice => {
-                let device_inodes = self.fs.device_inodes.read();
-                let device_inode = device_inodes.get(&self.device_inode_id);
-                match device_inode {
-                    Some(device) => device.read_at(offset, buf),
-                    None => Err(FsError::DeviceError),
-                }
-            }
-            _ => Err(FsError::NotFile),
+impl vfs::Inode for INodeImpl {
+    fn read(&self, offset: usize, buf: &mut [u8], _direct: bool) -> KResult<usize> {
+        let kind = self.disk_inode.read().type_;
+        match kind {
+            FileType::FILE | FileType::SYMLINK => self._read_at(offset, buf),
+            FileType::CHAR => Err(Errno::EIO),
+            _ => Err(Errno::EISDIR),
         }
     }
-    fn write_at(&self, offset: usize, buf: &[u8]) -> vfs::Result<usize> {
+    fn write(&self, offset: usize, buf: &[u8], _direct: bool) -> KResult<usize> {
         let DiskINode { type_, size, .. } = **self.disk_inode.read();
         match type_ {
-            FileType::File | FileType::SymLink => {
-                let end_offset = offset + buf.len();
+            FileType::FILE | FileType::SYMLINK => {
+                let end_offset = offset.checked_add(buf.len()).ok_or(Errno::EFBIG)?;
                 if (size as usize) < end_offset {
                     self._resize(end_offset)?;
                 }
                 self._write_at(offset, buf)
             }
-            FileType::CharDevice => {
-                let device_inodes = self.fs.device_inodes.write();
-                let device_inode = device_inodes.get(&self.device_inode_id);
-                match device_inode {
-                    Some(device) => device.write_at(offset, buf),
-                    None => Err(FsError::DeviceError),
-                }
-            }
-            _ => Err(FsError::NotFile),
+            FileType::CHAR => Err(Errno::EIO),
+            _ => Err(Errno::EISDIR),
         }
     }
-    fn poll(&self) -> vfs::Result<vfs::PollStatus> {
-        Ok(vfs::PollStatus {
-            read: true,
-            write: true,
-            error: false,
-        })
+    fn identity(&self) -> Option<usize> {
+        Some(self as *const Self as usize)
     }
+
+    fn read_link(&self) -> KResult<vfs::Link<'_>> {
+        let disk = self.disk_inode.read();
+        if disk.type_ != FileType::SYMLINK {
+            return Err(Errno::EINVAL);
+        }
+        let size = disk.size as usize;
+        drop(disk);
+        if size > 4096 {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        let mut bytes = vec![0; size];
+        let len = self._read_at(0, &mut bytes)?;
+        bytes.truncate(len);
+        Ok(vfs::Link::Path(
+            String::from_utf8(bytes).map_err(|_| Errno::EINVAL)?.into(),
+        ))
+    }
+
     /// the size returned here is logical size(entry num for directory), not the disk space used.
-    fn metadata(&self) -> vfs::Result<vfs::Metadata> {
+    fn metadata(&self) -> KResult<vfs::Metadata> {
         let disk_inode = self.disk_inode.read();
         let tagged = disk_inode.attr_magic == DiskINode::ATTR_MAGIC;
         Ok(vfs::Metadata {
             dev: 0,
             inode: self.id,
             size: match disk_inode.type_ {
-                FileType::File | FileType::SymLink => disk_inode.size as usize,
-                FileType::Dir => disk_inode.size as usize,
-                FileType::CharDevice => 0,
-                FileType::BlockDevice | FileType::NamedPipe => 0,
-                _ => panic!("Unknown file type"),
+                FileType::FILE | FileType::SYMLINK => disk_inode.size as usize,
+                FileType::DIR => disk_inode.size as usize,
+                FileType::CHAR => 0,
+                FileType::BLOCK | FileType::FIFO => 0,
+                _ => return Err(Errno::EIO),
             },
             mode: if tagged { disk_inode.mode } else { 0o755 },
-            type_: vfs::FileType::from(disk_inode.type_),
+            type_: disk_inode.type_.try_into()?,
             blocks: disk_inode.blocks as usize,
-            atime: disk_inode.atime,
-            mtime: disk_inode.mtime,
-            ctime: disk_inode.ctime,
+            atime: disk_inode.atime.into(),
+            mtime: disk_inode.mtime.into(),
+            ctime: disk_inode.ctime.into(),
             nlinks: disk_inode.nlinks as usize,
-            uid: if tagged { disk_inode.uid as usize } else { 0 },
-            gid: if tagged { disk_inode.gid as usize } else { 0 },
+            uid: if tagged { disk_inode.uid } else { 0 },
+            gid: if tagged { disk_inode.gid } else { 0 },
             blk_size: BLKSIZE,
             rdev: self.device_inode_id,
         })
     }
-    fn set_metadata(&self, metadata: &vfs::Metadata) -> vfs::Result<()> {
-        let mut disk_inode = self.disk_inode.write();
-        disk_inode.attr_magic = DiskINode::ATTR_MAGIC;
-        disk_inode.mode = metadata.mode;
-        disk_inode.uid = metadata.uid as u32;
-        disk_inode.gid = metadata.gid as u32;
-        disk_inode.atime = metadata.atime;
-        disk_inode.mtime = metadata.mtime;
-        disk_inode.ctime = metadata.ctime;
+    fn update(&self, change: vfs::Change<'_>) -> KResult<()> {
+        let mut disk = self.disk_inode.write();
+        if let vfs::Change::Accessed(time) = change {
+            if time.sec != vfs::Timestamp::from(disk.atime).sec {
+                disk.atime = time.whole_seconds().into();
+            }
+            return Ok(());
+        }
+        let tagged = disk.attr_magic == DiskINode::ATTR_MAGIC;
+        let current = vfs::Permissions {
+            uid: if tagged { disk.uid } else { 0 },
+            gid: if tagged { disk.gid } else { 0 },
+            mode: if tagged { disk.mode } else { 0o755 },
+            kind: disk.type_.try_into()?,
+        };
+        let patch = change.resolve(current)?;
+        if !tagged || patch.mode.is_some() || patch.uid.is_some() || patch.gid.is_some() {
+            disk.attr_magic = DiskINode::ATTR_MAGIC;
+            disk.mode = patch.mode.unwrap_or(current.mode);
+            disk.uid = patch.uid.unwrap_or(current.uid);
+            disk.gid = patch.gid.unwrap_or(current.gid);
+        }
+        if let Some(time) = patch.atime {
+            if time != disk.atime.into() {
+                disk.atime = time.into();
+            }
+        }
+        if let Some(time) = patch.mtime {
+            disk.mtime = time.into();
+        }
+        if patch.ctime.is_some() {
+            disk.ctime = patch.change_time(disk.ctime.into()).into();
+        }
         Ok(())
     }
-    fn sync_all(&self) -> vfs::Result<()> {
+    fn sync(&self) -> KResult<()> {
         let mut disk_inode = self.disk_inode.write();
         if disk_inode.dirty() {
             self.fs
@@ -736,59 +678,70 @@ impl vfs::INode for INodeImpl {
         }
         Ok(())
     }
-    fn sync_data(&self) -> vfs::Result<()> {
-        self.sync_all()
-    }
-    fn resize(&self, len: usize) -> vfs::Result<()> {
-        if self.disk_inode.read().type_ != FileType::File
-            && self.disk_inode.read().type_ != FileType::SymLink
+    fn resize(&self, len: usize) -> KResult<()> {
+        if self.disk_inode.read().type_ != FileType::FILE
+            && self.disk_inode.read().type_ != FileType::SYMLINK
         {
-            return Err(FsError::NotFile);
+            return Err(Errno::EISDIR);
         }
         self._resize(len)
     }
-    fn create2(
-        &self,
-        name: &str,
-        type_: vfs::FileType,
-        mode: u32,
-        data: usize,
-    ) -> vfs::Result<Arc<dyn vfs::INode>> {
+    fn create(&self, name: &str, attrs: Create<'_>) -> KResult<Arc<dyn Inode>> {
         let info = self.metadata()?;
         if info.type_ != vfs::FileType::Dir {
-            return Err(FsError::NotDir);
+            return Err(Errno::ENOTDIR);
+        }
+        attrs.validate()?;
+        if name.len() > MAX_FNAME_LEN {
+            return Err(Errno::ENAMETOOLONG);
         }
         if info.nlinks == 0 {
-            return Err(FsError::DirRemoved);
+            return Err(Errno::ENOENT);
         }
 
         // Ensure the name is not exist
         if self.get_file_inode_id(name).is_some() {
-            return Err(FsError::EntryExist);
+            return Err(Errno::EEXIST);
         }
 
-        // Create new INode
-        let inode = match type_ {
-            vfs::FileType::File => self.fs.new_inode_file()?,
-            vfs::FileType::NamedPipe => {
-                let node = self.fs.new_inode_file()?;
-                node.disk_inode.write().type_ = FileType::NamedPipe;
-                node
-            }
-            vfs::FileType::SymLink => self.fs.new_inode_symlink()?,
-            vfs::FileType::Dir => self.fs.new_inode_dir(self.id)?,
-            vfs::FileType::CharDevice => self.fs.new_inode_chardevice(data)?,
-            _ => return Err(vfs::FsError::InvalidParam),
+        let kind = match attrs.kind {
+            vfs::FileType::File => FileType::FILE,
+            vfs::FileType::NamedPipe => FileType::FIFO,
+            vfs::FileType::SymLink => FileType::SYMLINK,
+            vfs::FileType::Dir => FileType::DIR,
+            _ => return Err(Errno::EINVAL),
         };
-
-        inode.disk_inode.write().mode = mode as u16 & 0o7777;
+        let id = self.fs.alloc_block().ok_or(Errno::ENOSPC)?;
+        let mut disk = DiskINode::new(kind);
+        disk.mode = attrs.mode & 0o7777;
+        disk.uid = attrs.uid;
+        disk.gid = attrs.gid;
+        let initial = attrs.time.map(vfs::Timestamp::whole_seconds);
+        if let Some(time) = initial {
+            disk.atime = time.into();
+            disk.mtime = time.into();
+            disk.ctime = time.into();
+        }
+        let inode = self.fs._new_inode(id, Dirty::new_dirty(disk));
+        if kind == FileType::DIR {
+            inode.init_direntry(self.id)?;
+        }
+        if let Some(target) = attrs.target {
+            inode.write(0, target.as_bytes(), false)?;
+        }
         // Write new entry
         self.append_direntry(&DiskEntry {
             id: inode.id as u32,
             name: Str256::from(name),
         })?;
+        if let Some(time) = initial {
+            let mut parent = self.disk_inode.write();
+            parent.atime = time.into();
+            parent.mtime = time.into();
+            parent.ctime = time.max(parent.ctime.into()).into();
+        }
         inode.nlinks_inc();
-        if type_ == vfs::FileType::Dir {
+        if kind == FileType::DIR {
             inode.nlinks_inc(); //for .
             self.nlinks_inc(); //for ..
         }
@@ -796,25 +749,26 @@ impl vfs::INode for INodeImpl {
         Ok(inode)
     }
 
-    fn link(&self, name: &str, other: &Arc<dyn INode>) -> vfs::Result<()> {
+    fn link(&self, name: &str, other: &Arc<dyn Inode>) -> KResult<()> {
         let info = self.metadata()?;
         if info.type_ != vfs::FileType::Dir {
-            return Err(FsError::NotDir);
+            return Err(Errno::ENOTDIR);
         }
         if info.nlinks == 0 {
-            return Err(FsError::DirRemoved);
+            return Err(Errno::ENOENT);
         }
         if self.get_file_inode_id(name).is_some() {
-            return Err(FsError::EntryExist);
+            return Err(Errno::EEXIST);
         }
-        let child = other
-            .downcast_ref::<INodeImpl>()
-            .ok_or(FsError::NotSameFs)?;
+        if name.len() > MAX_FNAME_LEN {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        let child = other.downcast_ref::<INodeImpl>().ok_or(Errno::EXDEV)?;
         if !Arc::ptr_eq(&self.fs, &child.fs) {
-            return Err(FsError::NotSameFs);
+            return Err(Errno::EXDEV);
         }
         if child.metadata()?.type_ == vfs::FileType::Dir {
-            return Err(FsError::IsDir);
+            return Err(Errno::EISDIR);
         }
         self.append_direntry(&DiskEntry {
             id: child.id as u32,
@@ -823,35 +777,35 @@ impl vfs::INode for INodeImpl {
         child.nlinks_inc();
         Ok(())
     }
-    fn unlink(&self, name: &str) -> vfs::Result<()> {
+    fn unlink(&self, name: &str) -> KResult<()> {
         let info = self.metadata()?;
         if info.type_ != vfs::FileType::Dir {
-            return Err(FsError::NotDir);
+            return Err(Errno::ENOTDIR);
         }
         if info.nlinks == 0 {
-            return Err(FsError::DirRemoved);
+            return Err(Errno::ENOENT);
         }
         if name == "." {
-            return Err(FsError::IsDir);
+            return Err(Errno::EISDIR);
         }
         if name == ".." {
-            return Err(FsError::IsDir);
+            return Err(Errno::EISDIR);
         }
 
         let (inode_id, entry_id) = self
             .get_file_inode_and_entry_id(name)
-            .ok_or(FsError::EntryNotFound)?;
+            .ok_or(Errno::ENOENT)?;
         let inode = self.fs.get_inode(inode_id);
 
         let type_ = inode.disk_inode.read().type_;
-        if type_ == FileType::Dir {
+        if type_ == FileType::DIR {
             // only . and ..
             if inode.disk_inode.read().size as usize / DIRENT_SIZE > 2 {
-                return Err(FsError::DirNotEmpty);
+                return Err(Errno::ENOTEMPTY);
             }
         }
         inode.nlinks_dec();
-        if type_ == FileType::Dir {
+        if type_ == FileType::DIR {
             inode.nlinks_dec(); //for .
             self.nlinks_dec(); //for ..
         }
@@ -859,33 +813,34 @@ impl vfs::INode for INodeImpl {
 
         Ok(())
     }
-    fn move_(&self, old_name: &str, target: &Arc<dyn INode>, new_name: &str) -> vfs::Result<()> {
+    fn rename(&self, old_name: &str, target: &Arc<dyn Inode>, new_name: &str) -> KResult<()> {
         let info = self.metadata()?;
         if info.type_ != vfs::FileType::Dir {
-            return Err(FsError::NotDir);
+            return Err(Errno::ENOTDIR);
         }
         if info.nlinks == 0 {
-            return Err(FsError::DirRemoved);
+            return Err(Errno::ENOENT);
+        }
+        if new_name.len() > MAX_FNAME_LEN {
+            return Err(Errno::ENAMETOOLONG);
         }
         if old_name == "." {
-            return Err(FsError::IsDir);
+            return Err(Errno::EISDIR);
         }
         if old_name == ".." {
-            return Err(FsError::IsDir);
+            return Err(Errno::EISDIR);
         }
 
-        let dest = target
-            .downcast_ref::<INodeImpl>()
-            .ok_or(FsError::NotSameFs)?;
+        let dest = target.downcast_ref::<INodeImpl>().ok_or(Errno::EXDEV)?;
         let dest_info = dest.metadata()?;
         if !Arc::ptr_eq(&self.fs, &dest.fs) {
-            return Err(FsError::NotSameFs);
+            return Err(Errno::EXDEV);
         }
         if dest_info.type_ != vfs::FileType::Dir {
-            return Err(FsError::NotDir);
+            return Err(Errno::ENOTDIR);
         }
         if dest_info.nlinks == 0 {
-            return Err(FsError::DirRemoved);
+            return Err(Errno::ENOENT);
         }
         if let Some((_, id)) = dest.get_file_inode_and_entry_id(new_name) {
             dest.remove_direntry(id)?;
@@ -893,7 +848,7 @@ impl vfs::INode for INodeImpl {
 
         let (inode_id, entry_id) = self
             .get_file_inode_and_entry_id(old_name)
-            .ok_or(FsError::EntryNotFound)?;
+            .ok_or(Errno::ENOENT)?;
         if info.inode == dest_info.inode {
             // rename: in place modify name
             self.write_direntry(
@@ -919,76 +874,35 @@ impl vfs::INode for INodeImpl {
         }
         Ok(())
     }
-    fn find(&self, name: &str) -> vfs::Result<Arc<dyn vfs::INode>> {
+    fn find(&self, name: &str) -> KResult<Arc<dyn vfs::Inode>> {
         let info = self.metadata()?;
         if info.type_ != vfs::FileType::Dir {
-            return Err(FsError::NotDir);
+            return Err(Errno::ENOTDIR);
         }
-        let inode_id = self.get_file_inode_id(name).ok_or(FsError::EntryNotFound)?;
+        let inode_id = self.get_file_inode_id(name).ok_or(Errno::ENOENT)?;
         Ok(self.fs.get_inode(inode_id))
     }
-    fn get_entry(&self, id: usize) -> vfs::Result<String> {
-        if self.disk_inode.read().type_ != FileType::Dir {
-            return Err(FsError::NotDir);
-        }
-        if id >= self.disk_inode.read().size as usize / DIRENT_SIZE {
-            return Err(FsError::EntryNotFound);
-        };
-        let entry = self.read_direntry(id)?;
-        Ok(String::from(entry.name.as_ref()))
-    }
-
-    fn get_entry_with_metadata(&self, id: usize) -> vfs::Result<(Metadata, String)> {
-        if self.disk_inode.read().type_ != FileType::Dir {
-            return Err(FsError::NotDir);
-        }
-        if id >= self.disk_inode.read().size as usize / DIRENT_SIZE {
-            return Err(FsError::EntryNotFound);
-        };
-        let entry = self.read_direntry(id)?;
-        Ok((
-            self.fs.get_inode(entry.id as usize).metadata()?,
-            String::from(entry.name.as_ref()),
-        ))
-    }
-
-    fn list(&self) -> vfs::Result<Vec<(usize, String)>> {
+    fn list(&self) -> KResult<Vec<DirEntry>> {
         let info = self.metadata()?;
-        if info.type_ != rcore_fs::vfs::FileType::Dir {
-            return Err(FsError::NotDir);
+        if info.type_ != vfs::FileType::Dir {
+            return Err(Errno::ENOTDIR);
         }
-        Ok((0..)
+        (0..info.size / DIRENT_SIZE)
             .map(|i| {
-                self.get_entry_with_metadata(i)
-                    .map(|(metadata, name)| (metadata.inode, name))
+                let entry = self.read_direntry(i)?;
+                let inode = entry.id as usize;
+                let kind = self.fs.get_inode(inode).metadata()?.type_;
+                Ok(DirEntry {
+                    inode,
+                    kind,
+                    name: String::from(entry.name.as_ref()),
+                })
             })
-            .take_while(|result| result.is_ok())
-            .filter_map(|result| result.ok())
-            .collect())
+            .collect()
     }
 
-    fn io_control(&self, _cmd: u32, _data: usize) -> vfs::Result<usize> {
-        if self.metadata().unwrap().type_ != vfs::FileType::CharDevice {
-            return Err(FsError::IOCTLError);
-        }
-        let device_inodes = self.fs.device_inodes.read();
-        let device_inode = device_inodes.get(&self.device_inode_id);
-        match device_inode {
-            Some(x) => x.io_control(_cmd, _data),
-            None => {
-                kwarn!("cannot find corresponding device inode in call_inoctl");
-                Err(FsError::IOCTLError)
-            }
-        }
-    }
-    fn mmap(&self, _area: MMapArea) -> vfs::Result<()> {
-        Err(FsError::NotSupported)
-    }
-    fn fs(&self) -> Arc<dyn vfs::FileSystem> {
-        self.fs.clone()
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
+    fn fs(&self) -> Option<Arc<dyn vfs::FileSystem>> {
+        Some(self.fs.clone())
     }
 }
 
@@ -996,7 +910,7 @@ impl Debug for INodeImpl {
     fn fmt(&self, f: &mut Formatter) -> Result<(), Error> {
         write!(
             f,
-            "INode {{ id: {}, disk: {:?} }}",
+            "Inode {{ id: {}, disk: {:?} }}",
             self.id, self.disk_inode
         )
     }
@@ -1005,7 +919,7 @@ impl Debug for INodeImpl {
 impl Drop for INodeImpl {
     /// Auto sync when drop
     fn drop(&mut self) {
-        self.sync_all()
+        self.sync()
             .expect("Failed to sync when dropping the SimpleFileSystem Inode");
         if self.disk_inode.read().nlinks == 0 {
             self._resize(0).unwrap();
@@ -1021,8 +935,7 @@ trait BitsetAlloc {
 
 impl BitsetAlloc for BitVec<u8, Lsb0> {
     fn alloc(&mut self) -> Option<usize> {
-        // TODO: more efficient
-        let id = (0..self.len()).find(|&i| self[i]);
+        let id = self.first_one();
         if let Some(id) = id {
             self.set(id, false);
         }
@@ -1030,27 +943,17 @@ impl BitsetAlloc for BitVec<u8, Lsb0> {
     }
 }
 
-impl AsBuf for BitVec<u8, Lsb0> {
-    fn as_buf(&self) -> &[u8] {
-        self.as_raw_slice()
-    }
-    fn as_buf_mut(&mut self) -> &mut [u8] {
-        self.as_raw_mut_slice()
-    }
-}
-
-impl AsBuf for [u8; BLKSIZE] {}
-
-impl From<FileType> for vfs::FileType {
-    fn from(t: FileType) -> Self {
-        match t {
-            FileType::File => vfs::FileType::File,
-            FileType::NamedPipe => vfs::FileType::NamedPipe,
-            FileType::SymLink => vfs::FileType::SymLink,
-            FileType::Dir => vfs::FileType::Dir,
-            FileType::CharDevice => vfs::FileType::CharDevice,
-            FileType::BlockDevice => vfs::FileType::BlockDevice,
-            _ => panic!("unknown file type"),
-        }
+impl TryFrom<FileType> for vfs::FileType {
+    type Error = Errno;
+    fn try_from(t: FileType) -> KResult<Self> {
+        Ok(match t {
+            FileType::FILE => vfs::FileType::File,
+            FileType::FIFO => vfs::FileType::NamedPipe,
+            FileType::SYMLINK => vfs::FileType::SymLink,
+            FileType::DIR => vfs::FileType::Dir,
+            FileType::CHAR => vfs::FileType::CharDevice,
+            FileType::BLOCK => vfs::FileType::BlockDevice,
+            _ => return Err(Errno::EIO),
+        })
     }
 }

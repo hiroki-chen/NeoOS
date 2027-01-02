@@ -14,11 +14,11 @@ use smoltcp::{
 
 use super::echo::Echo;
 use crate::sync::mutex::SpinLock as Mutex;
+use crate::vfs::PollStatus;
 use crate::{
     error::{Errno, KResult},
     sys::SocketOptions,
 };
-use rcore_fs::vfs::PollStatus;
 
 use super::{
     NetNamespace, Network, Shutdown, Socket as SocketTrait, SocketType, SocketWrapper,

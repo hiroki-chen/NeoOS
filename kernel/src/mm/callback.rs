@@ -2,13 +2,13 @@
 
 use core::{fmt::Debug, marker::PhantomData, ops::Range};
 
+use crate::vfs::Inode;
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
-use rcore_fs::vfs::INode;
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::{
     arch::{mm::paging::PageTableBehaviors, PAGE_SIZE},
-    error::{fserror_to_kerror, KResult},
+    error::KResult,
     memory::{page_frame_number, FrameAlloc, KernelFrameAllocator},
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
@@ -123,7 +123,7 @@ pub enum FileMapMode {
 
 #[derive(Clone)]
 pub struct FileArenaCallback {
-    pub file: Arc<dyn INode>,
+    pub file: Arc<dyn Inode>,
     pub mode: FileMapMode,
     /// The frames of a shared mapping. Without it each page table owns its
     /// frames, as in a private mapping.
@@ -308,7 +308,6 @@ impl FileArenaCallback {
             return None;
         }
         self.file
-            .as_any_ref()
             .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>()?
             .cached_page(offset as usize)
     }
@@ -328,7 +327,6 @@ impl FileArenaCallback {
         super::shared::read(&*self.file, file_offset as usize, &mut dst[..len], |dst| {
             self.file.read_at(file_offset as usize, dst)
         })
-        .map_err(fserror_to_kerror)
     }
 }
 

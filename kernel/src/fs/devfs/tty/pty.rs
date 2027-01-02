@@ -5,9 +5,9 @@ use crate::{
     fs::{
         devfs::{DeviceFilesystem, DEVPTS_ID},
         epoll::EdgeSource,
-        file::{File, FileObject, FileType as Kind},
+        file::{File, FileObject, OpenContext, OpenFile},
     },
-    process::{thread::Thread, Process},
+    process::thread::Thread,
     syscall::Oflags,
 };
 use alloc::{string::ToString, sync::Weak};
@@ -42,7 +42,7 @@ pub(super) struct SudoStamp {
 
 pub struct Session {
     pub id: u64,
-    terminal: Mutex<Weak<TtyInode>>,
+    terminal: Mutex<Weak<Tty>>,
 }
 
 impl Session {
@@ -53,7 +53,7 @@ impl Session {
         })
     }
 
-    fn tty(&self) -> Option<Arc<TtyInode>> {
+    fn tty(&self) -> Option<Arc<Tty>> {
         self.terminal
             .lock()
             .upgrade()
@@ -65,13 +65,13 @@ impl Session {
             return (0, -1);
         };
         let dev = match tty.number {
-            Some(n) => make_rdev(136 + n / 256, n % 256),
-            None => make_rdev(5, 0),
+            Some(n) => make_dev(136 + n / 256, n % 256),
+            None => make_dev(5, 0),
         };
         (dev, tty.foreground() as i64)
     }
 
-    pub fn attach(&self, tty: &Arc<TtyInode>, group: u64) -> KResult<()> {
+    pub fn attach(&self, tty: &Arc<Tty>, group: u64) -> KResult<()> {
         let mut binding = self.terminal.lock();
         if let Some(old) = binding.upgrade() {
             if old.input.lock().sid == self.id && !Arc::ptr_eq(&old, tty) {
@@ -128,60 +128,117 @@ pub(super) fn service_hangups() {
     }
 }
 
-pub enum Pty {
+pub enum TerminalNode {
+    Console,
     Controlling,
     Multiplexer(Weak<DeviceFilesystem>),
-    Node(Arc<TtyInode>),
-    Master(Arc<TtyInode>, Arc<DeviceFilesystem>),
-    Slave(Arc<TtyInode>),
+    Node(Arc<Tty>),
 }
 
-pub fn open(inode: Arc<dyn INode>, process: &mut Process, noctty: bool) -> KResult<Arc<dyn INode>> {
-    let tty = match inode.as_any_ref().downcast_ref::<Pty>() {
-        Some(Pty::Multiplexer(fs)) => {
-            let pts = fs.upgrade().ok_or(Errno::ENODEV)?;
-            let mut nodes = pts.mount_point.children.write();
-            let n = (0..LIMIT)
-                .find(|n| !nodes.contains_key(&n.to_string()))
-                .ok_or(Errno::ENOSPC)?;
-            let tty = Arc::new(TtyInode {
-                number: Some(n),
-                input: Line::new(Input {
-                    locked: true,
-                    uid: process.creds.uid.effective as usize,
-                    gid: process.creds.gid.effective as usize,
-                    mode: 0o620,
-                    ..Input::default()
-                }),
-            });
-            nodes.insert(n.to_string(), Arc::new(Pty::Node(tty.clone())));
-            return Ok(Arc::new(Pty::Master(tty, pts.clone())));
-        }
-        Some(Pty::Node(tty)) => tty.clone(),
-        Some(Pty::Controlling) => {
-            if process.detached {
-                return Err(Errno::ENXIO);
+pub enum Pty {
+    Master(Arc<Tty>, Arc<DeviceFilesystem>),
+    Slave(Arc<Tty>),
+}
+
+impl Inode for TerminalNode {
+    fn open(&self, ctx: &mut OpenContext) -> KResult<OpenFile> {
+        let tty = match self {
+            Self::Console => return Ok(OpenFile::Console(TTY.clone())),
+            Self::Multiplexer(fs) => {
+                let pts = fs.upgrade().ok_or(Errno::ENODEV)?;
+                let mut nodes = pts.mount_point.children.write();
+                let n = (0..LIMIT)
+                    .find(|n| !nodes.contains_key(&n.to_string()))
+                    .ok_or(Errno::ENOSPC)?;
+                let tty = Arc::new(Tty {
+                    number: Some(n),
+                    input: Line::new(Input {
+                        locked: true,
+                        uid: ctx.creds.uid.effective,
+                        gid: ctx.creds.gid.effective,
+                        mode: 0o620,
+                        ..Input::default()
+                    }),
+                });
+                nodes.insert(n.to_string(), Arc::new(Self::Node(tty.clone())));
+                return Ok(OpenFile::Pty(Arc::new(Pty::Master(tty, pts.clone()))));
             }
-            process.session.tty().ok_or(Errno::ENXIO)?
+            Self::Node(tty) => tty.clone(),
+            Self::Controlling => {
+                let process = ctx.thread.parent.lock();
+                if process.detached {
+                    return Err(Errno::ENXIO);
+                }
+                process.session.tty().ok_or(Errno::ENXIO)?
+            }
+        };
+        if tty.number.is_none() {
+            ctx.node = Arc::new(Self::Console);
+            return Ok(OpenFile::Console(tty));
         }
-        _ => return Ok(inode),
-    };
-    if tty.number.is_none() {
-        return Ok(tty);
-    }
-    let end = tty.open_slave()?;
-    if !noctty && process.process_id == process.session.id && process.session.tty().is_none() {
-        // Opening a terminal already owned by another session is permitted,
-        // but acquiring it as a controlling terminal is not.
-        if process
-            .session
-            .attach(&tty, process.process_group_id)
-            .is_ok()
+        let end = tty.open_slave()?;
+        ctx.node = Arc::new(Self::Node(tty.clone()));
+        let mut process = ctx.thread.parent.lock();
+        if !ctx.flags.contains(Oflags::NOCTTY)
+            && process.process_id == process.session.id
+            && process.session.tty().is_none()
         {
-            process.detached = false;
+            // Opening a terminal already owned by another session is permitted,
+            // but acquiring it as a controlling terminal is not.
+            if process
+                .session
+                .attach(&tty, process.process_group_id)
+                .is_ok()
+            {
+                process.detached = false;
+            }
         }
+        Ok(OpenFile::Pty(end))
     }
-    Ok(end)
+    fn metadata(&self) -> KResult<Metadata> {
+        let mut meta = TTY.metadata()?;
+        match self {
+            Self::Console => (),
+            Self::Controlling => {
+                meta.mode = 0o666;
+                meta.inode = *TTY_INODE;
+                meta.rdev = make_dev(5, 0);
+            }
+            Self::Multiplexer(_) => {
+                meta.mode = 0o666;
+                meta.inode = *PTMX_INODE;
+                meta.rdev = make_dev(5, 2);
+            }
+            Self::Node(tty) => {
+                let n = tty.number.unwrap();
+                meta.dev = DEVPTS_ID;
+                meta.inode = 2 + n;
+                meta.rdev = make_dev(136 + n / 256, n % 256);
+                let state = tty.input.lock();
+                meta.uid = state.uid;
+                meta.gid = state.gid;
+                meta.mode = state.mode;
+            }
+        }
+        Ok(meta)
+    }
+    fn update(&self, change: crate::vfs::Change<'_>) -> KResult<()> {
+        if let Self::Node(tty) = self {
+            let mut state = tty.input.lock();
+            let patch = change.resolve(crate::vfs::Permissions {
+                uid: state.uid,
+                gid: state.gid,
+                mode: state.mode,
+                kind: FileType::CharDevice,
+            })?;
+            state.uid = patch.uid.unwrap_or(state.uid);
+            state.gid = patch.gid.unwrap_or(state.gid);
+            state.mode = patch.mode.unwrap_or(state.mode);
+        } else {
+            change.resolve(self.metadata()?.permissions())?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Pty {
@@ -206,13 +263,12 @@ impl Drop for Pty {
                     state.set_flow(false, true, false);
                 }
             }
-            _ => (),
         }
     }
 }
 
-impl TtyInode {
-    fn open_slave(self: &Arc<Self>) -> KResult<Arc<dyn INode>> {
+impl Tty {
+    fn open_slave(self: &Arc<Self>) -> KResult<Arc<Pty>> {
         let mut state = self.input.lock();
         if state.locked || state.hung_up {
             return Err(Errno::EIO);
@@ -303,11 +359,11 @@ impl TtyInode {
             TIOCGPTPEER if master => {
                 let flags = Oflags::from_bits_truncate(arg);
                 let file = File::new(
-                    self.open_slave()?,
+                    Arc::new(TerminalNode::Node(self.clone())),
                     &alloc::format!("/dev/pts/{}", self.number.unwrap()),
                     flags.contains(Oflags::CLOEXEC),
                     flags.to_open_options(),
-                    Kind::CONVENTIONAL,
+                    OpenFile::Pty(self.open_slave()?),
                 );
                 return thread
                     .parent
@@ -498,9 +554,7 @@ impl TtyInode {
             _ => (),
         }
         self.validate_ioctl(cmd, arg)?;
-        let result = self
-            .io_control(cmd, arg as usize)
-            .map_err(crate::error::fserror_to_kerror);
+        let result = self.io_control(cmd, arg as usize);
         if self.number.is_some() {
             self.deliver();
         }
@@ -509,21 +563,20 @@ impl TtyInode {
 }
 
 impl Pty {
-    pub fn endpoint(&self) -> (&Arc<TtyInode>, bool) {
+    pub fn endpoint(&self) -> (&Arc<Tty>, bool) {
         match self {
             Self::Master(tty, _) => (tty, true),
-            Self::Slave(tty) | Self::Node(tty) => (tty, false),
-            Self::Controlling | Self::Multiplexer(_) => unreachable!("unopened terminal alias"),
+            Self::Slave(tty) => (tty, false),
         }
     }
 
-    pub fn hung_up(&self) -> bool {
+    pub fn readiness(&self) -> (PollStatus, bool) {
         let (tty, master) = self.endpoint();
         let state = tty.input.lock();
         if master {
-            state.slaves_closed()
+            (state.master_status(), state.slaves_closed())
         } else {
-            state.hung_up
+            (state.terminal_status(), state.hung_up)
         }
     }
 
@@ -668,61 +721,5 @@ impl EdgeSource for Pty {
 
     fn subscribe(&self, events: u16, poller: &Poller) {
         self.endpoint().0.input.subscribe(events, poller);
-    }
-}
-
-impl INode for Pty {
-    fn read_at(&self, _: usize, _: &mut [u8]) -> rcore_fs::vfs::Result<usize> {
-        Err(FsError::NotSupported)
-    }
-    fn write_at(&self, _: usize, _: &[u8]) -> rcore_fs::vfs::Result<usize> {
-        Err(FsError::NotSupported)
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-    fn poll(&self) -> rcore_fs::vfs::Result<PollStatus> {
-        let (tty, master) = self.endpoint();
-        let state = tty.input.lock();
-        Ok(if master {
-            state.master_status()
-        } else {
-            state.terminal_status()
-        })
-    }
-    fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
-        let mut meta = TTY.metadata()?;
-        match self {
-            Self::Controlling => {
-                meta.mode = 0o666;
-                meta.inode = *TTY_INODE;
-                meta.rdev = make_rdev(5, 0);
-            }
-            Self::Multiplexer(_) | Self::Master(..) => {
-                meta.mode = 0o666;
-                meta.inode = *PTMX_INODE;
-                meta.rdev = make_rdev(5, 2);
-            }
-            Self::Node(tty) | Self::Slave(tty) => {
-                let n = tty.number.unwrap();
-                meta.dev = DEVPTS_ID;
-                meta.inode = 2 + n;
-                meta.rdev = make_rdev(136 + n / 256, n % 256);
-                let state = tty.input.lock();
-                meta.uid = state.uid;
-                meta.gid = state.gid;
-                meta.mode = state.mode;
-            }
-        }
-        Ok(meta)
-    }
-    fn set_metadata(&self, meta: &Metadata) -> rcore_fs::vfs::Result<()> {
-        if let Self::Node(tty) | Self::Slave(tty) = self {
-            let mut state = tty.input.lock();
-            state.uid = meta.uid;
-            state.gid = meta.gid;
-            state.mode = meta.mode;
-        }
-        Ok(())
     }
 }

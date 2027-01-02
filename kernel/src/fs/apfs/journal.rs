@@ -5,11 +5,11 @@
 //! Old records can be reused once the new APFS checkpoint is durable.
 use super::{AppleFileSystem, AppleFileSystemInode, Device, DrecFlags, JDrecVal, JOURNAL_SIZE};
 use crate::error::{Errno, KResult};
+use crate::vfs::{Create, FileSystem, FileType, FsInfo, Inode};
 use crate::{function, kinfo};
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::ops::Range;
 use crc::{Crc, Table, CRC_32_ISO_HDLC};
-use rcore_fs::vfs::{FileSystem, FileType, FsError, FsInfo, INode, Result as FsResult};
 
 #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
 #[path = "journal_stats.rs"]
@@ -218,14 +218,14 @@ pub(super) struct Record {
 }
 
 impl Record {
-    pub(super) fn new(op: u8, id: u64, arg: u64, bytes: &[u8]) -> FsResult<Self> {
+    pub(super) fn new(op: u8, id: u64, arg: u64, bytes: &[u8]) -> KResult<Self> {
         if bytes.len() > MAX_RECORD {
-            return Err(FsError::InvalidParam);
+            return Err(Errno::EINVAL);
         }
         let mut payload = Vec::new();
         payload
             .try_reserve_exact(bytes.len())
-            .map_err(|_| FsError::NoDeviceSpace)?;
+            .map_err(|_| Errno::ENOSPC)?;
         payload.extend_from_slice(bytes);
         Ok(Self::from_payload(op, id, arg, payload))
     }
@@ -590,9 +590,9 @@ impl Journal {
 
     /// Only call after flushing the new native checkpoint and switching all
     /// references off the retired log. Never erase the tail to reclaim it.
-    pub(super) fn checkpointed(&mut self, dev: &dyn Device, xid: u64) -> FsResult<()> {
+    pub(super) fn checkpointed(&mut self, dev: &dyn Device, xid: u64) -> KResult<()> {
         if self.phase != Phase::Published || !self.pending.is_empty() || xid <= self.xid {
-            return Err(FsError::DeviceError);
+            return Err(Errno::EIO);
         }
         self.xid = xid;
         // With both headers reset we can reuse the first record without
@@ -600,33 +600,46 @@ impl Journal {
         for _ in 0..2 {
             if self.publish(dev, window(&self.held).start).is_err() {
                 self.fail();
-                return Err(FsError::DeviceError);
+                return Err(Errno::EIO);
             }
         }
         Ok(())
     }
 
-    pub(super) fn append(&mut self, dev: &dyn Device, mut record: Record) -> FsResult<usize> {
+    pub(super) fn append(&mut self, dev: &dyn Device, record: Record) -> KResult<usize> {
+        self.append_batch(dev, [record])
+    }
+
+    // A create and its owner must enter the recoverable prefix together.
+    fn append_batch<const N: usize>(
+        &mut self,
+        dev: &dyn Device,
+        records: [Record; N],
+    ) -> KResult<usize> {
         if self.phase == Phase::Failed {
-            return Err(FsError::DeviceError);
+            return Err(Errno::EIO);
         }
-        if record.len() > self.remaining() {
-            return Err(FsError::NoDeviceSpace);
+        let len = records.iter().map(Record::len).sum::<usize>();
+        if len > self.remaining() {
+            return Err(Errno::ENOSPC);
         }
-        let user_change = !matches!(record.header[4], WRITE | RESERVE_CNID);
-        let end = self.end + record.len();
-        let physical = self.start + self.end + HEADER;
-        let first = self.pending.first().map_or(self.end, Record::pos);
-        self.pending
-            .try_reserve(1)
-            .map_err(|_| FsError::NoDeviceSpace)?;
-        record.finalize(self.end);
-        self.pending.push(record);
+        let user_change = records
+            .iter()
+            .any(|r| !matches!(r.header[4], WRITE | RESERVE_CNID));
+        let mut end = self.end;
+        let physical = self.start + end + HEADER;
+        let first = self.pending.first().map_or(end, Record::pos);
+        let before = self.pending.len();
+        self.pending.try_reserve(N).map_err(|_| Errno::ENOSPC)?;
+        for mut record in records {
+            record.finalize(end);
+            end += record.len();
+            self.pending.push(record);
+        }
         if end - first >= BATCH {
-            // Neither the cursor nor the inode may expose a triggering
-            // record on failure. Earlier buffered bytes remain readable.
+            // Earlier buffered bytes remain readable after a failed transfer.
             if let Err(err) = self.stage(dev, &[]) {
-                self.pending.pop();
+                self.pending.truncate(before);
                 return Err(err);
             }
             self.pending.clear();
@@ -638,14 +651,14 @@ impl Journal {
         Ok(physical)
     }
 
-    pub(super) fn flush(&mut self, dev: &dyn Device) -> FsResult<()> {
+    pub(super) fn flush(&mut self, dev: &dyn Device) -> KResult<()> {
         self.drain_pages(dev)?;
         self.flush_with(dev, &mut [])
     }
 
     /// Wait for all body DMA before releasing any pending snapshots.
     /// A device can stage multiple transfers without intervening flushes.
-    fn stage(&mut self, dev: &dyn Device, frames: &[Record]) -> FsResult<()> {
+    fn stage(&mut self, dev: &dyn Device, frames: &[Record]) -> KResult<()> {
         #[cfg(all(target_os = "none", feature = "apfs_io_stats"))]
         let polls = status_polls();
         let result = write_records(dev, self.start, &self.pending).and_then(|()| {
@@ -661,10 +674,10 @@ impl Journal {
                 Ok(())
             }
             // No commit header has been issued. Retry the same suffix.
-            Err(Errno::ENOSPC) => Err(FsError::NoDeviceSpace),
+            Err(Errno::ENOSPC) => Err(Errno::ENOSPC),
             Err(_) => {
                 self.fail();
-                Err(FsError::DeviceError)
+                Err(Errno::EIO)
             }
         }
     }
@@ -672,9 +685,9 @@ impl Journal {
     /// One publication covers already staged batches, the remaining
     /// memory suffix and any direct writes. Direct callers update their
     /// inode only after the second barrier succeeds.
-    fn flush_with(&mut self, dev: &dyn Device, frames: &mut [Record]) -> FsResult<()> {
+    fn flush_with(&mut self, dev: &dyn Device, frames: &mut [Record]) -> KResult<()> {
         if self.phase == Phase::Failed {
-            return Err(FsError::DeviceError);
+            return Err(Errno::EIO);
         }
         let mut end = self.end;
         if !self.pending.is_empty() || !frames.is_empty() {
@@ -683,7 +696,7 @@ impl Journal {
                 end += record.len();
             }
             if end > window(&self.held).end {
-                return Err(FsError::NoDeviceSpace);
+                return Err(Errno::ENOSPC);
             }
             self.stage(dev, frames)?;
         } else if self.phase == Phase::Published {
@@ -693,7 +706,7 @@ impl Journal {
             // The last flush may have reached disk. Never recycle this
             // suffix before recovery selects the durable header.
             self.fail();
-            return Err(FsError::DeviceError);
+            return Err(Errno::EIO);
         }
         self.pending.clear();
         Ok(())
@@ -702,7 +715,7 @@ impl Journal {
     fn replay(
         &self,
         dev: &dyn Device,
-        mut apply: impl FnMut(u8, u64, u64, usize, &[u8]) -> FsResult<()>,
+        mut apply: impl FnMut(u8, u64, u64, usize, &[u8]) -> KResult<()>,
     ) -> KResult<()> {
         let mut record = vec![0; SECTOR];
         for run in [self.held.clone(), window(&self.held).start..self.end] {
@@ -751,19 +764,19 @@ impl AppleFileSystemInode {
 
     /// Keep individual frames readable by earlier kernels. Including each
     /// header in the 1 MiB limit fits one full frame in one AHCI request.
-    pub fn write_direct_at(&self, offset: usize, buf: &[u8]) -> FsResult<usize> {
-        let data = self.data.as_ref().ok_or(FsError::NotFile)?;
+    pub fn write_direct_at(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
+        let data = self.data.as_ref().ok_or(Errno::EISDIR)?;
         if buf.is_empty() || !cfg!(feature = "apfs_write") || self.apfs.journal.read().is_none() {
-            return self.write_at(offset, buf);
+            return self.write(offset, buf, false);
         }
         let buf = &buf[..buf.len().min(4 * MAX_RECORD)];
-        offset.checked_add(buf.len()).ok_or(FsError::InvalidParam)?;
+        offset.checked_add(buf.len()).ok_or(Errno::EINVAL)?;
         // Copy once, before locking. A source page fault can re-enter this
         // inode. No user memory is referenced while the device is active.
         let mut frames = Vec::new();
         frames
             .try_reserve_exact(buf.len().div_ceil(MAX_RECORD - HEADER))
-            .map_err(|_| FsError::NoDeviceSpace)?;
+            .map_err(|_| Errno::ENOSPC)?;
         let mut logical = offset;
         for chunk in buf.chunks(MAX_RECORD - HEADER) {
             frames.push(Record::new(WRITE, self.id, logical as u64, chunk)?);
@@ -776,10 +789,10 @@ impl AppleFileSystemInode {
             // An unlinked open file has no persistent name to replay.
             drop(inode);
             drop(transaction);
-            return self.write_at(offset, buf);
+            return self.write(offset, buf, false);
         }
         let mut guard = self.apfs.journal.write();
-        let log = guard.as_mut().ok_or(FsError::DeviceError)?;
+        let log = guard.as_mut().ok_or(Errno::EIO)?;
         // Order all earlier writes before the direct publication, including
         // dirty pages of this inode. Share the direct write's barrier pair.
         log.drain_pages(&*self.apfs.device)?;
@@ -798,6 +811,27 @@ impl AppleFileSystemInode {
         }
         self.apfs.changed(&[self.id]);
         Ok(buf.len())
+    }
+}
+
+pub(super) fn attributes(uid: u32, gid: u32, mtime: u64, ctime: u64, atime: u64) -> [u8; 32] {
+    let mut data = [0; 32];
+    data[..4].copy_from_slice(&uid.to_le_bytes());
+    data[4..8].copy_from_slice(&gid.to_le_bytes());
+    data[8..16].copy_from_slice(&mtime.to_le_bytes());
+    data[16..24].copy_from_slice(&ctime.to_le_bytes());
+    data[24..].copy_from_slice(&atime.to_le_bytes());
+    data
+}
+
+fn restore_attributes(inode: &mut super::JInodeVal, mode: u16, data: &[u8]) {
+    inode.mode = mode;
+    inode.owner = word(data, 0) as u32;
+    inode.group = (word(data, 0) >> 32) as u32;
+    inode.mod_time = word(data, 8);
+    inode.change_time = word(data, 16);
+    if data.len() == 32 {
+        inode.access_time = word(data, 24);
     }
 }
 
@@ -822,21 +856,20 @@ impl AppleFileSystem {
         };
         let root = self.root_inode();
         let volume = &root
-            .as_any_ref()
             .downcast_ref::<AppleFileSystemInode>()
             .ok_or(Errno::EINVAL)?
             .volumn;
-        let inode = |id, ty: DrecFlags| -> FsResult<Arc<dyn INode>> {
+        let inode = |id, ty: DrecFlags| -> KResult<Arc<dyn Inode>> {
             Ok(self
                 .get_inode(&JDrecVal::new(id, 0, ty.bits()), &volume.name)
-                .map_err(|_| FsError::DeviceError)?)
+                .map_err(|_| Errno::EIO)?)
         };
         // Attach only after replay, so importing the base image and applying
         // committed records cannot recursively append to the log.
         journal.replay(&*self.device, |op, id, arg, physical, data| {
             let file = || inode(id, DrecFlags::DT_REG);
             let dir = || inode(id, DrecFlags::DT_DIR);
-            let name = || core::str::from_utf8(data).map_err(|_| FsError::InvalidParam);
+            let name = || core::str::from_utf8(data).map_err(|_| Errno::EINVAL);
             match op {
                 RESERVE_CNID if id >= 16 && id < super::meta::OBJ_ID_MASK && data.is_empty() => {
                     volume.occupied_inode_numbers.write().insert(id);
@@ -848,15 +881,14 @@ impl AppleFileSystem {
                         MKSOCK => FileType::Socket,
                         _ => FileType::Dir,
                     };
-                    dir()?.create(name()?, ty, arg as u32)?;
+                    dir()?.create(name()?, Create::root(ty, arg as u16))?;
                 }
                 SYMLINK => {
-                    let (entry, target) = name()?.split_once('\0').ok_or(FsError::InvalidParam)?;
-                    dir()?
-                        .as_any_ref()
-                        .downcast_ref::<AppleFileSystemInode>()
-                        .ok_or(FsError::DeviceError)?
-                        .symlink(entry, target, arg as u32, (arg >> 32) as u32)?;
+                    let (entry, target) = name()?.split_once('\0').ok_or(Errno::EINVAL)?;
+                    dir()?.create(
+                        entry,
+                        Create::symlink(target, arg as u32, (arg >> 32) as u32),
+                    )?;
                 }
                 WRITE => AppleFileSystemInode::map_disk_range(
                     &file()?,
@@ -874,17 +906,14 @@ impl AppleFileSystem {
                         SYMLINK_ATTR => inode(id, DrecFlags::DT_LNK)?,
                         _ => dir()?,
                     };
-                    let mut meta = node.metadata()?;
-                    meta.mode = arg as u16;
-                    meta.uid = word(data, 0) as u32 as usize;
-                    meta.gid = (word(data, 0) >> 32) as usize;
-                    meta.mtime = super::get_timespec(word(data, 8));
-                    meta.ctime = super::get_timespec(word(data, 16));
-                    // Older logs only carried mtime and ctime.
-                    if data.len() == 32 {
-                        meta.atime = super::get_timespec(word(data, 24));
-                    }
-                    node.set_metadata(&meta)?;
+                    // Replay restores the exact recorded ctime. A replayed
+                    // create was assigned the current boot's clock.
+                    let node = node
+                        .downcast_ref::<AppleFileSystemInode>()
+                        .ok_or(Errno::EIO)?;
+                    let mut inode = node.inode_inner.write();
+                    restore_attributes(&mut inode, arg as u16, data);
+                    self.changed(&[id]);
                 }
                 RESIZE => file()?.resize(arg as usize)?,
                 LINK => {
@@ -899,10 +928,10 @@ impl AppleFileSystem {
                 }
                 UNLINK => dir()?.unlink(name()?)?,
                 MOVE => {
-                    let (from, to) = name()?.split_once('\0').ok_or(FsError::InvalidParam)?;
-                    dir()?.move_(from, &inode(arg, DrecFlags::DT_DIR)?, to)?;
+                    let (from, to) = name()?.split_once('\0').ok_or(Errno::EINVAL)?;
+                    dir()?.rename(from, &inode(arg, DrecFlags::DT_DIR)?, to)?;
                 }
-                _ => return Err(FsError::InvalidParam),
+                _ => return Err(Errno::EINVAL),
             }
             Ok(())
         })?;
@@ -943,16 +972,16 @@ impl AppleFileSystem {
         true
     }
 
-    pub(super) fn sync_journal(&self) -> FsResult<()> {
+    pub(super) fn sync_journal(&self) -> KResult<()> {
         use core::sync::atomic::Ordering;
         let _freeze = self.transaction.write();
         if let Some(log) = self.journal.write().as_mut() {
             return log.flush(&*self.device);
         }
         if self.modified.load(Ordering::Acquire) {
-            return Err(FsError::NotSupported);
+            return Err(Errno::EOPNOTSUPP);
         }
-        self.device.sync().map_err(|_| FsError::DeviceError)
+        self.device.sync().map_err(|_| Errno::EIO)
     }
 
     /// Called from the scheduler loop, never from the timer interrupt.
@@ -973,7 +1002,7 @@ impl AppleFileSystem {
             .as_mut()
             .filter(|log| log.phase != Phase::Failed)
         {
-            if let Err(FsError::DeviceError) = log.flush(&*self.device) {
+            if let Err(Errno::EIO) = log.flush(&*self.device) {
                 kinfo!("APFS journal writeback failed, remount required");
             } else if self.device.supports_checkpoints()
                 && log.pressure() != Pressure::Normal
@@ -987,7 +1016,47 @@ impl AppleFileSystem {
         true
     }
 
-    pub(super) fn record(&self, op: u8, id: u64, arg: u64, data: &[u8]) -> FsResult<()> {
+    pub(super) fn record_create(
+        &self,
+        op: u8,
+        parent: u64,
+        id: u64,
+        name: &str,
+        attrs: Create<'_>,
+        now: u64,
+    ) -> KResult<()> {
+        let mut journal = self.journal.write();
+        let Some(log) = journal.as_mut() else {
+            return Ok(());
+        };
+        let owner = u64::from(attrs.uid) | (u64::from(attrs.gid) << 32);
+        if let Some(target) = attrs.target {
+            let payload = alloc::format!("{name}\0{target}");
+            log.append(
+                &*self.device,
+                Record::new(SYMLINK, parent, owner, payload.as_bytes())?,
+            )?;
+        } else {
+            let mode = u64::from(attrs.mode);
+            let create = Record::new(op, parent, mode, name.as_bytes())?;
+            if owner == 0 && attrs.time.is_none() {
+                log.append(&*self.device, create)?;
+            } else {
+                let attr = match op {
+                    MKDIR => DIR_ATTR,
+                    MKFIFO => FIFO_ATTR,
+                    MKSOCK => SOCKET_ATTR,
+                    _ => FILE_ATTR,
+                };
+                let data = attributes(attrs.uid, attrs.gid, now, now, now);
+                let set = Record::new(attr, id, mode, &data)?;
+                log.append_batch(&*self.device, [create, set])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record(&self, op: u8, id: u64, arg: u64, data: &[u8]) -> KResult<()> {
         if let Some(log) = self.journal.write().as_mut() {
             log.append(&*self.device, Record::new(op, id, arg, data)?)?;
         }

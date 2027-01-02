@@ -2,9 +2,9 @@
 //! The inode retains the authoritative pages until a complete WRITE has
 //! been accepted by the journal. Metadata still uses the normal append path.
 use super::{AppleFileSystem, Device, Journal, Phase, Record, HEADER, MAX_RECORD, SECTOR, WRITE};
+use crate::error::{Errno, KResult};
 use crate::fs::apfs::data::{FileData, BLOCK_SIZE};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use rcore_fs::vfs::{FsError, Result as FsResult};
 use spin::RwLock;
 
 const PAGE_LIMIT: usize = 8 * 1024 * 1024 / BLOCK_SIZE;
@@ -67,9 +67,9 @@ impl Journal {
         data: &FileData,
         start: usize,
         len: usize,
-    ) -> FsResult<bool> {
+    ) -> KResult<bool> {
         if self.phase == Phase::Failed {
-            return Err(FsError::DeviceError);
+            return Err(Errno::EIO);
         }
         let end = start + len;
         let mut pages = 0;
@@ -90,7 +90,7 @@ impl Journal {
             return Ok(false);
         }
         if bytes > self.remaining() {
-            return Err(FsError::NoDeviceSpace);
+            return Err(Errno::ENOSPC);
         }
         let file = self.cache.files.entry(id).or_insert_with(|| DirtyFile {
             data: handle.clone(),
@@ -108,13 +108,13 @@ impl Journal {
     /// The transaction write lock excludes inode -> journal callers.
     /// Do not hold an inode lock across entry to this routine. Never retire
     /// a page on a failed append, including a short device transfer.
-    pub(super) fn drain_pages(&mut self, dev: &dyn Device) -> FsResult<()> {
+    pub(super) fn drain_pages(&mut self, dev: &dyn Device) -> KResult<()> {
         self.drain_to(dev, 0)
     }
 
-    fn drain_to(&mut self, dev: &dyn Device, keep: usize) -> FsResult<()> {
+    fn drain_to(&mut self, dev: &dyn Device, keep: usize) -> KResult<()> {
         if self.phase == Phase::Failed {
-            return Err(FsError::DeviceError);
+            return Err(Errno::EIO);
         }
         while let Some((&id, file)) = self.cache.files.first_key_value() {
             let handle = file.data.clone();
@@ -137,9 +137,7 @@ impl Journal {
                     count += 1;
                 }
                 let mut payload = Vec::new();
-                payload
-                    .try_reserve_exact(len)
-                    .map_err(|_| FsError::NoDeviceSpace)?;
+                payload.try_reserve_exact(len).map_err(|_| Errno::ENOSPC)?;
                 for page in data.pages.values().take(count) {
                     payload.extend_from_slice(&page.bytes[page.dirty.clone()]);
                 }
@@ -170,7 +168,7 @@ impl Journal {
 }
 
 impl AppleFileSystem {
-    pub(in super::super) fn stage_dirty_pages(&self) -> FsResult<()> {
+    pub(in super::super) fn stage_dirty_pages(&self) -> KResult<()> {
         let _freeze = self.transaction.write();
         if let Some(log) = self.journal.write().as_mut() {
             log.drain_to(&*self.device, PRESSURE_TARGET)?;

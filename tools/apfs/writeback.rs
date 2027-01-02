@@ -20,7 +20,9 @@ fn repeated_writes_charge_one_page_and_emit_one_record() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let file = root.create("obj", FileType::File, 0o600).unwrap();
+    let file = root
+        .create("obj", Create::root(FileType::File, 0o600))
+        .unwrap();
     root.link("other", &file).unwrap();
     fs.sync().unwrap();
     disk.state.lock().unwrap().io.clear();
@@ -33,7 +35,7 @@ fn repeated_writes_charge_one_page_and_emit_one_record() {
     assert_eq!(body_bytes(&disk), 0);
     assert_eq!(fs.journal_info().unwrap().bfree, start - 9);
     assert_eq!(contents(&other), [255; BLOCK]);
-    other.sync_data().unwrap();
+    other.sync().unwrap();
     assert_eq!(body_bytes(&disk), BLOCK + SECTOR);
     assert_eq!(
         contents(&disk.mount(true).root_inode().find("obj").unwrap()),
@@ -49,7 +51,7 @@ fn repeated_writes_charge_one_page_and_emit_one_record() {
     expected[1..4].copy_from_slice(b"abc");
     expected[BLOCK - 3..].copy_from_slice(b"xy");
     expected.resize(BLOCK + 3, 0);
-    file.sync_data().unwrap();
+    file.sync().unwrap();
     assert_eq!(
         contents(&disk.mount(true).root_inode().find("other").unwrap()),
         expected
@@ -68,7 +70,9 @@ fn deleted_temporary_only_logs_namespace_and_last_link_cancels_reservation() {
     let fs = disk.mount(true);
     let root = fs.root_inode();
     let empty = fs.journal_info().unwrap().bfree;
-    let file = root.create("tmp", FileType::File, 0o600).unwrap();
+    let file = root
+        .create("tmp", Create::root(FileType::File, 0o600))
+        .unwrap();
     let chunk = vec![0x42; MIB];
     for i in 0..4 {
         file.write_at(i * MIB, &chunk).unwrap();
@@ -81,7 +85,7 @@ fn deleted_temporary_only_logs_namespace_and_last_link_cancels_reservation() {
     let mut buf = [0; 4];
     assert_eq!(file.read_at(MIB - 2, &mut buf), Ok(4));
     assert_eq!(buf, [0x42, b'x', b'y', 0x42]);
-    file.sync_data().unwrap();
+    file.sync().unwrap();
     assert_eq!(body_bytes(&disk), 2 * SECTOR);
     assert!(disk.mount(true).root_inode().find("tmp").is_err());
     drop(file);
@@ -102,17 +106,21 @@ fn rename_replacement_drops_only_the_victim_and_truncation_releases_pages() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let victim = root.create("out", FileType::File, 0o600).unwrap();
-    let new = root.create("part", FileType::File, 0o600).unwrap();
+    let victim = root
+        .create("out", Create::root(FileType::File, 0o600))
+        .unwrap();
+    let new = root
+        .create("part", Create::root(FileType::File, 0o600))
+        .unwrap();
     root.link("keep", &new).unwrap();
     let chunk = vec![b'v'; MIB];
     victim.write_at(0, &chunk).unwrap();
     new.write_at(0, &chunk).unwrap();
     new.resize(0).unwrap();
     new.write_at(0, b"hello").unwrap();
-    root.move_("part", &root, "out").unwrap();
+    root.rename("part", &root, "out").unwrap();
     root.unlink("keep").unwrap();
-    new.sync_all().unwrap();
+    new.sync().unwrap();
     assert_eq!(body_bytes(&disk), 7 * SECTOR);
     assert_eq!(contents(&victim), chunk);
     let replay = disk.mount(true).root_inode();
@@ -127,7 +135,9 @@ fn pressure_stages_only_and_failed_drain_keeps_earlier_pages_retryable() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let file = root.create("stream", FileType::File, 0o600).unwrap();
+    let file = root
+        .create("stream", Create::root(FileType::File, 0o600))
+        .unwrap();
     fs.sync().unwrap();
     disk.state.lock().unwrap().io.clear();
     for i in 0..8 {
@@ -136,7 +146,7 @@ fn pressure_stages_only_and_failed_drain_keeps_earlier_pages_retryable() {
     assert_eq!(body_bytes(&disk), 0);
     let before = fs.journal_info().unwrap().bfree;
     disk.state.lock().unwrap().fault = Fault::NoSpace;
-    assert_eq!(file.write_at(8 * MIB, b"more"), Err(FsError::NoDeviceSpace));
+    assert_eq!(file.write_at(8 * MIB, b"more"), Err(Errno::ENOSPC));
     assert_eq!(fs.journal_info().unwrap().bfree, before);
     assert_eq!(file.metadata().unwrap().size, 8 * MIB);
     {
@@ -160,7 +170,7 @@ fn pressure_stages_only_and_failed_drain_keeps_earlier_pages_retryable() {
             .size,
         0
     );
-    file.sync_all().unwrap();
+    file.sync().unwrap();
     let data = contents(&disk.mount(true).root_inode().find("stream").unwrap());
     for i in 0..8 {
         assert!(data[i * MIB..(i + 1) * MIB].iter().all(|&b| b == i as u8));
@@ -175,39 +185,39 @@ fn repeated_orphan_sync_skips_only_completed_publications() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let named = root.create("linked", FileType::File, 0o600).unwrap();
+    let named = root
+        .create("linked", Create::root(FileType::File, 0o600))
+        .unwrap();
     let files: Vec<_> = (0..4)
         .map(|i| {
             let name = format!("temp-{i}");
-            let f = root.create(&name, FileType::File, 0o600).unwrap();
+            let f = root
+                .create(&name, Create::root(FileType::File, 0o600))
+                .unwrap();
             root.unlink(&name).unwrap();
             f
         })
         .collect();
-    let node = files[0]
-        .as_any_ref()
-        .downcast_ref::<AppleFileSystemInode>()
-        .unwrap();
+    let node = files[0].downcast_ref::<AppleFileSystemInode>().unwrap();
     // Namespace changes still require publication, even through a descriptor
     // whose own file no longer has a directory entry.
     assert!(!node.sync_is_complete());
-    files[0].sync_all().unwrap();
+    files[0].sync().unwrap();
     assert!(node.sync_is_complete());
     let free = fs.journal_info().unwrap().bfree;
     disk.state.lock().unwrap().io.clear();
     let next = files[0].metadata().unwrap().atime.sec.max(0) + 1;
     let time = std::time::Duration::from_secs(next as u64);
-    assert!(node.touch_unlinked(true, || Some(time)));
-    assert!(node.touch_unlinked(false, || Some(time)));
+    assert!(node.touch_unlinked(true, || Some(time)).is_none());
+    assert!(node.touch_unlinked(false, || Some(time)).is_none());
     let meta = files[0].metadata().unwrap();
     assert_eq!(meta.mtime.sec, next);
     assert_eq!(meta.ctime.sec, meta.mtime.sec);
     assert_eq!(meta.atime.sec, meta.mtime.sec);
-    let linked = named
-        .as_any_ref()
-        .downcast_ref::<AppleFileSystemInode>()
-        .unwrap();
-    assert!(!linked.touch_unlinked(true, || panic!("linked inode")));
+    let linked = named.downcast_ref::<AppleFileSystemInode>().unwrap();
+    assert!(linked
+        .touch_unlinked(true, || panic!("linked inode"))
+        .is_some());
     std::thread::scope(|scope| {
         for (worker, f) in files.iter().enumerate() {
             scope.spawn(move || {
@@ -217,7 +227,7 @@ fn repeated_orphan_sync_skips_only_completed_publications() {
                     let buf = [(i + worker) as u8; BLOCK];
                     assert_eq!(f.write_at(start, &buf), Ok(BLOCK));
                     expected[start..start + BLOCK].copy_from_slice(&buf);
-                    f.sync_all().unwrap();
+                    f.sync().unwrap();
                 }
                 assert_eq!(contents(f), expected[..f.metadata().unwrap().size]);
             });
@@ -228,14 +238,14 @@ fn repeated_orphan_sync_skips_only_completed_publications() {
     // A dirty page on a different inode must invalidate the fast path.
     named.write_at(0, b"durable").unwrap();
     assert!(!node.sync_is_complete());
-    files[1].sync_data().unwrap();
+    files[1].sync().unwrap();
     assert!(node.sync_is_complete());
     let replay = disk.mount(true).root_inode();
     assert_eq!(contents(&replay.find("linked").unwrap()), b"durable");
     assert!(replay.find("temp-1").is_err());
     named.write_at(0, b"next").unwrap();
     disk.state.lock().unwrap().fault = Fault::NextFlush;
-    assert_eq!(files[2].sync_all(), Err(FsError::DeviceError));
+    assert_eq!(files[2].sync(), Err(Errno::EIO));
     assert!(!node.sync_is_complete());
-    assert_eq!(files[3].sync_data(), Err(FsError::DeviceError));
+    assert_eq!(files[3].sync(), Err(Errno::EIO));
 }

@@ -548,14 +548,7 @@ async fn do_handle_syscall(
         SYS_OPENAT => sys_openat(thread, syscall_registers).await,
         SYS_TRUNCATE => sys_truncate(thread, syscall_registers),
         SYS_FTRUNCATE => sys_ftruncate(thread, syscall_registers),
-        SYS_FSYNC | SYS_FDATASYNC => {
-            sys_sync_file(
-                thread,
-                syscall_registers[0],
-                syscall_number == SYS_FDATASYNC,
-            )
-            .await
-        }
+        SYS_FSYNC | SYS_FDATASYNC => sys_sync_file(thread, syscall_registers[0]).await,
         SYS_CLOSE => sys_close(thread, ctx, syscall_registers),
         SYS_CLOSE_RANGE => sys_close_range(thread, syscall_registers),
         SYS_POLL | SYS_PPOLL => {
@@ -573,7 +566,10 @@ async fn do_handle_syscall(
         SYS_FINIT_MODULE => crate::drivers::next::load(thread, syscall_registers).await,
         SYS_SYNCFS => sys_syncfs(thread, syscall_registers[0]),
         // Flush filesystem-wide allocation metadata as well as the root inode.
-        SYS_SYNC => sync_filesystem(thread, &*crate::fs::ROOT_INODE.fs()),
+        SYS_SYNC => crate::fs::ROOT_INODE
+            .fs()
+            .ok_or(Errno::ENODEV)
+            .and_then(|fs| sync_filesystem(thread, &*fs)),
         SYS_UNLINK | SYS_RMDIR => sys_unlinkat(
             thread,
             crate::fs::AT_FDCWD as _,

@@ -43,13 +43,14 @@ mod error;
 mod pipeline;
 #[path = "../../kernel/src/utils/checksum.rs"]
 mod utils;
+#[path = "../../kernel/src/vfs.rs"]
+mod vfs;
 
 #[cfg(unix)]
 mod image {
     use super::apfs::{AppleFileSystem, Device};
     use super::error::{Errno, KResult};
-    use rcore_fs::vfs::{FileSystem, FileType, FsError, INode};
-    use rcore_fs_mountfs::MountFS;
+    use crate::vfs::{Create, FileSystem, FileType, Inode};
     use std::{fs::File, os::unix::fs::FileExt, sync::Arc};
 
     struct Disk(File);
@@ -65,13 +66,15 @@ mod image {
         }
     }
 
-    fn mount() -> Arc<dyn INode> {
+    fn mount() -> Arc<dyn Inode> {
         let path = std::env::var_os("NEOOS_APFS_IMAGE").expect("set NEOOS_APFS_IMAGE");
         let disk = Disk(File::open(path).unwrap());
         let apfs = AppleFileSystem::mount_container(Arc::new(disk)).unwrap();
         apfs.load_nx_object_map().unwrap();
         apfs.mount_volumns_all().unwrap();
-        MountFS::new(apfs).mountpoint_root_inode()
+        crate::mount::Tree::new()
+            .mount_boot("/", "apfs", cfg!(feature = "apfs_write"), apfs, None)
+            .unwrap()
     }
 
     #[test]
@@ -81,21 +84,25 @@ mod image {
         assert!(root.find(".").is_ok());
         if !cfg!(feature = "apfs_write") {
             assert!(matches!(
-                root.create("test", FileType::Dir, 0o755),
-                Err(FsError::NotSupported)
+                root.create("test", Create::root(FileType::Dir, 0o755)),
+                Err(Errno::EOPNOTSUPP)
             ));
             return;
         }
-        let dir = root.create("test", FileType::Dir, 0o755).unwrap();
-        let f = dir.create("file", FileType::File, 0o600).unwrap();
+        let dir = root
+            .create("test", Create::root(FileType::Dir, 0o755))
+            .unwrap();
+        let f = dir
+            .create("file", Create::root(FileType::File, 0o600))
+            .unwrap();
         let mut buf = [0xff; 13];
         assert_eq!(f.read_at(0, &mut buf), Ok(0));
         assert_eq!(f.write_at(4093, b"hello world"), Ok(11));
         assert_eq!(f.read_at(4091, &mut buf), Ok(13));
         assert_eq!(&buf, b"\0\0hello world");
         assert_eq!(f.metadata().unwrap().mode & 0o777, 0o600);
-        assert_eq!(f.sync_data(), Err(FsError::NotSupported));
-        assert_eq!(f.sync_all(), Err(FsError::NotSupported));
+        assert_eq!(f.sync(), Err(Errno::EOPNOTSUPP));
+        assert_eq!(f.sync(), Err(Errno::EOPNOTSUPP));
         drop(f);
         drop(dir);
 
@@ -109,11 +116,11 @@ mod image {
         assert_eq!(reopened.read_at(4093, &mut buf), Ok(13));
         assert_eq!(&buf[..2], b"he");
         assert_eq!(&buf[2..], &[0; 11]);
-        assert!(matches!(mount().find("test"), Err(FsError::EntryNotFound)));
+        assert!(matches!(mount().find("test"), Err(Errno::ENOENT)));
     }
 
     // Mount an actual container read-only, appending a simulated reserved
-    // region in memory. Run through MountFS both before and after a remount.
+    // region in memory. Reopen the volume after replay.
     #[cfg(feature = "apfs_write")]
     #[test]
     #[ignore = "requires an empty APFS image named untitled"]
@@ -164,17 +171,25 @@ mod image {
             fs.load_nx_object_map().unwrap();
             fs.mount_volumns_all().unwrap();
             fs.recover(end).unwrap();
-            MountFS::new(fs).mountpoint_root_inode() as Arc<dyn INode>
+            crate::mount::Tree::new()
+                .mount_boot("/", "apfs", true, fs, None)
+                .unwrap()
         };
         {
             let root = remount();
-            let dir = root.create("dir", FileType::Dir, 0o755).unwrap();
-            let old = dir.create("file", FileType::File, 0o644).unwrap();
+            let dir = root
+                .create("dir", Create::root(FileType::Dir, 0o755))
+                .unwrap();
+            let old = dir
+                .create("file", Create::root(FileType::File, 0o644))
+                .unwrap();
             old.write_at(0, b"old").unwrap();
-            let temp = root.create("temp", FileType::File, 0o600).unwrap();
+            let temp = root
+                .create("temp", Create::root(FileType::File, 0o600))
+                .unwrap();
             temp.write_at(4095, b"hello").unwrap();
             temp.resize(4097).unwrap();
-            root.move_("temp", &dir, "file").unwrap();
+            root.rename("temp", &dir, "file").unwrap();
             // An open overwritten file is accessible until its last close.
             old.write_at(0, b"orphan").unwrap();
             let mut buf = [0; 6];
@@ -183,7 +198,7 @@ mod image {
             root.link("copy", &temp).unwrap();
             dir.unlink("file").unwrap();
             root.unlink("dir").unwrap();
-            temp.sync_all().unwrap();
+            temp.sync().unwrap();
         }
         let root = remount();
         let copy = root.find("copy").unwrap();
@@ -193,16 +208,26 @@ mod image {
         assert_eq!(copy.read_at(4094, &mut buf), Ok(3));
         assert_eq!(&buf[..3], b"\0he");
         for name in ["dir", "temp"] {
-            assert!(matches!(root.find(name), Err(FsError::EntryNotFound)));
+            assert!(matches!(root.find(name), Err(Errno::ENOENT)));
         }
         root.unlink("copy").unwrap();
-        root.sync_all().unwrap();
-        assert!(matches!(
-            remount().find("copy"),
-            Err(FsError::EntryNotFound)
-        ));
+        root.sync().unwrap();
+        assert!(matches!(remount().find("copy"), Err(Errno::ENOENT)));
     }
 }
 
 #[cfg(all(unix, feature = "apfs_write"))]
 mod checkpoint;
+
+#[path = "../../kernel/src/fs/mount.rs"]
+mod mount;
+#[path = "../../kernel/src/fs/tmpfs.rs"]
+mod tmpfs;
+mod vfs_tests;
+
+static INODE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn boot_tree() -> &'static mount::Tree {
+    static TREE: std::sync::OnceLock<mount::Tree> = std::sync::OnceLock::new();
+    TREE.get_or_init(vfs_tests::boot)
+}

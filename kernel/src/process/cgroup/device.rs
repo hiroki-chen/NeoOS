@@ -6,6 +6,7 @@ use crate::{
     error::{Errno, KResult},
     process::credentials,
     sync::mutex::SpinLockNoInterrupt as Mutex,
+    vfs::{self, FileType, Metadata},
 };
 use alloc::{
     boxed::Box,
@@ -14,7 +15,6 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use rcore_fs::vfs::{FileType, Metadata};
 
 /// Loaded programs by ID. Later commands look up the filters of a group here.
 static PROGRAMS: Mutex<BTreeMap<u32, Weak<Program>>> = Mutex::new(BTreeMap::new());
@@ -34,7 +34,6 @@ pub(crate) struct Access {
 }
 
 impl Access {
-    /// Devices use make_rdev of the VFS: 12 bits major, 8 bits minor.
     pub fn new(meta: &Metadata, want: u16) -> Self {
         let mut access = 0;
         if want & credentials::READ != 0 {
@@ -47,8 +46,8 @@ impl Access {
         Self {
             kind: if block { BLOCK } else { CHAR },
             access,
-            major: (meta.rdev >> 8) as u32,
-            minor: (meta.rdev & 0xff) as u32,
+            major: vfs::major(meta.rdev),
+            minor: vfs::minor(meta.rdev),
         }
     }
 }

@@ -2,9 +2,9 @@
 
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
+use crate::vfs::{FileType, Metadata};
 use bitflags::bitflags;
 use num_enum::{FromPrimitive, TryFromPrimitive};
-use rcore_fs::vfs::{FileType, Metadata};
 
 use crate::arch::io::IoVec;
 
@@ -537,7 +537,7 @@ pub struct Pollfd {
     pub revents: u16,
 }
 
-/// Converts a raw INode metadata to file type | mode for [`Stat`].
+/// Converts a raw Inode metadata to file type | mode for [`Stat`].
 pub fn to_stat_mode(metadata: &Metadata) -> u32 {
     let type_ = match metadata.type_ {
         FileType::File => StatMode::FILE,
@@ -568,16 +568,16 @@ impl Stat {
 
 impl From<Metadata> for Stat {
     fn from(metadata: Metadata) -> Self {
-        let nanos = |time: rcore_fs::vfs::Timespec| {
-            core::time::Duration::new(time.sec as u64, time.nsec as u32).as_nanos() as u64
+        let nanos = |time: crate::vfs::Timestamp| {
+            core::time::Duration::new(time.sec as u64, time.nsec).as_nanos() as u64
         };
         Self {
             st_dev: metadata.dev as _,
             st_ino: metadata.inode as _,
             st_mode: to_stat_mode(&metadata),
             st_nlink: metadata.nlinks as _,
-            st_uid: metadata.uid as _,
-            st_gid: metadata.gid as _,
+            st_uid: metadata.uid,
+            st_gid: metadata.gid,
             _pad: 0,
             st_rdev: metadata.rdev as _,
             st_size: metadata.size as _,
@@ -664,13 +664,12 @@ impl Statx {
 
     pub fn new(
         stat: Stat,
-        birth: Option<rcore_fs::vfs::Timespec>,
+        birth: Option<crate::vfs::Timestamp>,
         requested: u32,
         mount_id: Option<u64>,
     ) -> Self {
         const BASIC_STATS: u32 = 0x7ff;
-        let major = |d: u64| ((d >> 8) & 0xfff | (d >> 32) & 0xfffff000) as u32;
-        let minor = |d: u64| (d & 0xff | (d >> 12) & 0xffffff00) as u32;
+        use crate::vfs::{major, minor};
         let mut out = Self {
             mask: BASIC_STATS,
             blksize: stat.st_blksize as u32,
@@ -684,16 +683,16 @@ impl Statx {
             atime: stat.st_atim.into(),
             ctime: stat.st_ctim.into(),
             mtime: stat.st_mtim.into(),
-            rdev_major: major(stat.st_rdev),
-            rdev_minor: minor(stat.st_rdev),
-            dev_major: major(stat.st_dev),
-            dev_minor: minor(stat.st_dev),
+            rdev_major: major(stat.st_rdev as usize),
+            rdev_minor: minor(stat.st_rdev as usize),
+            dev_major: major(stat.st_dev as usize),
+            dev_minor: minor(stat.st_dev as usize),
             ..Self::default()
         };
         if let Some(t) = birth {
             out.mask |= Self::BTIME;
             out.btime.sec = t.sec;
-            out.btime.nsec = t.nsec as u32;
+            out.btime.nsec = t.nsec;
         }
         if requested & Self::MNT_ID != 0 {
             if let Some(id) = mount_id.or_else(|| crate::fs::proc::mount_id(stat.st_dev as usize)) {
@@ -786,7 +785,7 @@ impl Utsname {
     }
 }
 
-pub fn poll_mask(requested: u16, status: rcore_fs::vfs::PollStatus, hung_up: bool) -> u16 {
+pub fn poll_mask(requested: u16, status: crate::vfs::PollStatus, hung_up: bool) -> u16 {
     let mut result = PollEvents::empty();
     result.set(
         PollEvents::IN,

@@ -15,6 +15,8 @@ mod irq_tests;
 pub mod mutex;
 #[path = "../../kernel/src/fs/pipe.rs"]
 mod pipe;
+#[path = "../../kernel/src/vfs.rs"]
+mod vfs;
 use fs::epoll;
 #[path = "../../kernel/src/process/fd.rs"]
 mod fd;
@@ -697,7 +699,7 @@ fn cpus_agree_on_a_clock_unless_one_is_offset() {
 
 #[test]
 fn poll_layout_and_masks() {
-    use rcore_fs::vfs::PollStatus;
+    use crate::vfs::PollStatus;
     assert_eq!(size_of::<sys::Pollfd>(), 8);
     assert_eq!(std::mem::offset_of!(sys::Pollfd, revents), 6);
     assert_eq!(size_of::<sys::EpollEvent>(), 12);

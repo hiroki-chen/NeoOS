@@ -26,7 +26,7 @@ use core::{
     time::Duration,
 };
 
-use rcore_fs::vfs::PollStatus;
+use crate::vfs::PollStatus;
 use smoltcp::{
     socket::tcp::{Socket, SocketBuffer, State},
     wire::{IpEndpoint, IpListenEndpoint},

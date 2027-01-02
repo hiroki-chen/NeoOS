@@ -2,6 +2,7 @@
 
 use core::{ffi::CStr, ops::Range};
 
+use crate::vfs::Inode;
 use alloc::{
     boxed::Box,
     collections::BTreeMap,
@@ -18,12 +19,11 @@ use goblin::{
     },
     elf64::program_header::SIZEOF_PHDR,
 };
-use rcore_fs::vfs::INode;
 
 use crate::{
     arch::{mm::paging::KernelPageTable, PAGE_SIZE},
     elf_headers::{read_exact, read_headers},
-    error::{fserror_to_kerror, Errno, KResult},
+    error::{Errno, KResult},
     memory::{KernelFrameAllocator, ELF_DEFAULT_ENTRY, USER_STACK_START},
     mm::{
         callback::{Backing, FileArenaCallback, FileMapMode},
@@ -47,7 +47,7 @@ pub enum ElfRole {
 pub struct ElfFile {
     pub entry: u64,
     program_headers: Vec<ProgramHeader>,
-    inode: Arc<dyn INode>,
+    inode: Arc<dyn Inode>,
     phdr: Option<u64>,
     pub interpreter: Option<String>,
     pub bias: u64,
@@ -55,7 +55,7 @@ pub struct ElfFile {
 }
 
 fn read_interpreter(
-    inode: &dyn INode,
+    inode: &dyn Inode,
     size: u64,
     headers: &[ProgramHeader],
     role: ElfRole,
@@ -80,8 +80,8 @@ fn read_interpreter(
 }
 
 impl ElfFile {
-    pub fn load(inode: &Arc<dyn INode>, creds: &Credentials, role: ElfRole) -> KResult<Self> {
-        let meta = inode.metadata().map_err(fserror_to_kerror)?;
+    pub fn load(inode: &Arc<dyn Inode>, creds: &Credentials, role: ElfRole) -> KResult<Self> {
+        let meta = inode.metadata()?;
         creds.check_exec(&meta)?;
         Self::parse(inode, meta.size as u64, role).map_err(|err| match (role, err) {
             (ElfRole::Interpreter, Errno::ENOEXEC) => Errno::ELIBBAD,
@@ -89,7 +89,7 @@ impl ElfFile {
         })
     }
 
-    fn parse(inode: &Arc<dyn INode>, size: u64, role: ElfRole) -> KResult<Self> {
+    fn parse(inode: &Arc<dyn Inode>, size: u64, role: ElfRole) -> KResult<Self> {
         let (header, program_headers, phend) = read_headers(inode.as_ref(), size)?;
         let interpreter = read_interpreter(inode.as_ref(), size, &program_headers, role)?;
         let mut phdr = None;

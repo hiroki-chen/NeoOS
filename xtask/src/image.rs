@@ -231,7 +231,20 @@ impl Options {
                 if !self.dry {
                     fs::write(root.join("foo"), "test data\n")?;
                 }
-                self.run(Command::new("rcore-fs-fuse").arg(&raw).arg(root).arg("zip"))?;
+                self.run(
+                    super::cargo()
+                        .args([
+                            "run",
+                            "--release",
+                            "--manifest-path",
+                            "tools/Cargo.toml",
+                            "-p",
+                            "mksfs",
+                            "--",
+                        ])
+                        .arg(&raw)
+                        .arg(root),
+                )?;
             }
         }
         if !self.dry && self.fs == FileSystem::Apfs {

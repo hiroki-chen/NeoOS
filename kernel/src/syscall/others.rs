@@ -452,10 +452,7 @@ pub async fn sys_reboot(thread: &Thread, args: [u64; SYSCALL_REGS_NUM]) -> KResu
     if !others().is_empty() {
         return Err(Errno::EBUSY);
     }
-    crate::fs::ROOT_INODE
-        .fs()
-        .sync()
-        .map_err(crate::error::fserror_to_kerror)?;
+    crate::fs::ROOT_INODE.fs().ok_or(Errno::ENODEV)?.sync()?;
     crate::kinfo!("init: filesystem synced, restart={restart}");
     crate::arch::acpi::power_control(restart)?;
     // Hardware can take a moment to complete the request.

@@ -2,6 +2,7 @@
 
 use core::sync::atomic::Ordering;
 
+use crate::vfs::{DirEntry, FileSystem, FileType, FsInfo, Inode, Link, Metadata, Timestamp};
 use alloc::{
     collections::BTreeMap,
     format,
@@ -9,21 +10,18 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use rcore_fs::vfs::{
-    FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
-};
 use spin::RwLock;
 
 use crate::{
     error::{Errno, KResult},
-    fs::file::FileObject,
+    fs::file::{Control, FileObject, OpenContext, OpenFile},
     process::{
         credentials::Credentials,
         namespace::{MapFile, UserNamespace},
         thread::current,
         Process, KERNEL_PROCESS_LIST,
     },
-    sync::{mutex::SpinLockNoInterrupt as Mutex, LazyLock, OnceLock},
+    sync::{mutex::SpinLockNoInterrupt as Mutex, LazyLock},
 };
 
 use self::task::{Task, TaskFile};
@@ -45,7 +43,7 @@ fn journal_info() -> Option<FsInfo> {
 }
 
 fn mounts() -> String {
-    super::MOUNTS.get().cloned().unwrap_or_default()
+    super::boot_tree().render(false)
 }
 
 fn hostname() -> String {
@@ -263,7 +261,7 @@ impl ProcFileSystem {
     pub fn refresh(&self, proc: &Process) {
         let children = self.mount_point.children.read();
         if let Some(Entry::Node(node)) = children.get(&format!("{}", proc.process_id)) {
-            if let Some(dir) = node.as_any_ref().downcast_ref::<ProcInode>() {
+            if let Some(dir) = node.downcast_ref::<ProcInode>() {
                 if let Some(task) = &dir.task {
                     task.refresh(proc);
                 }
@@ -273,11 +271,11 @@ impl ProcFileSystem {
 }
 
 impl FileSystem for ProcFileSystem {
-    fn sync(&self) -> Result<()> {
+    fn sync(&self) -> KResult<()> {
         Ok(())
     }
 
-    fn root_inode(&self) -> Arc<dyn INode> {
+    fn root_inode(&self) -> Arc<dyn Inode> {
         self.mount_point.clone()
     }
 
@@ -304,7 +302,7 @@ type Render = Arc<dyn Fn() -> String + Send + Sync>;
 
 #[derive(Clone)]
 enum Entry {
-    Node(Arc<dyn INode>),
+    Node(Arc<dyn Inode>),
     Generated { id: u64, render: Render },
     SelfLink(u64),
     Descriptor { id: u64, path: String },
@@ -319,7 +317,7 @@ enum Content {
     IdMap(MapFile, Option<Arc<UserNamespace>>, String),
     Link(String),
     /// A link to an object rather than a path.
-    Namespace(&'static str, u64),
+    Namespace(String, u64),
     Exe {
         path: String,
         reader: Option<(u32, u32)>,
@@ -332,8 +330,8 @@ enum Content {
         bytes: Arc<[u8]>,
         reader: Option<(u32, u32)>,
     },
-    Task(TaskFile, OnceLock<String>),
-    Generated(Render, OnceLock<String>),
+    Task(TaskFile, Option<String>),
+    Generated(Render, Option<String>),
 }
 
 impl Content {
@@ -344,11 +342,11 @@ impl Content {
 
 /// Use the credentials selected by the path walk (including access(2)).
 /// Self and root may also inspect mappings, descriptors, cwd and root.
-pub(crate) fn check_access(inode: &dyn INode, creds: &Credentials) -> KResult<()> {
+pub(crate) fn check_access(inode: &dyn Inode, creds: &Credentials) -> KResult<()> {
     if creds.capable(crate::process::capabilities::SYS_PTRACE) {
         return Ok(());
     }
-    if let Some(node) = super::mount::proc_node(inode) {
+    if let Some(node) = super::mount::underlying(inode).downcast_ref::<ProcInode>() {
         if let Some(task) = &node.task {
             let allowed = match node.contents {
                 Content::Cmdline { reader, .. } => reader == Some(creds.uid.effective),
@@ -370,52 +368,6 @@ pub(crate) fn check_access(inode: &dyn INode, creds: &Credentials) -> KResult<()
     Ok(())
 }
 
-/// The object behind /proc/PID/ns/NAME. It identifies a namespace by its
-/// device and inode number, as in comparisons by stat(2).
-struct NamespaceFile(u64);
-
-impl INode for NamespaceFile {
-    fn read_at(&self, _: usize, _: &mut [u8]) -> Result<usize> {
-        Err(FsError::InvalidParam)
-    }
-
-    fn write_at(&self, _: usize, _: &[u8]) -> Result<usize> {
-        Err(FsError::InvalidParam)
-    }
-
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: true,
-            error: false,
-        })
-    }
-
-    fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(Metadata {
-            dev: NAMESPACE_ID,
-            mode: 0o444,
-            ..super::eventfd::anonymous_metadata(self.0 as usize)
-        })
-    }
-
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        PROC_FS.clone()
-    }
-}
-
-/// Resolve a namespace link without reading its text as a path.
-pub(crate) fn namespace_target(inode: &dyn INode) -> Option<Arc<dyn INode>> {
-    match super::mount::proc_node(inode)?.contents {
-        Content::Namespace(_, id) => Some(Arc::new(NamespaceFile(id))),
-        _ => None,
-    }
-}
-
 pub struct ProcInode {
     id: u64,
     parent_ptr: Weak<Self>,
@@ -435,26 +387,6 @@ impl ProcInode {
         let t = current().ok()?;
         t.pid_ns.isolated().then(|| t.pid_ns.clone())
     }
-    pub(crate) fn is_id_map(&self) -> bool {
-        matches!(self.contents, Content::IdMap(..))
-    }
-
-    pub(crate) fn write_id_map(
-        &self,
-        offset: usize,
-        buf: &[u8],
-        caller: &Credentials,
-        caps: crate::process::capabilities::Capabilities,
-    ) -> KResult<usize> {
-        let Content::IdMap(file, Some(ns), _) = &self.contents else {
-            return Err(Errno::EPERM);
-        };
-        if offset != 0 {
-            return Err(Errno::EINVAL);
-        }
-        ns.write(*file, buf, caller, caps)
-    }
-
     fn new(parent: Option<&Arc<Self>>, contents: Option<String>) -> Arc<Self> {
         let content = contents.map_or(Content::Directory, Content::File);
         Self::with_id(
@@ -519,19 +451,6 @@ impl ProcInode {
         self.children.write().clear();
     }
 
-    /// Capture once for the open file description. Concurrent exits and PID
-    /// reuse cannot retarget an open file or tear a series of short reads.
-    pub(crate) fn snapshot(&self) -> Result<()> {
-        if let Content::Task(kind, data) = &self.contents {
-            let task = self.task.as_ref().ok_or(FsError::EntryNotFound)?;
-            let text = task.render(*kind)?;
-            data.get_or_init(|| text);
-        } else if let Content::Generated(render, data) = &self.contents {
-            data.get_or_init(|| render());
-        }
-        Ok(())
-    }
-
     fn generated_file(&self, name: &str, render: impl Fn() -> String + Send + Sync + 'static) {
         let id = INODE_COUNT.fetch_add(1, Ordering::SeqCst);
         let render = Arc::new(render);
@@ -541,25 +460,121 @@ impl ProcInode {
     }
 }
 
-impl INode for ProcInode {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        let link;
-        let data: &[u8] = match &self.contents {
-            Content::Namespace(kind, id) => {
-                link = format!("{kind}:[{id}]");
-                link.as_bytes()
+/// The object behind /proc/PID/ns/NAME. It identifies a namespace by its
+/// device and inode number, as in comparisons by stat(2).
+struct NamespaceFile(u64);
+
+impl Inode for NamespaceFile {
+    fn read(&self, _: usize, _: &mut [u8], _: bool) -> KResult<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn write(&self, _: usize, _: &[u8], _: bool) -> KResult<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn metadata(&self) -> KResult<Metadata> {
+        Ok(Metadata {
+            dev: NAMESPACE_ID,
+            mode: 0o444,
+            ..super::eventfd::anonymous_metadata(self.0 as usize)
+        })
+    }
+
+    fn fs(&self) -> Option<Arc<dyn FileSystem>> {
+        Some(PROC_FS.clone())
+    }
+}
+
+struct IdMap {
+    file: MapFile,
+    ns: Option<Arc<UserNamespace>>,
+    text: String,
+}
+
+impl Control for IdMap {
+    fn read(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
+        let data = self.text.as_bytes().get(offset..).unwrap_or_default();
+        let n = data.len().min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
+
+    fn write(&self, offset: usize, buf: &[u8]) -> KResult<usize> {
+        let ns = self.ns.as_ref().ok_or(Errno::EPERM)?;
+        if offset != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let task = current()?;
+        let creds = task.parent.lock().creds.clone();
+        let caps = task.inner.lock().caps;
+        ns.write(self.file, buf, &creds, caps)
+    }
+}
+
+impl Inode for ProcInode {
+    fn read_link(&self) -> KResult<Link<'_>> {
+        match &self.contents {
+            Content::Namespace(name, id) => Ok(Link::Object {
+                name: name.as_str().into(),
+                node: Arc::new(NamespaceFile(*id)),
+            }),
+            Content::Link(text) | Content::Exe { path: text, .. } => {
+                Ok(Link::Path(text.as_str().into()))
             }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn open(&self, ctx: &mut OpenContext) -> KResult<OpenFile> {
+        let contents = match &self.contents {
+            Content::Task(kind, _) => {
+                let task = self.task.as_ref().ok_or(Errno::ENOENT)?;
+                Content::Task(*kind, Some(task.render(*kind)?))
+            }
+            Content::Generated(render, _) => Content::Generated(render.clone(), Some(render())),
+            Content::IdMap(file, ns, text) => {
+                return Ok(OpenFile::Control {
+                    ops: Arc::new(IdMap {
+                        file: *file,
+                        ns: ns.clone(),
+                        text: text.clone(),
+                    }),
+                    ready: crate::vfs::PollStatus {
+                        read: true,
+                        ..Default::default()
+                    },
+                })
+            }
+            _ => return Ok(OpenFile::regular(true, false)),
+        };
+        // Even a bind mount of a generated file gets a fresh snapshot.
+        ctx.node = Arc::new_cyclic(|this| Self {
+            id: self.id,
+            self_ptr: this.clone(),
+            parent_ptr: self.parent_ptr.clone(),
+            task: self.task.clone(),
+            contents,
+            fs: RwLock::new(self.fs.read().clone()),
+            children: RwLock::new(BTreeMap::new()),
+        });
+        Ok(OpenFile::regular(true, false))
+    }
+
+    fn read(&self, offset: usize, buf: &mut [u8], _direct: bool) -> KResult<usize> {
+        let data: &[u8] = match &self.contents {
             Content::Directory | Content::NetDevices | Content::Descriptors => {
-                return Err(FsError::IsDir)
+                return Err(Errno::EISDIR)
             }
             Content::File(text)
             | Content::IdMap(_, _, text)
+            | Content::Namespace(text, _)
             | Content::Link(text)
             | Content::Exe { path: text, .. } => text.as_bytes(),
             Content::Cmdline { args, .. } => args.as_bytes(),
             Content::Auxv { bytes, .. } => bytes,
             Content::Task(_, data) | Content::Generated(_, data) => {
-                data.get().ok_or(FsError::NotFile)?.as_bytes()
+                data.as_ref().ok_or(Errno::EISDIR)?.as_bytes()
             }
         };
         let n = buf.len().min(data.len().saturating_sub(offset));
@@ -569,9 +584,9 @@ impl INode for ProcInode {
         Ok(n)
     }
 
-    fn list(&self) -> Result<Vec<(usize, String)>> {
+    fn list(&self) -> KResult<Vec<DirEntry>> {
         if !self.contents.is_dir() {
-            return Err(FsError::NotDir);
+            return Err(Errno::ENOTDIR);
         }
         let view = self.pid_view();
         let private = matches!(self.contents, Content::NetDevices) && net::isolated();
@@ -592,57 +607,58 @@ impl INode for ProcInode {
                 Some((name, child))
             })
             .map(|(name, child)| {
-                let ino = match child {
-                    Entry::Node(node) => node.metadata()?.inode,
-                    Entry::Descriptor { id, .. }
-                    | Entry::Generated { id, .. }
-                    | Entry::Task { id, .. }
-                    | Entry::SelfLink(id) => *id as usize,
+                let (inode, kind) = match child {
+                    Entry::Node(node) => {
+                        let meta = node.metadata()?;
+                        (meta.inode, meta.type_)
+                    }
+                    Entry::Descriptor { id, .. } | Entry::SelfLink(id) => {
+                        (*id as usize, FileType::SymLink)
+                    }
+                    Entry::Generated { id, .. } => (*id as usize, FileType::File),
+                    Entry::Task { id, kind } => {
+                        let ty = match kind {
+                            TaskFile::Cwd
+                            | TaskFile::Root
+                            | TaskFile::Exe
+                            | TaskFile::UserNs
+                            | TaskFile::NetNs
+                            | TaskFile::PidNs
+                            | TaskFile::IpcNs
+                            | TaskFile::MountNs
+                            | TaskFile::UtsNs => FileType::SymLink,
+                            _ => FileType::File,
+                        };
+                        (*id as usize, ty)
+                    }
                 };
-                Ok((ino, name.clone()))
+                Ok(DirEntry { inode, name, kind })
             })
             .collect()
     }
 
-    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
+    fn fs(&self) -> Option<Arc<dyn FileSystem>> {
+        Some(self.fs.read().upgrade()?)
     }
 
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-        })
-    }
-
-    fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        self.fs.read().upgrade().unwrap()
-    }
-
-    fn sync_all(&self) -> Result<()> {
+    fn sync(&self) -> KResult<()> {
         Ok(())
     }
 
-    fn sync_data(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
+    fn find(&self, name: &str) -> KResult<Arc<dyn Inode>> {
+        if !self.contents.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
         Ok(match name {
-            ".." => self.parent_ptr.upgrade().ok_or(FsError::EntryNotFound)?,
-            "." => self.self_ptr.upgrade().ok_or(FsError::EntryNotFound)?,
+            ".." => self.parent_ptr.upgrade().ok_or(Errno::ENOENT)?,
+            "." => self.self_ptr.upgrade().ok_or(Errno::ENOENT)?,
             name => {
                 if matches!(self.contents, Content::NetDevices) && name != "lo" && net::isolated() {
-                    return Err(FsError::EntryNotFound);
+                    return Err(Errno::ENOENT);
                 }
                 let key;
                 let name = if let (Ok(pid), Some(ns)) = (name.parse::<u64>(), self.pid_view()) {
-                    key = format!("{}", ns.global(pid).map_err(|_| FsError::EntryNotFound)?);
+                    key = format!("{}", ns.global(pid).map_err(|_| Errno::ENOENT)?);
                     key.as_str()
                 } else {
                     name
@@ -652,34 +668,32 @@ impl INode for ProcInode {
                     .read()
                     .get(name)
                     .cloned()
-                    .ok_or(FsError::EntryNotFound)?;
+                    .ok_or(Errno::ENOENT)?;
                 let (id, content) = match entry {
                     Entry::Node(node) => return Ok(node),
                     Entry::Descriptor { id, path } => (id, Content::Link(path)),
-                    Entry::Generated { id, render } => {
-                        (id, Content::Generated(render, OnceLock::new()))
-                    }
+                    Entry::Generated { id, render } => (id, Content::Generated(render, None)),
                     Entry::SelfLink(id) => {
-                        let thread = current().map_err(|_| FsError::EntryNotFound)?;
+                        let thread = current().map_err(|_| Errno::ENOENT)?;
                         let pid = KERNEL_PROCESS_LIST
                             .read()
                             .iter()
                             .find_map(|(&pid, p)| Arc::ptr_eq(p, &thread.parent).then_some(pid))
-                            .ok_or(FsError::EntryNotFound)?;
+                            .ok_or(Errno::ENOENT)?;
                         (id, Content::Link(format!("{}", thread.pid_ns.local(pid))))
                     }
                     Entry::Task { id, kind } => {
-                        let task = self.task.as_ref().ok_or(FsError::EntryNotFound)?;
+                        let task = self.task.as_ref().ok_or(Errno::ENOENT)?;
                         (id, task.content(kind))
                     }
                 };
-                let parent = self.self_ptr.upgrade().ok_or(FsError::EntryNotFound)?;
+                let parent = self.self_ptr.upgrade().ok_or(Errno::ENOENT)?;
                 Self::with_id(Some(&parent), content, id, self.task.clone())
             }
         })
     }
 
-    fn metadata(&self) -> Result<Metadata> {
+    fn metadata(&self) -> KResult<Metadata> {
         let (type_, mode, nlinks, size) = match &self.contents {
             Content::Descriptors => (FileType::Dir, 0o500, 2, self.children.read().len()),
             Content::Directory | Content::NetDevices => {
@@ -698,14 +712,14 @@ impl INode for ProcInode {
         };
         let (uid, gid) = self.task.as_ref().map_or((0, 0), |task| task.owner());
         Ok(Metadata {
-            dev: self.fs.read().upgrade().ok_or(FsError::NoDevice)?.dev,
+            dev: self.fs.read().upgrade().ok_or(Errno::ENODEV)?.dev,
             inode: self.id as _,
             size,
             blk_size: 0,
             blocks: 0,
-            atime: Timespec { sec: 0, nsec: 0 },
-            mtime: Timespec { sec: 0, nsec: 0 },
-            ctime: Timespec { sec: 0, nsec: 0 },
+            atime: Timestamp { sec: 0, nsec: 0 },
+            mtime: Timestamp { sec: 0, nsec: 0 },
+            ctime: Timestamp { sec: 0, nsec: 0 },
             type_,
             mode,
             nlinks,

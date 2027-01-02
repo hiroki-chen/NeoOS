@@ -13,11 +13,7 @@ pub(super) fn isolated() -> bool {
             let Entry::Node(node) = entry else {
                 return None;
             };
-            let task = node
-                .as_any_ref()
-                .downcast_ref::<ProcInode>()?
-                .task
-                .as_ref()?;
+            let task = node.downcast_ref::<ProcInode>()?.task.as_ref()?;
             task.is_self(&thread.parent).then(|| task.private_network())
         })
         .unwrap_or(true)

@@ -1,5 +1,6 @@
 //! Datagram state belongs to the open socket, not to a particular fd. In
 //! particular sendto() and recvfrom() operate on temporary descriptor clones.
+use crate::vfs::PollStatus;
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
@@ -11,7 +12,6 @@ use core::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
-use rcore_fs::vfs::PollStatus;
 use smoltcp::{
     socket::{
         udp::{PacketBuffer, PacketMetadata, SendError, Socket},

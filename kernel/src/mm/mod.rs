@@ -396,8 +396,8 @@ where
                 content,
                 "{start:08x}-{end:08x} {}{sharing} {offset:08x} {:02x}:{:02x} {ino} {}",
                 arena.flags.to_string(),
-                (dev >> 8) & 0xfff,
-                dev & 0xff,
+                crate::vfs::major(dev),
+                crate::vfs::minor(dev),
                 arena.name.replace('\n', "\\012")
             )
             .map_err(|_| Errno::EIO)?;

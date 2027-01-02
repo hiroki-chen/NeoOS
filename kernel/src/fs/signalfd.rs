@@ -6,18 +6,15 @@ use crate::{
     signal::SigSet,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rcore_fs::vfs::{self, FsError, INode, Metadata};
 
 pub struct SignalFd {
     mask: AtomicUsize,
-    inode: usize,
 }
 
 impl SignalFd {
     pub fn new(mask: SigSet) -> Self {
         Self {
             mask: AtomicUsize::new(mask.0),
-            inode: super::INODE_COUNT.fetch_add(1, Ordering::Relaxed) as usize,
         }
     }
 
@@ -69,34 +66,5 @@ impl SignalFd {
                 wait_for_interrupt().await;
             }
         }
-    }
-}
-
-impl INode for SignalFd {
-    fn read_at(&self, _: usize, _: &mut [u8]) -> vfs::Result<usize> {
-        Err(FsError::NotSupported)
-    }
-
-    fn write_at(&self, _: usize, _: &[u8]) -> vfs::Result<usize> {
-        Err(FsError::NotSupported)
-    }
-
-    fn poll(&self) -> vfs::Result<vfs::PollStatus> {
-        // poll/select/epoll already hold this lock and use readable() directly.
-        let thread = current().map_err(|_| FsError::NotSupported)?;
-        let read = self.readable(&thread.parent.lock());
-        Ok(vfs::PollStatus {
-            read,
-            write: false,
-            error: false,
-        })
-    }
-
-    fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn metadata(&self) -> vfs::Result<Metadata> {
-        Ok(super::eventfd::anonymous_metadata(self.inode))
     }
 }

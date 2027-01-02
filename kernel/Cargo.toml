@@ -6,7 +6,7 @@ edition = "2021"
 
 [features]
 apple = []
-qemu-virt = ["sfs", "dep:virtio-drivers"]
+qemu-virt = ["sfs", "dep:spin", "dep:virtio-drivers"]
 turn_stats = []
 serial_syscalls = []
 fifo_scheduler = []
@@ -38,14 +38,17 @@ goblin = { version = "0.6.1", default-features = false, features = [
   "elf32",
 ] }
 log = "0.4"
-rcore-fs = { git = "https://github.com/hiroki-chen/rcore-fs.git" }
-spin = { version = "0.9.5", default-features = false, features = ["rwlock"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 fdt = "0.1.5"
+spin = { optional = true, version = "0.9.5", default-features = false, features = ["rwlock", "spin_mutex", "once"] }
 virtio-drivers = { optional = true, version = "0.11", default-features = false, features = ["alloc"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+spin = { version = "0.9.5", default-features = false, features = [
+  'rwlock',
+  'once',
+] }
 neoos-next = { path = "../next" }
 neoos-userspace = { path = "../userspace", artifact = "bin", target = "x86_64-unknown-none" }
 acpi = "4.1.1"
@@ -63,7 +66,6 @@ num_enum = { version = "0.6.0", default-features = false }
 pc-keyboard = "0.6.1"
 pci = { git = "https://github.com/hiroki-chen/pci-rs.git" }
 raw-cpuid = "10.6.0"
-rcore-fs-mountfs = { git = "https://github.com/hiroki-chen/rcore-fs.git" }
 serde = { version = "1.0.155", optional = true, default-features = false, features = [
   "alloc",
   "derive",

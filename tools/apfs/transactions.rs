@@ -5,7 +5,7 @@ fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251 + 1) as u8).collect()
 }
 
-fn check_file(file: &Arc<dyn INode>, expected: &[u8]) {
+fn check_file(file: &Arc<dyn Inode>, expected: &[u8]) {
     let stat = file.metadata().unwrap();
     assert_eq!(stat.size, expected.len());
     assert_eq!(stat.blocks, expected.len().div_ceil(BLOCK));
@@ -16,7 +16,7 @@ fn check_file(file: &Arc<dyn INode>, expected: &[u8]) {
     assert_eq!(file.read_at(stat.size, &mut [0xff; BLOCK]), Ok(0));
 }
 
-fn overwrite(file: &Arc<dyn INode>, expected: &mut Vec<u8>, offset: usize, bytes: &[u8]) {
+fn overwrite(file: &Arc<dyn Inode>, expected: &mut Vec<u8>, offset: usize, bytes: &[u8]) {
     assert_eq!(file.write_at(offset, bytes), Ok(bytes.len()));
     let end = offset + bytes.len();
     expected.resize(expected.len().max(end), 0);
@@ -49,11 +49,15 @@ fn unaligned_overwrite_crosses_extent_and_log_boundaries() {
     let disk = Disk::new();
     let fs = disk.mount(true);
     let root = fs.root_inode();
-    let file = root.create("data", FileType::File, 0o600).unwrap();
+    let file = root
+        .create("data", Create::root(FileType::File, 0o600))
+        .unwrap();
     let mut expected = pattern(CHUNK);
     file.write_at(0, &expected).unwrap();
     // Force the next append into a different physical extent.
-    let spacer = root.create("spacer", FileType::File, 0o600).unwrap();
+    let spacer = root
+        .create("spacer", Create::root(FileType::File, 0o600))
+        .unwrap();
     spacer.write_at(0, &[0x97; BLOCK]).unwrap();
     fs.sync().unwrap();
     overwrite(&file, &mut expected, CHUNK, &pattern(MIB));
@@ -102,7 +106,7 @@ fn unaligned_overwrite_crosses_extent_and_log_boundaries() {
     let old_len = expected.len();
     overwrite(&file, &mut expected, old_len - 19, &[0xac; 137]);
     check_file(&file, &expected);
-    file.sync_data().unwrap();
+    file.sync().unwrap();
     check_file(
         &disk.mount(true).root_inode().find("data").unwrap(),
         &expected,
@@ -121,7 +125,7 @@ fn truncate_regrow_and_replay_do_not_resurrect_or_leak_blocks() {
     let fs = disk.mount(true);
     let file = fs
         .root_inode()
-        .create("data", FileType::File, 0o600)
+        .create("data", Create::root(FileType::File, 0o600))
         .unwrap();
     fs.sync().unwrap();
     let empty = fs.info();
@@ -161,7 +165,7 @@ fn truncate_regrow_and_replay_do_not_resurrect_or_leak_blocks() {
         expected.clear();
         overwrite(&file, &mut expected, BLOCK + 11, &[0xc0 + round; 31]);
         check_file(&file, &expected);
-        file.sync_all().unwrap();
+        file.sync().unwrap();
         check_file(
             &disk.mount(true).root_inode().find("data").unwrap(),
             &expected,
@@ -178,7 +182,7 @@ fn truncate_regrow_and_replay_do_not_resurrect_or_leak_blocks() {
         overwrite(&file, &mut expected, CHUNK + 81, &[0xdd; 12]);
         assert_eq!(disk.state.lock().unwrap().journal_writes, writes);
         check_file(&file, &expected);
-        file.sync_data().unwrap();
+        file.sync().unwrap();
         check_file(
             &disk.mount(true).root_inode().find("data").unwrap(),
             &expected,
@@ -205,7 +209,7 @@ fn sequential_64k_writes_and_fsync_share_one_durable_publication() {
     let fs = disk.mount(true);
     let file = fs
         .root_inode()
-        .create("data", FileType::File, 0o600)
+        .create("data", Create::root(FileType::File, 0o600))
         .unwrap();
     let expected = pattern(MIB);
     let start = disk.end + 3 * SECTOR;
@@ -218,9 +222,9 @@ fn sequential_64k_writes_and_fsync_share_one_durable_publication() {
     check_file(&file, &expected);
     assert!(matches!(
         disk.mount(true).root_inode().find("data"),
-        Err(FsError::EntryNotFound)
+        Err(Errno::ENOENT)
     ));
-    file.sync_all().unwrap();
+    file.sync().unwrap();
     {
         let mut state = disk.state.lock().unwrap();
         assert_eq!(
@@ -267,7 +271,7 @@ fn sequential_64k_writes_and_fsync_share_one_durable_publication() {
     disk.state.lock().unwrap().io.clear();
     file.write_at(0, &expected[..CHUNK]).unwrap();
     assert!(disk.state.lock().unwrap().io.is_empty());
-    file.sync_all().unwrap();
+    file.sync().unwrap();
     assert_eq!(
         disk.state.lock().unwrap().io,
         [
@@ -292,7 +296,7 @@ fn unpublished_appends_and_resizes_leave_the_old_file_and_log_cursor() {
         let fs = disk.mount(true);
         let file = fs
             .root_inode()
-            .create("data", FileType::File, 0o600)
+            .create("data", Create::root(FileType::File, 0o600))
             .unwrap();
         let baseline = pattern(MIB);
         file.write_at(0, &baseline).unwrap();
@@ -306,8 +310,7 @@ fn unpublished_appends_and_resizes_leave_the_old_file_and_log_cursor() {
         }
         let result = if fault == Fault::MissingCommit {
             // Direct writes still publish synchronously before mapping.
-            file.as_any_ref()
-                .downcast_ref::<crate::apfs::AppleFileSystemInode>()
+            file.downcast_ref::<crate::apfs::AppleFileSystemInode>()
                 .unwrap()
                 .write_direct_at(4083, &vec![0xe4; MIB])
                 .map(|_| ())
@@ -322,14 +325,14 @@ fn unpublished_appends_and_resizes_leave_the_old_file_and_log_cursor() {
                 overwrite(&file, &mut expected, 4083, &vec![0xe4; MIB]);
             }
             assert!(disk.state.lock().unwrap().io.is_empty());
-            file.sync_data()
+            file.sync()
         };
         assert_eq!(
             result,
             Err(if fault == Fault::NoSpace {
-                FsError::NoDeviceSpace
+                Errno::ENOSPC
             } else {
-                FsError::DeviceError
+                Errno::EIO
             })
         );
         check_file(&file, &expected);
@@ -356,7 +359,7 @@ fn unpublished_appends_and_resizes_leave_the_old_file_and_log_cursor() {
         };
         let file = writer.root_inode().find("data").unwrap();
         overwrite(&file, &mut expected, 19, b"retry");
-        file.sync_all().unwrap();
+        file.sync().unwrap();
         assert!(matches!(disk.state.lock().unwrap().io[0], Io::Log(start, _) if start == first));
         check_file(
             &disk.mount(true).root_inode().find("data").unwrap(),
@@ -382,7 +385,7 @@ fn failed_checkpoint_preserves_native_bytes_and_the_durable_journal() {
         let fs = disk.mount(true);
         let file = fs
             .root_inode()
-            .create("data", FileType::File, 0o600)
+            .create("data", Create::root(FileType::File, 0o600))
             .unwrap();
         let old = pattern(3 * CHUNK + 71);
         file.write_at(0, &old).unwrap();
@@ -390,13 +393,13 @@ fn failed_checkpoint_preserves_native_bytes_and_the_durable_journal() {
         let before = fs.info();
         let mut expected = old.clone();
         overwrite(&file, &mut expected, 4083, &vec![0x5c; 2 * CHUNK]);
-        file.sync_data().unwrap();
+        file.sync().unwrap();
         {
             let mut state = disk.state.lock().unwrap();
             state.io.clear();
             state.fault = fault;
         }
-        assert_eq!(fs.sync(), Err(FsError::DeviceError));
+        assert_eq!(fs.sync(), Err(Errno::EIO));
         // A successful fsync cannot be rolled back by later staging errors.
         check_file(&file, &expected);
         check_file(&disk.mount(false).root_inode().find("data").unwrap(), &old);
@@ -435,7 +438,7 @@ fn concurrent_staged_writers_share_exactly_one_barrier_pair() {
     let root = fs.root_inode();
     let writers: Vec<_> = (0..4)
         .map(|i| {
-            root.create(&format!("writer-{i}"), FileType::File, 0o600)
+            root.create(&format!("writer-{i}"), Create::root(FileType::File, 0o600))
                 .unwrap()
         })
         .collect();
@@ -449,7 +452,7 @@ fn concurrent_staged_writers_share_exactly_one_barrier_pair() {
                 let data = vec![i as u8 + 1; MIB];
                 assert_eq!(file.write_at(0, &data), Ok(MIB));
                 barrier.wait();
-                file.sync_data().unwrap();
+                file.sync().unwrap();
             });
         }
     });
@@ -476,20 +479,20 @@ fn failed_publication_after_staging_keeps_acknowledged_bytes_and_recovers_baseli
         let fs = disk.mount(true);
         let file = fs
             .root_inode()
-            .create("staged", FileType::File, 0o600)
+            .create("staged", Create::root(FileType::File, 0o600))
             .unwrap();
         let old = pattern(CHUNK + 17);
         file.write_at(0, &old).unwrap();
-        file.sync_all().unwrap();
+        file.sync().unwrap();
         disk.state.lock().unwrap().io.clear();
         let new = vec![0x9a; MIB];
         assert_eq!(file.write_at(0, &new), Ok(MIB));
         check_file(&file, &new);
         check_file(&disk.mount(true).root_inode().find("staged").unwrap(), &old);
         disk.state.lock().unwrap().fault = fault;
-        assert_eq!(file.sync_data(), Err(FsError::DeviceError));
+        assert_eq!(file.sync(), Err(Errno::EIO));
         check_file(&file, &new);
-        assert_eq!(file.write_at(0, b"blocked"), Err(FsError::DeviceError));
+        assert_eq!(file.write_at(0, b"blocked"), Err(Errno::EIO));
         {
             let mut state = disk.state.lock().unwrap();
             assert_eq!(
@@ -510,7 +513,7 @@ fn failed_publication_after_staging_keeps_acknowledged_bytes_and_recovers_baseli
         check_file(&recovered, &old);
         let mut expected = old;
         overwrite(&recovered, &mut expected, 4083, b"ok");
-        recovered.sync_data().unwrap();
+        recovered.sync().unwrap();
         check_file(
             &disk.mount(true).root_inode().find("staged").unwrap(),
             &expected,

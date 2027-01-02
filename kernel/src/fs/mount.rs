@@ -1,10 +1,10 @@
 //! Mount trees are private copies of the boot namespace. Entries are ordered
 //! bottom to top. A later mount covers earlier mounts below its attachment,
 //! which reappear when that layer is detached.
-use crate::error::{fserror_to_kerror, Errno, KResult};
-use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::{any::Any, fmt::Write};
-use rcore_fs::vfs::{FileSystem, FsError, INode, Metadata, PollStatus, Result};
+use crate::error::{Errno, KResult};
+use crate::vfs::{DirEntry, FileSystem, FileType, Inode, Link, Metadata};
+use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
+use core::fmt::Write;
 use spin::RwLock;
 
 pub const RDONLY: u64 = 1;
@@ -24,7 +24,7 @@ struct Mount {
     id: u64,
     path: String,
     root: String,
-    node: Arc<dyn INode>,
+    node: Arc<dyn Inode>,
     source: String,
     _instance: Option<Arc<dyn FileSystem>>,
     fs: String,
@@ -32,12 +32,14 @@ struct Mount {
     flags: u64,
     // Mounts inherited from a more privileged namespace must stay together.
     locked: bool,
+    parent: Option<Arc<dyn Inode>>,
 }
 
 #[derive(Clone)]
 pub struct Tree {
     entries: Vec<Mount>,
     next_id: u64,
+    boot: bool,
 }
 
 fn under(path: &str, base: &str) -> bool {
@@ -74,44 +76,7 @@ impl MountNamespace {
             }
             tree
         } else {
-            let root = super::ROOT_INODE.clone();
-            let mut tree = Tree {
-                entries: Vec::new(),
-                next_id: 1,
-            };
-            for line in super::MOUNTS.get().ok_or(Errno::EIO)?.lines() {
-                let mut fields = line.split_ascii_whitespace();
-                let (Some(source), Some(path), Some(fs), Some(mode)) =
-                    (fields.next(), fields.next(), fields.next(), fields.next())
-                else {
-                    return Err(Errno::EIO);
-                };
-                let node = if path == "/" {
-                    root.clone()
-                } else {
-                    root.lookup(path).map_err(fserror_to_kerror)?
-                };
-                // procfs has writable, credential-checked ID mapping files.
-                let flags = if mode == "ro" && fs != "proc" {
-                    RDONLY
-                } else {
-                    0
-                };
-                let dev = node.metadata().map_err(fserror_to_kerror)?.dev;
-                tree.add(Mount {
-                    id: 0,
-                    path: path.into(),
-                    root: "/".into(),
-                    node,
-                    _instance: None,
-                    source: source.into(),
-                    fs: fs.into(),
-                    dev,
-                    flags,
-                    locked: true,
-                });
-            }
-            tree
+            super::boot_tree().private_copy()
         };
         Ok(Self {
             id,
@@ -122,6 +87,174 @@ impl MountNamespace {
 }
 
 impl Tree {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 1,
+            boot: true,
+        }
+    }
+
+    pub fn mount_boot(
+        &mut self,
+        path: &str,
+        kind: &str,
+        writable: bool,
+        fs: Arc<dyn FileSystem>,
+        parent: Option<Arc<dyn Inode>>,
+    ) -> KResult<Arc<dyn Inode>> {
+        let node = fs.root_inode();
+        self.add(Mount {
+            id: 0,
+            path: path.into(),
+            root: "/".into(),
+            node: node.clone(),
+            _instance: Some(fs),
+            source: if path == "/" { "/dev/sda" } else { kind }.into(),
+            fs: kind.into(),
+            dev: node.metadata()?.dev,
+            flags: if writable { 0 } else { RDONLY },
+            locked: true,
+            parent,
+        });
+        Ok(node)
+    }
+
+    pub fn private_copy(&self) -> Self {
+        let mut tree = self.clone();
+        tree.boot = false;
+        for m in &mut tree.entries {
+            m.parent = None;
+            // ID mapping files have their own write permission checks.
+            if m.fs == "proc" {
+                m.flags &= !RDONLY;
+            }
+        }
+        tree
+    }
+
+    pub fn device_id(&self, dev: usize) -> Option<u64> {
+        self.entries.iter().find(|m| m.dev == dev).map(|m| m.id)
+    }
+
+    /// Check search permission before *each* component, including ".." and
+    /// symlink targets. The returned path is absolute when starting at the root.
+    pub fn walk(
+        &self,
+        mut node: Arc<dyn Inode>,
+        base: &str,
+        path: &str,
+        follow: bool,
+        search: impl Fn(&Metadata) -> KResult<()>,
+        check_link: impl Fn(&dyn Inode) -> KResult<()>,
+    ) -> KResult<(Arc<dyn Inode>, String, Option<Metadata>)> {
+        let root = &self.entries[self.index("/")].node;
+        if !self.boot {
+            node = root.clone();
+        }
+        let mut ancestors = Vec::new();
+        let mut pending = Cow::Borrowed(path);
+        let mut remaining = 4usize;
+        let mut canonical = String::with_capacity((base.len() + path.len() + 1).min(4096));
+        canonical.push_str(base.trim_end_matches('/'));
+        loop {
+            if pending.len() + canonical.len() > 4096 {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            let mut rest = pending.trim_start_matches('/');
+            let mut link = None;
+            let mut current_meta: Option<Metadata> = None;
+            while !rest.is_empty() {
+                let meta = match current_meta.take() {
+                    Some(meta) => meta,
+                    None => node.metadata()?,
+                };
+                if meta.type_ != FileType::Dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                search(&meta)?;
+                let (name, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                let prefix = canonical.len();
+                let mut next = match name {
+                    "." => node.clone(),
+                    ".." if !self.boot => ancestors.pop().unwrap_or_else(|| root.clone()),
+                    ".." if canonical.is_empty() => root.clone(),
+                    ".." => {
+                        let m = &self.entries[self.index(&canonical)];
+                        match &m.parent {
+                            Some(parent) if m.path == canonical => parent.clone(),
+                            _ => node.find("..")?,
+                        }
+                    }
+                    _ => {
+                        canonical.push('/');
+                        canonical.push_str(name);
+                        let child = node.find(name)?;
+                        self.point(&canonical).unwrap_or(child)
+                    }
+                };
+                if follow || !suffix.is_empty() {
+                    current_meta = Some(next.metadata()?);
+                }
+                if current_meta
+                    .as_ref()
+                    .is_some_and(|m| m.type_ == FileType::SymLink)
+                {
+                    remaining = remaining.checked_sub(1).ok_or(Errno::ELOOP)?;
+                    check_link(&*next)?;
+                    let target = match next.read_link()? {
+                        Link::Object { node, .. } => node,
+                        Link::Path(target) => {
+                            if target.is_empty() {
+                                return Err(Errno::ENOENT);
+                            }
+                            canonical.truncate(prefix);
+                            if target.starts_with('/') {
+                                node = root.clone();
+                                ancestors.clear();
+                                canonical.clear();
+                            }
+                            link = Some(target.into_owned() + suffix);
+                            break;
+                        }
+                    };
+                    current_meta = Some(target.metadata()?);
+                    next = target;
+                }
+                match name {
+                    "." => (),
+                    ".." => canonical.truncate(canonical.rfind('/').unwrap_or(0)),
+                    _ if !self.boot => ancestors.push(node.clone()),
+                    _ => (),
+                }
+                node = next;
+                rest = suffix.trim_start_matches('/');
+            }
+            if let Some(target) = link {
+                pending = Cow::Owned(target);
+                continue;
+            }
+            if pending.ends_with('/') {
+                if current_meta.is_none() {
+                    current_meta = Some(node.metadata()?);
+                }
+                if current_meta
+                    .as_ref()
+                    .is_some_and(|m| m.type_ != FileType::Dir)
+                {
+                    return Err(Errno::ENOTDIR);
+                }
+            }
+            if canonical.is_empty() {
+                canonical.push('/');
+            }
+            if !self.boot {
+                node = self.finish(&canonical, node);
+            }
+            return Ok((node, canonical, current_meta));
+        }
+    }
+
     fn add(&mut self, mut m: Mount) {
         m.id = self.next_id;
         self.next_id += 1;
@@ -133,7 +266,7 @@ impl Tree {
             .rposition(|m| under(path, &m.path))
             .unwrap_or(0)
     }
-    pub fn point(&self, path: &str) -> Option<Arc<dyn INode>> {
+    pub fn point(&self, path: &str) -> Option<Arc<dyn Inode>> {
         let m = &self.entries[self.index(path)];
         (m.path == path).then(|| m.node.clone())
     }
@@ -163,7 +296,7 @@ impl Tree {
     pub fn flags(&self, path: &str) -> u64 {
         self.entries[self.index(path)].flags
     }
-    pub fn finish(&self, path: &str, node: Arc<dyn INode>) -> Arc<dyn INode> {
+    pub fn finish(&self, path: &str, node: Arc<dyn Inode>) -> Arc<dyn Inode> {
         if self.flags(path) & RDONLY != 0 {
             Arc::new(ReadOnly(node))
         } else {
@@ -173,7 +306,7 @@ impl Tree {
     pub fn attach(
         &mut self,
         path: String,
-        node: Arc<dyn INode>,
+        node: Arc<dyn Inode>,
         fs: &str,
         flags: u64,
         instance: Option<Arc<dyn FileSystem>>,
@@ -181,7 +314,7 @@ impl Tree {
         if self.entries.len() >= MAX_MOUNTS {
             return Err(Errno::ENOSPC);
         }
-        let dev = node.metadata().map_err(fserror_to_kerror)?.dev;
+        let dev = node.metadata()?.dev;
         self.add(Mount {
             id: 0,
             path,
@@ -193,6 +326,7 @@ impl Tree {
             dev,
             flags,
             locked: false,
+            parent: None,
         });
         Ok(())
     }
@@ -200,7 +334,7 @@ impl Tree {
         &mut self,
         path: String,
         src: &str,
-        node: Arc<dyn INode>,
+        node: Arc<dyn Inode>,
         recursive: bool,
     ) -> KResult<()> {
         let i = self.index(src);
@@ -331,12 +465,14 @@ impl Tree {
                     .map_or(m.id, |p| p.id);
                 writeln!(
                     text,
-                    "{} {parent} 0:{} {} {path} {opts} - {} {} rw",
+                    "{} {parent} {}:{} {} {path} {opts} - {} {} {}",
                     m.id,
-                    m.dev,
+                    crate::vfs::major(m.dev),
+                    crate::vfs::minor(m.dev),
                     escape(&m.root),
                     m.fs,
-                    m.source
+                    m.source,
+                    if self.boot { opts.as_str() } else { "rw" }
                 )
                 .unwrap();
             } else {
@@ -349,8 +485,8 @@ impl Tree {
 
 // Retain the read-only restriction on open files, including subsequent
 // metadata operations and shared mappings. Never expose a mutable APFS inode.
-struct ReadOnly(Arc<dyn INode>);
-pub fn writable(node: &dyn INode) -> KResult<()> {
+struct ReadOnly(Arc<dyn Inode>);
+pub fn writable(node: &dyn Inode) -> KResult<()> {
     if node.downcast_ref::<ReadOnly>().is_some() {
         Err(Errno::EROFS)
     } else {
@@ -358,45 +494,41 @@ pub fn writable(node: &dyn INode) -> KResult<()> {
     }
 }
 /// The inode below any read-only mounts.
-pub fn underlying(mut node: &dyn INode) -> &dyn INode {
-    while let Some(outer) = node.as_any_ref().downcast_ref::<ReadOnly>() {
+pub fn underlying(mut node: &dyn Inode) -> &dyn Inode {
+    while let Some(outer) = node.downcast_ref::<ReadOnly>() {
         node = &*outer.0;
     }
     node
 }
-impl INode for ReadOnly {
-    fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize> {
-        self.0.read_at(off, buf)
+impl Inode for ReadOnly {
+    fn read(&self, off: usize, buf: &mut [u8], direct: bool) -> KResult<usize> {
+        self.0.read(off, buf, direct)
     }
-    fn write_at(&self, _: usize, _: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
+    fn read_link(&self) -> KResult<Link<'_>> {
+        self.0.read_link()
     }
-    fn poll(&self) -> Result<PollStatus> {
-        self.0.poll()
+    fn identity(&self) -> Option<usize> {
+        self.0.identity()
     }
-    fn metadata(&self) -> Result<Metadata> {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn open(&self, ctx: &mut super::file::OpenContext) -> KResult<super::file::OpenFile> {
+        let before = ctx.node.clone();
+        let io = self.0.open(ctx)?;
+        if !Arc::ptr_eq(&before, &ctx.node) {
+            ctx.node = Arc::new(Self(ctx.node.clone()));
+        }
+        Ok(io)
+    }
+    fn metadata(&self) -> KResult<Metadata> {
         self.0.metadata()
     }
-    fn create(&self, _: &str, _: rcore_fs::vfs::FileType, _: u32) -> Result<Arc<dyn INode>> {
-        Err(FsError::NotSupported)
-    }
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
+    fn find(&self, name: &str) -> KResult<Arc<dyn Inode>> {
         Ok(Arc::new(Self(self.0.find(name)?)))
     }
-    fn list(&self) -> Result<Vec<(usize, String)>> {
+    fn list(&self) -> KResult<Vec<DirEntry>> {
         self.0.list()
     }
-    fn fs(&self) -> Arc<dyn FileSystem> {
+    fn fs(&self) -> Option<Arc<dyn FileSystem>> {
         self.0.fs()
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-}
-pub fn proc_node(node: &dyn INode) -> Option<&super::proc::ProcInode> {
-    if let Some(ro) = node.downcast_ref::<ReadOnly>() {
-        ro.0.downcast_ref()
-    } else {
-        node.downcast_ref()
     }
 }

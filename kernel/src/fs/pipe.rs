@@ -1,5 +1,6 @@
 //! Anonymous pipes and named FIFOs. A descriptor clone holds the same endpoint
 //! alive, so only the last close on each side changes peer readiness.
+use crate::vfs::{Change, FileType, Inode, Metadata, PollStatus, Timestamp};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Weak},
@@ -10,10 +11,9 @@ use core::{
     mem,
     task::{Poll, Waker},
 };
-use rcore_fs::vfs::{self, FileType, FsError, INode, Metadata, PollStatus, Timespec};
 
 use crate::{
-    error::{fserror_to_kerror, Errno, KResult},
+    error::{Errno, KResult},
     process::poller::{Poller, Pollers},
     sync::mutex::SpinLock as Mutex,
     sys::{poll_mask, PollEvents},
@@ -65,15 +65,6 @@ struct State {
     writers: Waiters,
     pollers: Pollers,
     next_id: u64,
-    owner: Owner,
-}
-
-/// Both ends of a pipe share one inode. A FIFO uses that of its file.
-#[derive(Clone, Copy, Default)]
-pub struct Owner {
-    pub uid: usize,
-    pub gid: usize,
-    pub mode: u16,
 }
 
 // Only open descriptions keep a FIFO's contents alive. Renames and
@@ -82,42 +73,39 @@ type FifoTable = BTreeMap<(usize, usize), Weak<Mutex<State>>>;
 static FIFOS: Mutex<FifoTable> = Mutex::new(BTreeMap::new());
 
 pub struct PipeEnd {
-    backing: Option<Arc<dyn INode>>,
+    pub(crate) named: bool,
     reader: bool,
     initial_writers: Option<u64>,
     state: Arc<Mutex<State>>,
     writer: bool,
-    inode: usize,
 }
 
 impl PipeEnd {
-    pub fn pair(inode: usize, owner: Owner) -> (Arc<Self>, Arc<Self>) {
+    pub fn pair() -> (Arc<Self>, Arc<Self>) {
         let state = Arc::new(Mutex::new(State {
             read_ends: 1,
             write_ends: 1,
-            owner,
             ..State::default()
         }));
         let end = |writer: bool| {
             Arc::new(Self {
-                backing: None,
+                named: false,
                 reader: !writer,
                 initial_writers: None,
                 state: state.clone(),
                 writer,
-                inode,
             })
         };
         (end(false), end(true))
     }
 
     pub async fn open_fifo(
-        node: Arc<dyn INode>,
+        node: Arc<dyn Inode>,
         reader: bool,
         writer: bool,
         nonblocking: bool,
     ) -> KResult<Arc<Self>> {
-        let meta = node.metadata().map_err(fserror_to_kerror)?;
+        let meta = node.metadata()?;
         let state = {
             let mut table = FIFOS.lock();
             table.retain(|_, state| state.strong_count() != 0);
@@ -158,8 +146,7 @@ impl PipeEnd {
             state,
             reader,
             writer,
-            inode: meta.inode,
-            backing: Some(node),
+            named: true,
             initial_writers,
         });
         wake_all(wake_readers);
@@ -177,10 +164,6 @@ impl PipeEnd {
             .await?;
         }
         Ok(end)
-    }
-
-    pub fn backing(&self) -> Option<&Arc<dyn INode>> {
-        self.backing.as_ref()
     }
 
     pub fn available(&self) -> usize {
@@ -273,8 +256,7 @@ impl PipeEnd {
     /// The buffer is kernel memory. Wake at most one peer after unlocking
     /// the descriptor table. An unsuccessful attempt has no side effects.
     pub(crate) fn try_ready(&self, write: bool, buf: &mut [u8]) -> Option<(usize, Option<Waker>)> {
-        if self.backing.is_some() || self.writer != write || buf.is_empty() || buf.len() > PIPE_BUF
-        {
+        if self.named || self.writer != write || buf.is_empty() || buf.len() > PIPE_BUF {
             return None;
         }
         let mut state = self.state.try_lock()?;
@@ -474,44 +456,15 @@ impl Drop for PipeEnd {
     }
 }
 
-impl INode for PipeEnd {
-    fn read_at(&self, _: usize, _: &mut [u8]) -> vfs::Result<usize> {
-        Err(FsError::NotSupported)
-    }
+/// Both ends of an anonymous pipe share this inode. A FIFO uses that of its file.
+pub struct Node(Mutex<Metadata>);
 
-    fn write_at(&self, _: usize, _: &[u8]) -> vfs::Result<usize> {
-        Err(FsError::NotSupported)
-    }
-
-    fn poll(&self) -> vfs::Result<PollStatus> {
-        Ok(self.readiness().0)
-    }
-
-    fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn set_metadata(&self, metadata: &Metadata) -> vfs::Result<()> {
-        if let Some(node) = &self.backing {
-            return node.set_metadata(metadata);
-        }
-        self.state.lock().owner = Owner {
-            uid: metadata.uid,
-            gid: metadata.gid,
-            mode: metadata.mode & 0o7777,
-        };
-        Ok(())
-    }
-
-    fn metadata(&self) -> vfs::Result<Metadata> {
-        if let Some(node) = &self.backing {
-            return node.metadata();
-        }
-        let time = Timespec { sec: 0, nsec: 0 };
-        let Owner { uid, gid, mode } = self.state.lock().owner;
-        Ok(Metadata {
+impl Node {
+    pub fn new(inode: usize, uid: u32, gid: u32) -> Self {
+        let time = Timestamp::default();
+        Self(Mutex::new(Metadata {
             dev: DEVICE_ID,
-            inode: self.inode,
+            inode,
             size: 0,
             blk_size: PIPE_BUF,
             blocks: 0,
@@ -519,11 +472,24 @@ impl INode for PipeEnd {
             mtime: time,
             ctime: time,
             type_: FileType::NamedPipe,
-            mode,
+            mode: 0o600,
             nlinks: 1,
             uid,
             gid,
             rdev: 0,
-        })
+        }))
+    }
+}
+
+impl Inode for Node {
+    fn metadata(&self) -> KResult<Metadata> {
+        Ok(self.0.lock().clone())
+    }
+
+    fn update(&self, change: Change<'_>) -> KResult<()> {
+        let mut meta = self.0.lock();
+        let patch = change.resolve(meta.permissions())?;
+        patch.apply(&mut meta);
+        Ok(())
     }
 }

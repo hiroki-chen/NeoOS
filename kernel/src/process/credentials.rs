@@ -1,8 +1,8 @@
 //! Process credentials. Process groups (job control) are unrelated to group IDs.
 use super::{capabilities as cap, thread::current};
 use crate::error::{Errno, KResult};
+use crate::vfs::{FileType, Metadata, Permissions};
 use alloc::sync::Arc;
-use rcore_fs::vfs::{FileType, Metadata};
 
 #[derive(Clone, Copy, Default)]
 pub struct Ids {
@@ -85,6 +85,14 @@ pub const WRITE: u16 = 2;
 pub const EXEC: u16 = 1;
 
 impl Credentials {
+    /// The identity for checks when another task uses the file of this thread.
+    pub fn for_opener(&self, thread: &super::thread::Thread) -> Self {
+        let caps = thread.inner.lock().caps;
+        let mut creds = self.clone();
+        creds.access_caps = Some(if caps.scoped { 0 } else { caps.effective });
+        creds
+    }
+
     pub fn for_access(&self, permitted: u64) -> Self {
         let mut creds = self.clone();
         creds.uid.effective = self.uid.real;
@@ -97,14 +105,6 @@ impl Credentials {
         creds
     }
 
-    /// The caller's identity for checks when another task uses its file.
-    pub fn for_opener(&self) -> Self {
-        let caps = current().map(|thread| thread.inner.lock().caps);
-        let mut creds = self.clone();
-        creds.access_caps = Some(caps.map_or(0, |c| if c.scoped { 0 } else { c.effective }));
-        creds
-    }
-
     // Path walks can use different IDs for access() but normal checks must
     // always use the calling task's own effective capabilities.
     pub fn capable(&self, capability: u64) -> bool {
@@ -114,16 +114,20 @@ impl Credentials {
         }
     }
 
-    pub fn member(&self, gid: usize) -> bool {
-        self.gid.effective as usize == gid || self.groups.binary_search(&(gid as u32)).is_ok()
+    pub fn member(&self, gid: u32) -> bool {
+        self.gid.effective == gid || self.groups.binary_search(&gid).is_ok()
     }
 
     pub fn owns(&self, meta: &Metadata) -> bool {
-        self.uid.effective as usize == meta.uid
+        self.uid.effective == meta.uid
     }
 
     pub fn check(&self, meta: &Metadata, want: u16) -> KResult<()> {
-        let shift = if self.owns(meta) {
+        self.check_permissions(meta.permissions(), want)
+    }
+
+    pub fn check_permissions(&self, meta: Permissions, want: u16) -> KResult<()> {
+        let shift = if self.uid.effective == meta.uid {
             6
         } else if self.member(meta.gid) {
             3
@@ -133,13 +137,13 @@ impl Credentials {
         if (meta.mode >> shift) & want == want {
             return Ok(());
         }
-        if (want & EXEC == 0 || meta.type_ != FileType::File || meta.mode & 0o111 != 0)
+        if (want & EXEC == 0 || meta.kind != FileType::File || meta.mode & 0o111 != 0)
             && self.capable(cap::DAC_OVERRIDE)
         {
             return Ok(());
         }
         if want & WRITE == 0
-            && (meta.type_ == FileType::Dir || want == READ)
+            && (meta.kind == FileType::Dir || want == READ)
             && self.capable(cap::DAC_READ_SEARCH)
         {
             return Ok(());

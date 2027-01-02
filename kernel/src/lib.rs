@@ -22,6 +22,7 @@ extern crate alloc;
 pub mod error;
 #[path = "elf/headers.rs"]
 mod elf_headers;
+pub mod vfs;
 
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/mod.rs"]

@@ -1301,8 +1301,11 @@ Explicit timestamp changes such as those made by tar enter the journal.
 APFS keeps the fixed inode and directory record headers in memory and
 allocates only the extended field bytes present on disk. This keeps inode
 allocations within the kernel's small-object allocator during bulk removal.
-Opening a directory snapshots just the names and inode numbers. To compare
-recursive deletion times, start each run from the same disposable disk
+Opening a directory snapshots names, inode numbers and types. A seek to
+offset zero with `SEEK_SET` refreshes that snapshot for all descriptors
+sharing the open file. See [Files and mounts](vfs.md).
+
+To compare recursive deletion times, start each run from the same disposable disk
 image and time both `rm -rf` and the following `sync`. A checkpoint during
 a long deletion can leave less work for `sync`.
 

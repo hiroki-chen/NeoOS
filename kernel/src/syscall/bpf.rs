@@ -6,7 +6,7 @@ use crate::{
     fs::{
         cgroup,
         eventfd::anonymous_metadata,
-        file::{File, FileObject, FileOpenOption, FileType},
+        file::{File, FileObject, FileOpenOption, OpenFile},
     },
     process::{
         capabilities::SYS_ADMIN,
@@ -15,10 +15,10 @@ use crate::{
             Cgroup,
         },
     },
+    vfs::{Inode, Metadata},
 };
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
-use rcore_fs::vfs::{self, FsError, INode, Metadata, PollStatus};
 
 const PROG_LOAD: u64 = 5;
 const PROG_ATTACH: u64 = 8;
@@ -68,28 +68,16 @@ struct ProgramFd {
     inode: usize,
 }
 
-impl INode for ProgramFd {
-    fn read_at(&self, _: usize, _: &mut [u8]) -> vfs::Result<usize> {
-        Err(FsError::InvalidParam)
+impl Inode for ProgramFd {
+    fn read(&self, _: usize, _: &mut [u8], _: bool) -> KResult<usize> {
+        Err(Errno::EINVAL)
     }
 
-    fn write_at(&self, _: usize, _: &[u8]) -> vfs::Result<usize> {
-        Err(FsError::InvalidParam)
+    fn write(&self, _: usize, _: &[u8], _: bool) -> KResult<usize> {
+        Err(Errno::EINVAL)
     }
 
-    fn poll(&self) -> vfs::Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: true,
-            error: false,
-        })
-    }
-
-    fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn metadata(&self) -> vfs::Result<Metadata> {
+    fn metadata(&self) -> KResult<Metadata> {
         Ok(anonymous_metadata(self.inode))
     }
 }
@@ -101,7 +89,7 @@ fn install(thread: &Thread, program: Arc<Program>) -> KResult<usize> {
         "anon_inode:bpf-prog",
         true,
         FileOpenOption::READ | FileOpenOption::WRITE,
-        FileType::CONVENTIONAL,
+        OpenFile::regular(true, true),
     );
     Ok(thread.parent.lock().add_file(FileObject::File(file))? as usize)
 }
@@ -111,7 +99,7 @@ fn program(thread: &Thread, fd: u32) -> KResult<Arc<Program>> {
         return Err(Errno::EINVAL);
     };
     let inode = file.inode();
-    let node = inode.as_any_ref().downcast_ref::<ProgramFd>();
+    let node = inode.downcast_ref::<ProgramFd>();
     node.map(|n| n.program.clone()).ok_or(Errno::EINVAL)
 }
 

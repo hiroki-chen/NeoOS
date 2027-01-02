@@ -1,10 +1,10 @@
 //! Teletypewriter. TTY is a virtual terminal that provides a text-based interface for interacting with the system.
 
-use core::{any::Any, future::Future, pin::Pin, sync::atomic::Ordering, time::Duration};
+use core::{sync::atomic::Ordering, time::Duration};
 
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use crate::vfs::{make_dev, FileType, Inode, Metadata, PollStatus, Timestamp};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use bitflags::bitflags;
-use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, Timespec};
 
 use crate::{
     arch::{interrupt::timer::tick_microsecond, io::write_serial},
@@ -21,13 +21,11 @@ use crate::{
 mod line;
 mod pty;
 use line::Line;
-pub use pty::{open, Pty, Session};
+pub use pty::{Pty, Session, TerminalNode};
 
 // Input interrupts need this. Creating the first process initializes it,
 // before the boot CPU enables interrupts.
-pub static TTY: LazyLock<Arc<TtyInode>> = LazyLock::new(|| Arc::new(TtyInode::new()));
-// MountFS keys /dev/pts by inode. A fixed tty or ptmx number can
-// alias that mount point when the number of CPUs in sysfs changes.
+pub static TTY: LazyLock<Arc<Tty>> = LazyLock::new(|| Arc::new(Tty::new()));
 static CONSOLE_INODE: LazyLock<usize> = LazyLock::new(next_inode);
 static TTY_INODE: LazyLock<usize> = LazyLock::new(next_inode);
 static PTMX_INODE: LazyLock<usize> = LazyLock::new(next_inode);
@@ -199,8 +197,8 @@ struct Input {
     // disconnect clears the record even if the tty number is reused.
     sudo_stamp: Option<pty::SudoStamp>,
     locked: bool,
-    uid: usize,
-    gid: usize,
+    uid: u32,
+    gid: u32,
     mode: u16,
     hung_up: bool,
     slaves: usize,
@@ -579,12 +577,12 @@ struct ReadTimer {
     count: usize,
 }
 
-pub struct TtyInode {
+pub struct Tty {
     input: Line,
     number: Option<usize>,
 }
 
-impl crate::fs::epoll::EdgeSource for TtyInode {
+impl crate::fs::epoll::EdgeSource for Tty {
     fn edge(&self, mask: u16) -> (u16, u64) {
         let input = self.input.lock();
         let ready = poll_mask(mask, input.terminal_status(), input.hung_up);
@@ -605,7 +603,7 @@ impl crate::fs::epoll::EdgeSource for TtyInode {
     }
 }
 
-impl TtyInode {
+impl Tty {
     pub fn new() -> Self {
         Self {
             input: Line::console(),
@@ -807,15 +805,9 @@ impl TtyInode {
     }
 }
 
-impl INode for TtyInode {
-    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> rcore_fs::vfs::Result<usize> {
-        self.input
-            .lock()
-            .read(buf, true, &mut ReadTimer::default())
-            .ok_or(FsError::Again)
-    }
-
-    fn io_control(&self, cmd: u32, data: usize) -> rcore_fs::vfs::Result<usize> {
+impl Tty {
+    // validate_ioctl checks the entire user buffer and direction for cmd.
+    fn io_control(&self, cmd: u32, data: usize) -> KResult<usize> {
         match cmd {
             TIOCSWINSZ => {
                 let size = unsafe { (data as *const Winsize).read_unaligned() };
@@ -846,11 +838,11 @@ impl INode for TtyInode {
                 Ok(0)
             }
 
-            _ => Err(FsError::IOCTLError), // No such command.
+            _ => Err(Errno::EINVAL), // No such command.
         }
     }
 
-    fn write_at(&self, offset: usize, buf: &[u8]) -> rcore_fs::vfs::Result<usize> {
+    pub fn write(&self, buf: &[u8]) -> KResult<usize> {
         if self.input.lock().termios.crlf() && buf.contains(&b'\n') {
             let mut output = Vec::with_capacity(buf.len());
             for &byte in buf {
@@ -866,46 +858,26 @@ impl INode for TtyInode {
         Ok(buf.len())
     }
 
-    fn poll(&self) -> rcore_fs::vfs::Result<PollStatus> {
-        Ok(self.input.lock().terminal_status())
+    pub fn status(&self) -> PollStatus {
+        self.input.lock().terminal_status()
     }
 
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-
-    fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
+    fn metadata(&self) -> KResult<Metadata> {
         Ok(Metadata {
             dev: 1,
             inode: *CONSOLE_INODE,
             size: 0,
             blk_size: 0,
             blocks: 0,
-            atime: Timespec { sec: 0, nsec: 0 },
-            mtime: Timespec { sec: 0, nsec: 0 },
-            ctime: Timespec { sec: 0, nsec: 0 },
+            atime: Timestamp { sec: 0, nsec: 0 },
+            mtime: Timestamp { sec: 0, nsec: 0 },
+            ctime: Timestamp { sec: 0, nsec: 0 },
             type_: FileType::CharDevice,
             mode: 0o600,
             nlinks: 1,
             uid: 0,
             gid: 0,
-            rdev: make_rdev(5, 1),
-        })
-    }
-
-    fn set_metadata(&self, _metadata: &Metadata) -> rcore_fs::vfs::Result<()> {
-        Ok(())
-    }
-
-    /// Polls something
-    fn async_poll<'ctx>(
-        &'ctx self,
-    ) -> Pin<Box<dyn Future<Output = rcore_fs::vfs::Result<PollStatus>> + Send + Sync + 'ctx>> {
-        Box::pin(async move {
-            while !self.input.lock().readable() {
-                wait_for_interrupt().await;
-            }
-            self.poll()
+            rdev: make_dev(5, 1),
         })
     }
 }

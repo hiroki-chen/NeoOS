@@ -1,7 +1,34 @@
+use crate::vfs::Timestamp;
 use core::fmt::{Debug, Error, Formatter};
 use core::mem::size_of_val;
 use core::slice;
-use rcore_fs::vfs::{self, Timespec};
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct DiskTime {
+    sec: i64,
+    nsec: i32,
+    reserved: u32,
+}
+
+impl From<DiskTime> for Timestamp {
+    fn from(t: DiskTime) -> Self {
+        Self {
+            sec: t.sec,
+            nsec: t.nsec as u32,
+        }
+    }
+}
+
+impl From<Timestamp> for DiskTime {
+    fn from(t: Timestamp) -> Self {
+        Self {
+            sec: t.sec,
+            nsec: t.nsec as i32,
+            reserved: 0,
+        }
+    }
+}
 
 /// On-disk superblock
 #[repr(C)]
@@ -39,30 +66,23 @@ pub struct DiskINode {
     pub indirect: u32,
     /// double indirect blocks
     pub db_indirect: u32,
+    reserved: u32,
     /// device inode id for char/block device (major, minor)
     pub device_inode_id: usize,
     /// Time of last access
-    pub atime: Timespec,
+    pub atime: DiskTime,
     /// Time of last modification
-    pub mtime: Timespec,
+    pub mtime: DiskTime,
     /// Time of last change
-    pub ctime: Timespec,
+    pub ctime: DiskTime,
     // Extension in the unused part of this inode's block. Older images
     // have no ownership information, so only trust a tagged extension.
     pub attr_magic: u32,
     pub uid: u32,
     pub gid: u32,
     pub mode: u16,
+    tail: u16,
 }
-
-/*
-pub trait DeviceINode : Any + Sync + Send{
-    fn read_at(&self, _offset: usize, buf: &mut [u8]) -> vfs::Result<usize>;
-    fn write_at(&self, _offset: usize, buf: &[u8]) -> vfs::Result<usize>;
-}
-*/
-
-pub type DeviceINode = dyn vfs::INode;
 
 #[repr(C)]
 pub struct IndirectBlock {
@@ -135,101 +155,57 @@ impl SuperBlock {
 
 impl DiskINode {
     pub const ATTR_MAGIC: u32 = u32::from_le_bytes(*b"MODE");
-    pub const fn new_file() -> Self {
-        DiskINode {
+    pub const fn new(type_: FileType) -> Self {
+        let time = DiskTime {
+            sec: 0,
+            nsec: 0,
+            reserved: 0,
+        };
+        Self {
             size: 0,
-            type_: FileType::File,
+            type_,
             nlinks: 0,
             blocks: 0,
             direct: [0; NDIRECT],
             indirect: 0,
             db_indirect: 0,
+            reserved: 0,
             device_inode_id: NODEVICE,
-            atime: Timespec { sec: 0, nsec: 0 },
-            mtime: Timespec { sec: 0, nsec: 0 },
-            ctime: Timespec { sec: 0, nsec: 0 },
+            atime: time,
+            mtime: time,
+            ctime: time,
             attr_magic: Self::ATTR_MAGIC,
             uid: 0,
             gid: 0,
             mode: 0o755,
-        }
-    }
-    pub const fn new_symlink() -> Self {
-        DiskINode {
-            size: 0,
-            type_: FileType::SymLink,
-            nlinks: 0,
-            blocks: 0,
-            direct: [0; NDIRECT],
-            indirect: 0,
-            db_indirect: 0,
-            device_inode_id: NODEVICE,
-            atime: Timespec { sec: 0, nsec: 0 },
-            mtime: Timespec { sec: 0, nsec: 0 },
-            ctime: Timespec { sec: 0, nsec: 0 },
-            attr_magic: Self::ATTR_MAGIC,
-            uid: 0,
-            gid: 0,
-            mode: 0o755,
-        }
-    }
-    pub const fn new_dir() -> Self {
-        DiskINode {
-            size: 0,
-            type_: FileType::Dir,
-            nlinks: 0,
-            blocks: 0,
-            direct: [0; NDIRECT],
-            indirect: 0,
-            db_indirect: 0,
-            device_inode_id: NODEVICE,
-            atime: Timespec { sec: 0, nsec: 0 },
-            mtime: Timespec { sec: 0, nsec: 0 },
-            ctime: Timespec { sec: 0, nsec: 0 },
-            attr_magic: Self::ATTR_MAGIC,
-            uid: 0,
-            gid: 0,
-            mode: 0o755,
-        }
-    }
-    pub const fn new_chardevice(device_inode_id: usize) -> Self {
-        DiskINode {
-            size: 0,
-            type_: FileType::CharDevice,
-            nlinks: 0,
-            blocks: 0,
-            direct: [0; NDIRECT],
-            indirect: 0,
-            db_indirect: 0,
-            device_inode_id,
-            atime: Timespec { sec: 0, nsec: 0 },
-            mtime: Timespec { sec: 0, nsec: 0 },
-            ctime: Timespec { sec: 0, nsec: 0 },
-            attr_magic: Self::ATTR_MAGIC,
-            uid: 0,
-            gid: 0,
-            mode: 0o755,
+            tail: 0,
         }
     }
 }
 
-/// Convert structs to [u8] slice
-pub trait AsBuf {
+/// # Safety
+/// A disk record contains no implicit padding, references or invalid bit patterns.
+pub(super) unsafe trait AsBuf {
     fn as_buf(&self) -> &[u8] {
+        // AsBuf guarantees every byte is initialized.
         unsafe { slice::from_raw_parts(self as *const _ as *const u8, size_of_val(self)) }
     }
     fn as_buf_mut(&mut self) -> &mut [u8] {
+        // Arbitrary bytes remain valid and the borrow is exclusive.
         unsafe { slice::from_raw_parts_mut(self as *mut _ as *mut u8, size_of_val(self)) }
     }
 }
 
-impl AsBuf for SuperBlock {}
-
-impl AsBuf for DiskINode {}
-
-impl AsBuf for DiskEntry {}
-
-impl AsBuf for u32 {}
+// Integer fields and byte arrays only. Reserved fields fill the disk gaps.
+const _: () = {
+    assert!(core::mem::size_of::<SuperBlock>() == 48);
+    assert!(core::mem::size_of::<DiskINode>() == 144);
+    assert!(core::mem::size_of::<DiskEntry>() == DIRENT_SIZE);
+};
+unsafe impl AsBuf for SuperBlock {}
+unsafe impl AsBuf for DiskINode {}
+unsafe impl AsBuf for DiskEntry {}
+unsafe impl AsBuf for u32 {}
 
 /*
  * Simple FS (SFS) definitions visible to ucore. This covers the on-disk format
@@ -278,15 +254,16 @@ pub const MAX_NBLOCK_INDIRECT: usize = NDIRECT + BLK_NENTRY;
 /// max number of blocks with double indirect blocks
 pub const MAX_NBLOCK_DOUBLE_INDIRECT: usize = NDIRECT + BLK_NENTRY + BLK_NENTRY * BLK_NENTRY;
 
-/// file types
-#[repr(u16)]
+// Unknown on-disk tags must remain valid values until checked.
+#[repr(transparent)]
 #[derive(Debug, Eq, PartialEq, Copy, Clone)]
-pub enum FileType {
-    Invalid = 0,
-    File = 1,
-    Dir = 2,
-    SymLink = 3,
-    CharDevice = 4,
-    BlockDevice = 5,
-    NamedPipe = 6,
+pub struct FileType(u16);
+
+impl FileType {
+    pub const FILE: Self = Self(1);
+    pub const DIR: Self = Self(2);
+    pub const SYMLINK: Self = Self(3);
+    pub const CHAR: Self = Self(4);
+    pub const BLOCK: Self = Self(5);
+    pub const FIFO: Self = Self(6);
 }

@@ -5,8 +5,8 @@ boots through UEFI in QEMU and runs Bash, BusyBox and a selection of
 [Alpine Linux programs](doc/alpine.md) using a subset of the Linux syscall ABI.
 
 The kernel supports multicore scheduling, demand paging, signals, pipes and
-terminal job control. Its filesystem layer uses [rCore FS](https://github.com/rcore-os/rcore-fs)
-interfaces for APFS and SFS. [smoltcp](https://docs.rs/smoltcp/0.9.1/)
+terminal job control. Its [virtual filesystem](doc/vfs.md) supports APFS,
+SFS, tmpfs, procfs and devfs. [smoltcp](https://docs.rs/smoltcp/0.9.1/)
 provides TCP, UDP and raw sockets.
 
 NeoOS runs GCC, G++ and `rustc` inside the guest. GCC 9.5.0 has also

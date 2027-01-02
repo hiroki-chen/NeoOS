@@ -1,8 +1,8 @@
 //! Syscall interfaces for process and thread.
 
+use crate::vfs::Inode;
 use alloc::{string::String, sync::Arc, vec::Vec};
 use neoos_next::trace as point;
-use rcore_fs::vfs::INode;
 
 use crate::{
     arch::interrupt::{Context, SYSCALL_REGS_NUM},
@@ -908,11 +908,9 @@ pub fn sys_sched_getaffinity(
 }
 
 /// Linux passes the remainder of the first line as a single optional argument.
-fn shebang(inode: &dyn INode) -> KResult<Option<(String, Option<String>)>> {
+fn shebang(inode: &dyn Inode) -> KResult<Option<(String, Option<String>)>> {
     let mut header = [0; 256];
-    let n = inode
-        .read_at(0, &mut header)
-        .map_err(crate::error::fserror_to_kerror)?;
+    let n = inode.read_at(0, &mut header)?;
     let header = &header[..n];
     if header.starts_with(b"\x7fELF") {
         return Ok(None);
@@ -986,7 +984,7 @@ pub fn sys_execve(
     // In particular, BusyBox selects the sh applet from argv[0].
     let mut script = None;
     for depth in 0..=5 {
-        let meta = inode.metadata().map_err(crate::error::fserror_to_kerror)?;
+        let meta = inode.metadata()?;
         proc.creds.check_exec(&meta)?;
         readable &= proc
             .creds
@@ -1019,9 +1017,7 @@ pub fn sys_execve(
     // Only this immutable inode can start the authentication program
     // with effective UID 0. A disk copy, name or mode bit never suffices.
     let auth = matches!(
-        inode
-            .as_any_ref()
-            .downcast_ref::<crate::process::Embedded>(),
+        inode.downcast_ref::<crate::process::Embedded>(),
         Some(crate::process::Embedded::Auth)
     );
     let mut caps = thread.inner.lock().caps;

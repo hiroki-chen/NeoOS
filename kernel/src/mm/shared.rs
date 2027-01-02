@@ -11,6 +11,7 @@ use crate::{
     memory::phys_to_virt,
     sync::mutex::{SpinLock, SpinLockNoInterrupt as Mutex},
 };
+use crate::{error::KResult, vfs::Inode};
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -20,13 +21,12 @@ use core::{
     ops::Range,
     sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering},
 };
-use rcore_fs::vfs::{INode, Result};
 use x86_64::PhysAddr;
 
 pub struct SharedFile {
     key: usize,
     // This also keeps the key from being reused.
-    inode: Arc<dyn INode>,
+    inode: Arc<dyn Inode>,
     writable: AtomicBool,
     pages: Mutex<Pages>,
 }
@@ -81,8 +81,8 @@ fn clip(index: usize, range: &Range<usize>) -> Range<usize> {
 impl SharedFile {
     /// Find the pages of a file for a new mapping. Other kinds of files
     /// have no identity to share them by, so each mapping has its own.
-    pub(crate) fn open(inode: &Arc<dyn INode>, writable: bool) -> Option<Arc<Self>> {
-        let key = crate::fs::identity(&**inode)?;
+    pub(crate) fn open(inode: &Arc<dyn Inode>, writable: bool) -> Option<Arc<Self>> {
+        let key = inode.identity()?;
         let shard = shard(key);
         let mut files = shard.files.lock();
         let file = files.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
@@ -270,21 +270,22 @@ impl Shard {
 }
 
 /// Whether the inode may lag behind stores through a mapping.
-pub(super) fn modified(inode: &dyn INode) -> bool {
-    crate::fs::identity(inode)
+pub(super) fn modified(inode: &dyn Inode) -> bool {
+    inode
+        .identity()
         .and_then(|key| shard(key).find(key))
         .is_some_and(|file| file.writable.load(Ordering::Acquire))
 }
 
 /// Read a file with the given operation on its inode.
 pub(crate) fn read(
-    inode: &dyn INode,
+    inode: &dyn Inode,
     offset: usize,
     buf: &mut [u8],
-    op: impl FnOnce(&mut [u8]) -> Result<usize>,
-) -> Result<usize> {
+    op: impl FnOnce(&mut [u8]) -> KResult<usize>,
+) -> KResult<usize> {
     let n = op(buf)?;
-    if let Some(file) = crate::fs::identity(inode).and_then(|key| shard(key).find(key)) {
+    if let Some(file) = inode.identity().and_then(|key| shard(key).find(key)) {
         if file.writable.load(Ordering::Acquire) {
             file.overlay(offset, &mut buf[..n]);
         }
@@ -294,11 +295,11 @@ pub(crate) fn read(
 
 /// Write to a file with the given operation on its inode.
 pub(crate) fn write(
-    inode: &dyn INode,
+    inode: &dyn Inode,
     offset: usize,
-    op: impl FnOnce() -> Result<usize>,
-) -> Result<usize> {
-    let Some(key) = crate::fs::identity(inode) else {
+    op: impl FnOnce() -> KResult<usize>,
+) -> KResult<usize> {
+    let Some(key) = inode.identity() else {
         return op();
     };
     let shard = shard(key);
@@ -320,8 +321,8 @@ pub(crate) fn write(
     Ok(n)
 }
 
-pub(crate) fn resize(inode: &dyn INode, size: usize) -> Result<()> {
-    let Some(key) = crate::fs::identity(inode) else {
+pub(crate) fn resize(inode: &dyn Inode, size: usize) -> KResult<()> {
+    let Some(key) = inode.identity() else {
         return inode.resize(size);
     };
     let shard = shard(key);
@@ -336,7 +337,7 @@ pub(crate) fn resize(inode: &dyn INode, size: usize) -> Result<()> {
 }
 
 /// Exclude writes while copying a mapped page back to the inode.
-pub(super) fn writeback<R>(inode: &dyn INode, f: impl FnOnce() -> R) -> R {
-    let _io = crate::fs::identity(inode).map(|key| shard(key).io.lock());
+pub(super) fn writeback<R>(inode: &dyn Inode, f: impl FnOnce() -> R) -> R {
+    let _io = inode.identity().map(|key| shard(key).io.lock());
     f()
 }

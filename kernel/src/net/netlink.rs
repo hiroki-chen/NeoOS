@@ -1,5 +1,6 @@
 //! NETLINK_ROUTE interface dumps and configuration of private loopback devices.
 use super::{Mutex, Network, Shutdown, Socket, SocketType};
+use crate::vfs::PollStatus;
 use crate::{
     error::{Errno, KResult},
     sys::{SocketOptions, AF_INET, AF_NETLINK},
@@ -11,7 +12,6 @@ use alloc::{
     vec::Vec,
 };
 use core::{any::Any, net::SocketAddr, time::Duration};
-use rcore_fs::vfs::PollStatus;
 use smoltcp::wire::IpCidr;
 
 const RTM_NEWLINK: u16 = 16;

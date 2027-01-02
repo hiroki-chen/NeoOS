@@ -1,27 +1,31 @@
 //! The cgroup2 filesystem. Path walks hold the caller's process lock, so
-//! directory operations never take one. A control file produces its text
-//! on a read at offset 0 and keeps it for the rest of this open file.
+//! operations of the inodes never take one. Reads and writes of an open
+//! control file do.
 use alloc::{
     format,
     string::{String, ToString},
     sync::Arc,
     vec::Vec,
 };
-use core::{any::Any, fmt::Write};
-use rcore_fs::vfs::{
-    FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
-};
+use core::fmt::Write;
 
 use crate::{
     error::{Errno, KResult},
-    fs::mount::underlying,
+    fs::{
+        file::{self, OpenContext, OpenFile},
+        mount::underlying,
+    },
     process::{
         cgroup::{Cgroup, Owner, ROOT},
         credentials::{Credentials, WRITE},
         search_by_thread,
         thread::current,
     },
-    sync::{mutex::SpinLockNoInterrupt as Mutex, OnceLock},
+    sync::mutex::SpinLockNoInterrupt as Mutex,
+    vfs::{
+        Change, Create, DirEntry, FileSystem, FileType, FsInfo, Inode, Metadata, Permissions,
+        PollStatus, Timestamp,
+    },
 };
 
 pub(crate) const DEVICE_ID: usize = 8;
@@ -94,17 +98,25 @@ pub(crate) struct Node {
     group: Arc<Cgroup>,
     /// None for the directory of the group.
     file: Option<&'static ControlFile>,
-    opener: OnceLock<Credentials>,
+}
+
+/// An open control file. Access depends on the task that opened it. Otherwise
+/// a user could have a privileged program write to a descriptor they supply.
+struct Opened {
+    group: Arc<Cgroup>,
+    control: Control,
+    opener: Credentials,
+    /// Produced by a read at offset 0 for the reads that follow.
     text: Mutex<Option<Arc<str>>>,
 }
 
 /// The cgroupfs node below a read-only mount, if any.
-pub(crate) fn node(inode: &dyn INode) -> Option<&Node> {
-    underlying(inode).as_any_ref().downcast_ref()
+pub(crate) fn node(inode: &dyn Inode) -> Option<&Node> {
+    underlying(inode).downcast_ref()
 }
 
-pub(crate) fn directory(group: Arc<Cgroup>) -> Arc<dyn INode> {
-    Arc::new(Node::new(group, None))
+pub(crate) fn directory(group: Arc<Cgroup>) -> Arc<dyn Inode> {
+    Arc::new(Node { group, file: None })
 }
 
 fn owner(group: &Cgroup, file: Option<&ControlFile>) -> Owner {
@@ -115,7 +127,7 @@ fn owner(group: &Cgroup, file: Option<&ControlFile>) -> Owner {
 }
 
 fn metadata(group: &Cgroup, file: Option<&'static ControlFile>) -> Metadata {
-    let time = Timespec { sec: 0, nsec: 0 };
+    let time = Timestamp::default();
     let Owner { uid, gid, mode } = owner(group, file);
     let index = file.map_or(0, |file| {
         let position = FILES.iter().position(|f| f.control == file.control);
@@ -148,71 +160,33 @@ fn metadata(group: &Cgroup, file: Option<&'static ControlFile>) -> Metadata {
 }
 
 impl Node {
-    fn new(group: Arc<Cgroup>, file: Option<&'static ControlFile>) -> Self {
-        Self {
-            group,
-            file,
-            opener: OnceLock::new(),
-            text: Mutex::new(None),
-        }
-    }
-
     /// The cgroup of a directory.
     pub fn group(&self) -> Option<&Arc<Cgroup>> {
         self.file.is_none().then_some(&self.group)
     }
+}
 
-    /// Access depends on the task that opened the file. Otherwise a user
-    /// could have a privileged program write to a descriptor they supply.
-    pub fn open(&self, creds: &Credentials) {
-        if self.file.is_some() {
-            self.opener.get_or_init(|| creds.for_opener());
-        }
-    }
-
-    pub fn mkdir(&self, name: &str, kind: FileType, owner: Owner) -> KResult<Arc<dyn INode>> {
-        let group = self.group().ok_or(Errno::ENOTDIR)?;
-        if kind != FileType::Dir {
-            return Err(Errno::EPERM);
-        }
-        if FILES.iter().any(|f| f.name == name) {
-            return Err(Errno::EEXIST);
-        }
-        group.create(name, owner).map(directory)
-    }
-
-    /// Produce the text for a read at this offset. Takes process locks, so
-    /// the caller must not hold the lock of the open file.
-    pub fn refresh(&self, offset: usize) -> KResult<()> {
-        let Some(file) = self.file else { return Ok(()) };
-        if offset == 0 || self.text.lock().is_none() {
-            let text = self.render(file.control)?;
-            *self.text.lock() = Some(text.into());
-        }
-        Ok(())
-    }
-
-    fn render(&self, control: Control) -> KResult<String> {
+impl Opened {
+    fn render(&self) -> KResult<String> {
         let group = &self.group;
         if group.dead() {
             return Err(Errno::ENODEV);
         }
         let pids = |enabled| if enabled { "pids\n" } else { "\n" };
         let number = |n: u64| format!("{n}\n");
-        Ok(match control {
+        Ok(match self.control {
             Control::Type => "domain\n".into(),
             Control::Procs | Control::Threads => {
                 let mut out = String::new();
-                let ns = self.opener.get().map(|creds| &creds.pid_ns);
                 for pid in group.members() {
-                    let threads = match control {
+                    let threads = match self.control {
                         Control::Procs => alloc::vec![pid],
                         _ => crate::process::search_by_id(pid)
                             .map(|p| p.lock().threads.clone())
                             .unwrap_or_default(),
                     };
                     for id in threads {
-                        let _ = writeln!(out, "{}", ns.map_or(id, |ns| ns.local(id)));
+                        let _ = writeln!(out, "{}", self.opener.pid_ns.local(id));
                     }
                 }
                 out
@@ -231,38 +205,8 @@ impl Node {
         })
     }
 
-    /// One write is one command, whatever the file offset.
-    pub fn write(&self, data: &[u8]) -> KResult<usize> {
-        let file = self.file.ok_or(Errno::EISDIR)?;
-        if data.len() > crate::arch::PAGE_SIZE {
-            return Err(Errno::E2BIG);
-        }
-        let text = core::str::from_utf8(data)
-            .map_err(|_| Errno::EINVAL)?
-            .trim_ascii();
-        let group = &self.group;
-        if group.dead() {
-            return Err(Errno::ENODEV);
-        }
-        match file.control {
-            Control::Procs => self.attach(text)?,
-            Control::SubtreeControl => group.control_subtree(text)?,
-            Control::Freeze => match text {
-                "0" => group.freeze(false),
-                "1" => group.freeze(true),
-                _ => return Err(Errno::EINVAL),
-            },
-            Control::Kill if text == "1" => group.kill(),
-            Control::PidsMax => group.limit_pids(text)?,
-            // A process always moves as a whole.
-            Control::Threads | Control::Type => return Err(Errno::EOPNOTSUPP),
-            _ => return Err(Errno::EINVAL),
-        }
-        Ok(data.len())
-    }
-
     fn attach(&self, text: &str) -> KResult<()> {
-        let opener = self.opener.get().ok_or(Errno::EBADF)?;
+        let opener = &self.opener;
         let process = match text.parse::<u32>().map_err(|_| Errno::EINVAL)? {
             0 => current()?.parent.clone(),
             pid => search_by_thread(opener.pid_ns.global(pid.into())?)?,
@@ -278,60 +222,129 @@ impl Node {
     }
 }
 
-impl INode for Node {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        if self.file.is_none() {
-            return Err(FsError::IsDir);
-        }
-        let text = self.text.lock().clone().unwrap_or_default();
+impl file::Control for Opened {
+    fn read(&self, offset: usize, buf: &mut [u8]) -> KResult<usize> {
+        let cached = self.text.lock().clone().filter(|_| offset != 0);
+        let text = match cached {
+            Some(text) => text,
+            None => {
+                let text: Arc<str> = self.render()?.into();
+                *self.text.lock() = Some(text.clone());
+                text
+            }
+        };
         let rest = text.as_bytes().get(offset..).unwrap_or_default();
         let n = rest.len().min(buf.len());
         buf[..n].copy_from_slice(&rest[..n]);
         Ok(n)
     }
 
-    fn write_at(&self, _: usize, _: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
+    /// One write is one command, whatever the file offset.
+    fn write(&self, _: usize, data: &[u8]) -> KResult<usize> {
+        if data.len() > crate::arch::PAGE_SIZE {
+            return Err(Errno::E2BIG);
+        }
+        let text = core::str::from_utf8(data)
+            .map_err(|_| Errno::EINVAL)?
+            .trim_ascii();
+        let group = &self.group;
+        if group.dead() {
+            return Err(Errno::ENODEV);
+        }
+        match self.control {
+            Control::Procs => self.attach(text)?,
+            Control::SubtreeControl => group.control_subtree(text)?,
+            Control::Freeze => match text {
+                "0" => group.freeze(false),
+                "1" => group.freeze(true),
+                _ => return Err(Errno::EINVAL),
+            },
+            Control::Kill if text == "1" => group.kill(),
+            Control::PidsMax => group.limit_pids(text)?,
+            // A process always moves as a whole.
+            Control::Threads | Control::Type => return Err(Errno::EOPNOTSUPP),
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(data.len())
     }
+}
 
-    fn resize(&self, _: usize) -> Result<()> {
-        Ok(())
-    }
-
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: true,
-            error: false,
+impl Inode for Node {
+    fn open(&self, ctx: &mut OpenContext) -> KResult<OpenFile> {
+        let Some(file) = self.file else {
+            return Ok(OpenFile::regular(true, false));
+        };
+        Ok(OpenFile::Control {
+            ops: Arc::new(Opened {
+                group: self.group.clone(),
+                control: file.control,
+                opener: ctx.creds.clone(),
+                text: Mutex::new(None),
+            }),
+            ready: PollStatus {
+                read: true,
+                write: true,
+                error: false,
+            },
         })
     }
 
-    fn metadata(&self) -> Result<Metadata> {
+    fn read(&self, _: usize, _: &mut [u8], _: bool) -> KResult<usize> {
+        Err(Errno::EISDIR)
+    }
+
+    fn resize(&self, _: usize) -> KResult<()> {
+        Ok(())
+    }
+
+    fn metadata(&self) -> KResult<Metadata> {
         Ok(metadata(&self.group, self.file))
     }
 
-    fn set_metadata(&self, meta: &Metadata) -> Result<()> {
-        let new = Owner {
-            uid: meta.uid,
-            gid: meta.gid,
-            mode: meta.mode & 0o7777,
+    fn update(&self, change: Change<'_>) -> KResult<()> {
+        let (name, mode, kind) = match self.file {
+            Some(file) => (file.name, file.mode, FileType::File),
+            None => ("", 0o755, FileType::Dir),
         };
-        if new != owner(&self.group, self.file) {
-            self.group.set_owner(self.file.map_or("", |f| f.name), new);
-        }
-        Ok(())
-    }
-
-    fn unlink(&self, name: &str) -> Result<()> {
-        let group = self.group().ok_or(FsError::NotDir)?;
-        group.remove(name).map_err(|e| match e {
-            Errno::ENOENT => FsError::EntryNotFound,
-            _ => FsError::Busy,
+        self.group.change_owner(name, mode, |old| {
+            let Owner { uid, gid, mode } = old;
+            let patch = change.resolve(Permissions {
+                uid,
+                gid,
+                mode,
+                kind,
+            })?;
+            Ok(Owner {
+                uid: patch.uid.unwrap_or(uid),
+                gid: patch.gid.unwrap_or(gid),
+                mode: patch.mode.unwrap_or(mode) & 0o7777,
+            })
         })
     }
 
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
-        let group = self.group().ok_or(FsError::NotDir)?;
+    fn create(&self, name: &str, attrs: Create<'_>) -> KResult<Arc<dyn Inode>> {
+        let group = self.group().ok_or(Errno::ENOTDIR)?;
+        if FILES.iter().any(|f| f.name == name) {
+            return Err(Errno::EEXIST);
+        }
+        if attrs.kind != FileType::Dir {
+            return Err(Errno::EPERM);
+        }
+        let Create { uid, gid, mode, .. } = attrs;
+        group.create(name, Owner { uid, gid, mode }).map(directory)
+    }
+
+    fn unlink(&self, name: &str) -> KResult<()> {
+        let group = self.group().ok_or(Errno::ENOTDIR)?;
+        // The control files only disappear with their directory.
+        if FILES.iter().any(|f| f.name == name) {
+            return Err(Errno::EPERM);
+        }
+        group.remove(name)
+    }
+
+    fn find(&self, name: &str) -> KResult<Arc<dyn Inode>> {
+        let group = self.group().ok_or(Errno::ENOTDIR)?;
         if matches!(name, "" | ".") {
             return Ok(directory(group.clone()));
         }
@@ -339,63 +352,59 @@ impl INode for Node {
             return Ok(directory(group.parent().unwrap_or(group).clone()));
         }
         if group.dead() {
-            return Err(FsError::EntryNotFound);
+            return Err(Errno::ENOENT);
         }
         if let Some(file) = FILES.iter().find(|f| f.name == name) {
             return if file.control.available(group) {
-                Ok(Arc::new(Self::new(group.clone(), Some(file))))
+                Ok(Arc::new(Self {
+                    group: group.clone(),
+                    file: Some(file),
+                }))
             } else {
-                Err(FsError::EntryNotFound)
+                Err(Errno::ENOENT)
             };
         }
-        group
-            .child(name)
-            .map(directory)
-            .ok_or(FsError::EntryNotFound)
+        group.child(name).map(directory).ok_or(Errno::ENOENT)
     }
 
-    fn list(&self) -> Result<Vec<(usize, String)>> {
-        let group = self.group().ok_or(FsError::NotDir)?;
-        let id = |group: &Cgroup, file| metadata(group, file).inode;
+    fn list(&self) -> KResult<Vec<DirEntry>> {
+        let group = self.group().ok_or(Errno::ENOTDIR)?;
+        let entry = |group: &Cgroup, file, name: &str| {
+            let meta = metadata(group, file);
+            DirEntry {
+                inode: meta.inode,
+                kind: meta.type_,
+                name: name.into(),
+            }
+        };
         let parent = group.parent().unwrap_or(group);
-        let mut entries = alloc::vec![
-            (id(group, None), ".".to_string()),
-            (id(parent, None), "..".to_string()),
-        ];
+        let mut entries = alloc::vec![entry(group, None, "."), entry(parent, None, "..")];
         if !group.dead() {
             let files = FILES.iter().filter(|f| f.control.available(group));
-            entries.extend(files.map(|f| (id(group, Some(f)), f.name.to_string())));
+            entries.extend(files.map(|f| entry(group, Some(f), f.name)));
             let children = group.children().into_iter();
-            entries.extend(children.map(|(name, child)| (id(&child, None), name)));
+            entries.extend(children.map(|(name, child)| entry(&child, None, &name)));
         }
         Ok(entries)
     }
 
-    fn sync_all(&self) -> Result<()> {
+    fn sync(&self) -> KResult<()> {
         Ok(())
     }
 
-    fn sync_data(&self) -> Result<()> {
-        Ok(())
-    }
-
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(CgroupFs)
+    fn fs(&self) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(CgroupFs))
     }
 }
 
 pub(super) struct CgroupFs;
 
 impl FileSystem for CgroupFs {
-    fn sync(&self) -> Result<()> {
+    fn sync(&self) -> KResult<()> {
         Ok(())
     }
 
-    fn root_inode(&self) -> Arc<dyn INode> {
+    fn root_inode(&self) -> Arc<dyn Inode> {
         directory(ROOT.clone())
     }
 

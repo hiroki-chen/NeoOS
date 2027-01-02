@@ -1,5 +1,6 @@
 //! Bounded ELF64 header reads shared by the demand-paged and early loaders.
-use crate::error::{fserror_to_kerror, Errno, KResult};
+use crate::error::{Errno, KResult};
+use crate::vfs::Inode;
 use alloc::{vec, vec::Vec};
 use goblin::{
     container::Ctx,
@@ -9,7 +10,6 @@ use goblin::{
     },
     elf64::{header::SIZEOF_EHDR, program_header::SIZEOF_PHDR},
 };
-use rcore_fs::vfs::INode;
 
 #[cfg(target_arch = "x86_64")]
 const MACHINE: u16 = goblin::elf::header::EM_X86_64;
@@ -20,7 +20,7 @@ const MAX_PHDR_BYTES: usize = 65536;
 /// Read only the requested structure, even if it crosses a page or follows
 /// a large gap in the file. The caller bounds each allocation independently.
 pub(crate) fn read_exact(
-    inode: &dyn INode,
+    inode: &dyn Inode,
     size: u64,
     mut offset: u64,
     mut buf: &mut [u8],
@@ -30,9 +30,7 @@ pub(crate) fn read_exact(
         .filter(|&end| end <= size)
         .ok_or(Errno::ENOEXEC)?;
     while !buf.is_empty() {
-        let count = inode
-            .read_at(offset as usize, buf)
-            .map_err(fserror_to_kerror)?;
+        let count = inode.read_at(offset as usize, buf)?;
         if count == 0 {
             return Err(Errno::ENOEXEC);
         }
@@ -43,7 +41,7 @@ pub(crate) fn read_exact(
 }
 
 pub(crate) fn read_headers(
-    inode: &dyn INode,
+    inode: &dyn Inode,
     size: u64,
 ) -> KResult<(Header, Vec<ProgramHeader>, u64)> {
     let mut buf = [0; SIZEOF_EHDR];

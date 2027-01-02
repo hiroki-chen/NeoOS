@@ -18,7 +18,6 @@ use core::{
     iter::successors,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use rcore_fs::vfs::Metadata;
 
 use self::device::{Access, Program};
 use super::{search_by_id, Process, KERNEL_PROCESS_LIST};
@@ -26,6 +25,7 @@ use crate::{
     error::{Errno, KResult},
     signal::{send_signal, SigInfo, Signal},
     sync::{mutex::SpinLockNoInterrupt as Mutex, LazyLock},
+    vfs::Metadata,
 };
 
 pub(crate) mod device;
@@ -46,8 +46,8 @@ pub(crate) static ROOT: LazyLock<Arc<Cgroup>> =
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Owner {
-    pub uid: usize,
-    pub gid: usize,
+    pub uid: u32,
+    pub gid: u32,
     pub mode: u16,
 }
 
@@ -82,7 +82,15 @@ struct State {
     /// Files with an owner other than the creator of the group. The name of
     /// the directory itself is empty.
     owners: BTreeMap<&'static str, Owner>,
-    creator: (usize, usize),
+    creator: (u32, u32),
+}
+
+impl State {
+    fn owner(&self, file: &'static str, mode: u16) -> Owner {
+        let (uid, gid) = self.creator;
+        let default = Owner { uid, gid, mode };
+        self.owners.get(file).copied().unwrap_or(default)
+    }
 }
 
 /// The cgroup of a process. Protected by the process lock.
@@ -609,14 +617,23 @@ impl Cgroup {
     // Ownership
 
     pub fn owner(&self, file: &'static str, mode: u16) -> Owner {
-        let state = self.state.lock();
-        let (uid, gid) = state.creator;
-        let default = Owner { uid, gid, mode };
-        state.owners.get(file).copied().unwrap_or(default)
+        self.state.lock().owner(file, mode)
     }
 
-    pub fn set_owner(&self, file: &'static str, owner: Owner) {
-        self.state.lock().owners.insert(file, owner);
+    /// Check and replace the owner in one step.
+    pub fn change_owner(
+        &self,
+        file: &'static str,
+        mode: u16,
+        change: impl FnOnce(Owner) -> KResult<Owner>,
+    ) -> KResult<()> {
+        let mut state = self.state.lock();
+        let old = state.owner(file, mode);
+        let new = change(old)?;
+        if new != old {
+            state.owners.insert(file, new);
+        }
+        Ok(())
     }
 
     // Device filters

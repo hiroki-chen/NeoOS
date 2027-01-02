@@ -1,4 +1,5 @@
 //! Minimal descriptor types needed by the socket and pipe tests.
+pub(crate) use crate::pipe;
 use std::sync::atomic::AtomicU64;
 pub static INODE_COUNT: AtomicU64 = AtomicU64::new(1);
 

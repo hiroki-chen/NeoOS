@@ -11,5 +11,4 @@ path = "main.rs"
 [dependencies]
 bitvec = "1"
 log = "0.4"
-rcore-fs = { git = "https://github.com/hiroki-chen/rcore-fs.git", features = ["std"] }
 spin = "0.9"

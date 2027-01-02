@@ -1,5 +1,6 @@
 //! Immutable backing for the embedded user programs, including lazy faults.
-use rcore_fs::vfs::{FileType, FsError, INode, Metadata, PollStatus, Result, Timespec};
+use crate::error::KResult;
+use crate::vfs::{FileType, Inode, Metadata, Timestamp};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Embedded {
@@ -18,32 +19,20 @@ impl Embedded {
     }
 }
 
-impl INode for Embedded {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+impl Inode for Embedded {
+    fn read(&self, offset: usize, buf: &mut [u8], _direct: bool) -> KResult<usize> {
         let data = self.bytes().get(offset..).unwrap_or_default();
         let n = buf.len().min(data.len());
         buf[..n].copy_from_slice(&data[..n]);
         Ok(n)
     }
 
-    fn write_at(&self, _: usize, _: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
+    fn open(&self, _: &mut crate::fs::file::OpenContext) -> KResult<crate::fs::file::OpenFile> {
+        Ok(crate::fs::file::OpenFile::regular(true, false))
     }
 
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-        })
-    }
-
-    fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn metadata(&self) -> Result<Metadata> {
-        let time = Timespec { sec: 0, nsec: 0 };
+    fn metadata(&self) -> KResult<Metadata> {
+        let time = Timestamp { sec: 0, nsec: 0 };
         Ok(Metadata {
             dev: crate::fs::proc::SYS_ID,
             inode: usize::MAX - *self as usize,

@@ -98,7 +98,7 @@ fn now<T>(f: impl Future<Output = T>) -> T {
 
 #[test]
 fn pipe_changes_wake_only_the_interested_side() {
-    let (reader, writer) = PipeEnd::pair(1, Default::default());
+    let (reader, writer) = PipeEnd::pair();
     let input = Call::sleep(poll(&*reader, IN));
     let hangup = Call::sleep(poll(&*reader, 0));
     // The fast path cannot wake pollers and must not swallow the event.
@@ -124,7 +124,7 @@ fn pipe_changes_wake_only_the_interested_side() {
     drop(writer);
     hangup.finish(Some(HUP));
 
-    let (reader, writer) = PipeEnd::pair(2, Default::default());
+    let (reader, writer) = PipeEnd::pair();
     let broken = Call::sleep(poll(&*writer, 0));
     drop(reader);
     broken.finish(Some(PollEvents::ERR.bits()));
@@ -345,8 +345,8 @@ fn block_on<T>(f: impl Future<Output = T>) -> T {
 #[test]
 fn racing_pollers_never_miss_a_transfer() {
     const ROUNDS: u32 = 20_000;
-    let (requests, ask) = PipeEnd::pair(10, Default::default());
-    let (replies, answer) = PipeEnd::pair(11, Default::default());
+    let (requests, ask) = PipeEnd::pair();
+    let (replies, answer) = PipeEnd::pair();
     let [a, b] = UnixSocket::pair(1, false, false, 300).unwrap();
     let event = EventFd::new(0, true);
     std::thread::scope(|scope| {

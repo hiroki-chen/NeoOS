@@ -24,7 +24,6 @@ use alloc::{
     vec::Vec,
 };
 use core::{ffi::CStr, sync::atomic::Ordering};
-use rcore_fs::vfs::{FsError, Result as FsResult};
 use spin::RwLock;
 
 #[path = "orphan.rs"]
@@ -1411,7 +1410,7 @@ impl AppleFileSystem {
         self.modified.store(true, Ordering::Release);
     }
 
-    pub(super) fn mutation(&self) -> FsResult<spin::RwLockReadGuard<'_, ()>> {
+    pub(super) fn mutation(&self) -> KResult<spin::RwLockReadGuard<'_, ()>> {
         self.before_mutation()?;
         Ok(self.transaction.read())
     }
@@ -1423,7 +1422,7 @@ impl AppleFileSystem {
             .map_or(Pressure::Normal, Journal::pressure)
     }
 
-    pub(super) fn before_mutation(&self) -> FsResult<()> {
+    pub(super) fn before_mutation(&self) -> KResult<()> {
         if !self.device.supports_checkpoints()
             || self.defer_checkpoint.load(Ordering::Acquire)
             || self.checkpoint_delay.load(Ordering::Acquire) != 0
@@ -1506,19 +1505,19 @@ impl AppleFileSystem {
         self.checkpoint_queued.store(false, Ordering::Release);
     }
 
-    pub(super) fn sync_checkpoint(&self) -> FsResult<()> {
+    pub(super) fn sync_checkpoint(&self) -> KResult<()> {
         let _writer = self.checkpoint_writer.write();
         self.run_checkpoint()
     }
 
-    fn run_checkpoint(&self) -> FsResult<()> {
+    fn run_checkpoint(&self) -> KResult<()> {
         let freeze = self.transaction.write();
         let mut guard = self.journal.write();
         let Some(log) = guard.as_mut() else {
             if self.modified.load(Ordering::Acquire) {
-                return Err(FsError::NotSupported);
+                return Err(Errno::EOPNOTSUPP);
             }
-            return self.device.sync().map_err(|_| FsError::DeviceError);
+            return self.device.sync().map_err(|_| Errno::EIO);
         };
         // Checkpoint construction reads the mapped ranges directly from
         // disk. Publish the whole suffix first, even if a later step fails.
@@ -1549,10 +1548,10 @@ impl AppleFileSystem {
                         );
                     }
                 }
-                Err(_) => return Err(FsError::DeviceError),
+                Err(_) => return Err(Errno::EIO),
             }
         }
-        self.device.sync().map_err(|_| FsError::DeviceError)
+        self.device.sync().map_err(|_| Errno::EIO)
     }
 
     fn commit(
@@ -1827,7 +1826,6 @@ impl AppleFileSystem {
         // Copy the integer-only NX prefix just serialized above.
         sb.as_mut()
             .copy_from_slice(&nx[..core::mem::size_of::<meta::NxSuperBlock>()]);
-        sb.sync();
         self.native.store(true, Ordering::Release);
         drop(sb);
         self.modified.store(!suffix.is_empty(), Ordering::Release);

@@ -4,15 +4,25 @@
 //! Readers can pin a description without taking the process lock.
 use crate::{
     error::{Errno, KResult},
-    fs::file::FileObject,
+    fs::{eventfd::EventFd, file::FileObject, pipe::PipeEnd},
 };
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
 use core::sync::atomic::{AtomicU64, Ordering};
-use rcore_fs::vfs::INode;
 use spin::{RwLock, RwLockReadGuard};
+
+/// Endpoints with a fast path for reads and writes that need not wait.
+pub enum Ready {
+    Pipe(Arc<PipeEnd>),
+    Event(Arc<EventFd>),
+}
+
+enum Cached {
+    Pipe(Weak<PipeEnd>),
+    Event(Weak<EventFd>),
+}
 
 pub(crate) struct FdTable {
     slots: RwLock<BTreeMap<u64, FileObject>>,
@@ -103,7 +113,7 @@ struct Target {
     addr: u64,
     len: usize,
     // The cache itself must never postpone EOF or EPIPE.
-    inode: Weak<dyn INode>,
+    endpoint: Cached,
 }
 
 impl IoCache {
@@ -116,28 +126,34 @@ impl IoCache {
         addr: u64,
         len: usize,
         generation: impl FnOnce() -> u64,
-        lookup: impl FnOnce() -> Option<Arc<dyn INode>>,
-    ) -> Option<Arc<dyn INode>> {
+        lookup: impl FnOnce() -> Option<Ready>,
+    ) -> Option<Ready> {
         let slot = &mut self.slots[write as usize];
         if let Some(hit) = slot {
             if hit.fd == fd && hit.addr == addr && len <= hit.len {
                 // Pin before checking for close/dup2. A subsequent close
                 // cannot change the description used by this operation.
-                let inode = hit.inode.upgrade()?;
-                return (generation() == hit.generation).then_some(inode);
+                let endpoint = match &hit.endpoint {
+                    Cached::Pipe(end) => Ready::Pipe(end.upgrade()?),
+                    Cached::Event(event) => Ready::Event(event.upgrade()?),
+                };
+                return (generation() == hit.generation).then_some(endpoint);
             }
         }
         // Sample before lookup. A concurrent replacement can only make
         // the next lookup miss, never validate a displaced endpoint.
         let generation = generation();
-        let inode = lookup()?;
+        let endpoint = lookup()?;
         *slot = Some(Target {
             fd,
             generation,
             addr,
             len,
-            inode: Arc::downgrade(&inode),
+            endpoint: match &endpoint {
+                Ready::Pipe(end) => Cached::Pipe(Arc::downgrade(end)),
+                Ready::Event(event) => Cached::Event(Arc::downgrade(event)),
+            },
         });
-        Some(inode)
+        Some(endpoint)
     }
 }

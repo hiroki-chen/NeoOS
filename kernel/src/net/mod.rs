@@ -1,5 +1,6 @@
 //! The network stacks including socket.
 
+use crate::vfs::PollStatus;
 use alloc::{
     boxed::Box,
     collections::BTreeSet,
@@ -8,7 +9,6 @@ use alloc::{
     vec::Vec,
 };
 use num_enum::TryFromPrimitive;
-use rcore_fs::vfs::PollStatus;
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::AnySocket,

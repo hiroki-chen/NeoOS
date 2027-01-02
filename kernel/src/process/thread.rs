@@ -14,6 +14,7 @@ use core::{
     time::Duration,
 };
 
+use crate::vfs::Inode;
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, VecDeque},
@@ -22,7 +23,6 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use rcore_fs::vfs::INode;
 use spin::RwLock;
 
 use crate::{
@@ -37,7 +37,7 @@ use crate::{
     error::{Errno, KResult},
     fs::{
         devfs::tty::TTY,
-        file::{File, FileObject, FileOpenOption, FileType},
+        file::{File, FileObject, FileOpenOption, OpenFile},
         ROOT_INODE,
     },
     memory::{KernelFrameAllocator, USER_STACK_SIZE, USER_STACK_START},
@@ -557,12 +557,12 @@ impl Thread {
     /// Prepare the main image, optional ELF interpreter and entry stack.
     /// Resolve PT_INTERP with the same cwd and credentials as execve.
     pub(crate) fn create_memory(
-        inode: &Arc<dyn INode>,
+        inode: &Arc<dyn Inode>,
         name: &str,
         args: ExecArgs,
         vm: &mut MemoryManager<KernelPageTable>,
         creds: &super::credentials::Credentials,
-        resolve: impl FnOnce(&str) -> KResult<(Arc<dyn INode>, String)>,
+        resolve: impl FnOnce(&str) -> KResult<(Arc<dyn Inode>, String)>,
     ) -> KResult<(u64, u64, Arc<[u8]>)> {
         let elf = ElfFile::load(inode, creds, ElfRole::Program)?;
         let interpreter = if let Some(path) = &elf.interpreter {
@@ -610,7 +610,7 @@ impl Thread {
     }
 
     pub fn create(
-        inode: &Arc<dyn INode>,
+        inode: &Arc<dyn Inode>,
         path: &str,
         name: &str,
         args: Vec<String>,
@@ -893,11 +893,11 @@ fn init_stdio() -> BTreeMap<u64, FileObject> {
     (0..3)
         .map(|fd| {
             let console = File::new(
-                TTY.clone(),
+                Arc::new(crate::fs::devfs::tty::TerminalNode::Console),
                 "/dev/console",
                 false,
                 FileOpenOption::READ | FileOpenOption::WRITE,
-                FileType::CONVENTIONAL,
+                OpenFile::Console(TTY.clone()),
             );
             (fd, FileObject::File(console))
         })
@@ -1034,11 +1034,19 @@ pub fn spawn(thread: Arc<Thread>) -> KResult<()> {
 /// Start the built-in PID 1 or an explicitly configured disk executable.
 pub fn init_process(first_proc: &str, args: &str) {
     kinfo!("loading first process {first_proc}");
-    let inode: Arc<dyn INode> = if first_proc == "/init" {
+    let inode: Arc<dyn Inode> = if first_proc == "/init" {
         Arc::new(super::Embedded::Init)
     } else {
-        ROOT_INODE
-            .lookup(first_proc)
+        crate::fs::boot_tree()
+            .walk(
+                ROOT_INODE.clone(),
+                "",
+                first_proc,
+                true,
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .map(|result| result.0)
             .unwrap_or_else(|err| panic!("cannot open first process {first_proc}: {err:?}"))
     };
     let mut argv = vec![first_proc.into()];

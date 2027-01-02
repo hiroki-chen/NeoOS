@@ -1,14 +1,13 @@
 //! Per-process files. Directory metadata and symlink traversal must never
 //! acquire the process lock because path lookup already holds the caller's.
 use super::{
-    Arc, Content, FsError, MapFile, Mutex, Process, Result, RwLock, String, UserNamespace, Weak,
+    Arc, Content, Errno, KResult, MapFile, Mutex, Process, RwLock, String, UserNamespace, Weak,
 };
 use crate::{
     arch::{cpu::CPU_NUM, PAGE_SIZE},
     mm::MemoryUsage,
     process::{credentials::Ids, thread::THREAD_TABLE},
     signal::{SIG_DFL, SIG_IGN},
-    sync::OnceLock,
 };
 use alloc::format;
 use core::fmt::Write;
@@ -133,9 +132,9 @@ impl Task {
         self.identity.read().net_id != crate::net::NetNamespace::default().id()
     }
 
-    pub fn owner(&self) -> (usize, usize) {
+    pub fn owner(&self) -> (u32, u32) {
         let id = self.identity.read();
-        (id.uid.effective as usize, id.gid.effective as usize)
+        (id.uid.effective, id.gid.effective)
     }
 
     pub fn io_visible(&self, creds: &crate::process::credentials::Credentials) -> bool {
@@ -147,16 +146,15 @@ impl Task {
     pub(super) fn content(&self, file: TaskFile) -> Content {
         let id = self.identity.read();
         let reader = id.reader();
+        let namespace = |kind: &str, id| Content::Namespace(format!("{kind}:[{id}]"), id);
         match file {
-            TaskFile::UserNs => {
-                Content::Namespace("user", id.user_ns.as_ref().map_or(1, |ns| ns.id))
-            }
-            TaskFile::PidNs => Content::Namespace("pid", id.pid_id),
-            TaskFile::NetNs => Content::Namespace("net", id.net_id),
-            TaskFile::IpcNs => Content::Namespace("ipc", id.ipc_id),
-            TaskFile::UtsNs => Content::Namespace("uts", id.uts_id),
-            TaskFile::CgroupNs => Content::Namespace("cgroup", id.cgroup_id),
-            TaskFile::MountNs => Content::Namespace("mnt", id.mount_id),
+            TaskFile::UserNs => namespace("user", id.user_ns.as_ref().map_or(1, |ns| ns.id)),
+            TaskFile::PidNs => namespace("pid", id.pid_id),
+            TaskFile::NetNs => namespace("net", id.net_id),
+            TaskFile::IpcNs => namespace("ipc", id.ipc_id),
+            TaskFile::UtsNs => namespace("uts", id.uts_id),
+            TaskFile::CgroupNs => namespace("cgroup", id.cgroup_id),
+            TaskFile::MountNs => namespace("mnt", id.mount_id),
             TaskFile::IdMap(file) => Content::IdMap(
                 file,
                 id.user_ns.clone(),
@@ -178,11 +176,11 @@ impl Task {
             },
             TaskFile::Cwd => Content::Link(id.cwd.clone()),
             TaskFile::Root => Content::Link("/".into()),
-            _ => Content::Task(file, OnceLock::new()),
+            _ => Content::Task(file, None),
         }
     }
 
-    pub fn render(&self, file: TaskFile) -> Result<String> {
+    pub fn render(&self, file: TaskFile) -> KResult<String> {
         let reader = if matches!(
             file,
             TaskFile::Status | TaskFile::Stat | TaskFile::Io | TaskFile::Cgroup
@@ -193,7 +191,7 @@ impl Task {
         } else {
             None
         };
-        let proc = self.target.upgrade().ok_or(FsError::EntryNotFound)?;
+        let proc = self.target.upgrade().ok_or(Errno::ENOENT)?;
         let p = proc.lock();
         match file {
             TaskFile::Mounts(info) => {
@@ -212,14 +210,13 @@ impl Task {
             TaskFile::Comm => return Ok(format!("{}\n", name(&p))),
             TaskFile::Io => {
                 // The target may have changed credentials since path lookup.
-                let caller =
-                    crate::process::thread::current().map_err(|_| FsError::EntryNotFound)?;
-                let creds = reader.as_ref().ok_or(FsError::EntryNotFound)?;
+                let caller = crate::process::thread::current().map_err(|_| Errno::ENOENT)?;
+                let creds = reader.as_ref().ok_or(Errno::ENOENT)?;
                 if !self.is_self(&caller.parent)
                     && !creds.capable(crate::process::capabilities::SYS_PTRACE)
                     && !self.io_visible(creds)
                 {
-                    return Err(FsError::EntryNotFound);
+                    return Err(Errno::ENOENT);
                 }
                 let usage = p.cpu.current();
                 return Ok(format!(
@@ -233,7 +230,7 @@ impl Task {
                 }
                 let vm = p.vm.clone();
                 drop(p);
-                let result = vm.lock().get_maps().map_err(|_| FsError::DeviceError);
+                let result = vm.lock().get_maps().map_err(|_| Errno::EIO);
                 return result;
             }
             _ => {}
@@ -258,7 +255,7 @@ impl Task {
                 usage.text,
                 usage.data + usage.stack
             )),
-            _ => Err(FsError::NotFile),
+            _ => Err(Errno::EISDIR),
         }
     }
 }

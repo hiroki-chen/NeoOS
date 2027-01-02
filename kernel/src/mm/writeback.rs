@@ -9,10 +9,8 @@ use super::{
 };
 use crate::{
     arch::{PAGE_SIZE, USER_MEM_TOP},
-    error::{fserror_to_kerror, Errno, KResult},
-    fs::InodeOpType,
+    error::{Errno, KResult},
     process::thread::{AddressSpace, Thread},
-    utils::update_inode_time,
 };
 
 pub(crate) fn sync(space: &AddressSpace, range: Range<u64>, wait: bool) -> KResult<()> {
@@ -100,12 +98,12 @@ fn write_pages(
             }
         }
         if modified {
-            update_inode_time(&file.file, InodeOpType::MODIFY);
+            crate::utils::modified(&*file.file);
         }
         // A preceding asynchronous call may have cleaned the PTEs
         // while the journal still has unpublished data.
         if wait {
-            file.file.sync_data().map_err(fserror_to_kerror)?;
+            file.file.sync()?;
         }
     }
     Ok(())
@@ -127,14 +125,13 @@ fn write_page(space: &AddressSpace, file: &FileArenaCallback, page: VirtAddr) ->
     // Only the portion below EOF belongs to the file. The tail
     // of a partial last page may have been modified in memory.
     let offset = file.offset(page.as_u64()) as usize;
-    let size = file.file.metadata().map_err(fserror_to_kerror)?.size;
+    let size = file.file.metadata()?.size;
     let len = size.saturating_sub(offset).min(PAGE_SIZE);
     let mut written = 0;
     while written < len {
         let n = file
             .file
-            .write_at(offset + written, &buffer[written..len])
-            .map_err(fserror_to_kerror)?;
+            .write_at(offset + written, &buffer[written..len])?;
         if n == 0 {
             return Err(Errno::EIO);
         }
