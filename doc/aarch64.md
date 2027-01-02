@@ -66,11 +66,14 @@ A script can also run without any input. PID 1 starts the one that the kernel
 command line names before the first shell, for example
 `-append /etc/selftest.sh`.
 
-The page table builder also has host tests, including RAM above 1 TiB.
+The page table builder also has host tests, including RAM above 1 TiB. So do
+the drivers for Apple Silicon.
 
 ```sh
 rustc --edition=2021 --test tools/arm_tables.rs -o arm-tables && ./arm-tables
 rustc --edition=2021 --test tools/mtp.rs -o mtp-test && ./mtp-test
+rustc --edition=2021 --test tools/n1.rs -o n1-test && ./n1-test
+rustc --edition=2021 --test tools/shutdown.rs -o shutdown-test && ./shutdown-test
 ```
 
 ### Output and disk lifetime

@@ -2,64 +2,22 @@
 //! on request, when root writes "up" to /dev/n1, so that a problem with it
 //! cannot keep the system from booting.
 use super::{
-    asc::Asc,
+    delay,
     n1::{self, Block, BLOCKS},
-    now,
-    smc::{self, Failure, Smc},
+    power,
+    smc::Failure,
 };
 use crate::{
-    arch::{interrupt::timer, mm, mmio},
+    arch::mmio,
     fs::{devfs::DEV_FS, INODE_COUNT},
     function, kerror, kinfo,
 };
 use alloc::sync::Arc;
 use core::{
     fmt::Arguments,
-    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
 };
 use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, Result, Timespec};
-
-fn delay(microseconds: u64) {
-    // The time starts when the last write has arrived.
-    mmio::sync();
-    let end = timer::monotonic() + Duration::from_micros(microseconds);
-    while timer::monotonic() < end {
-        core::hint::spin_loop();
-    }
-}
-
-/// The SMC and the physical range of its memory.
-struct Controller {
-    asc: Asc,
-    memory: Range<usize>,
-}
-
-impl smc::Host for Controller {
-    type Mailbox = Asc;
-
-    fn mailbox(&self) -> &Asc {
-        &self.asc
-    }
-
-    fn now(&self) -> u64 {
-        now()
-    }
-
-    fn delay(&self, microseconds: u64) {
-        delay(microseconds);
-    }
-
-    fn memory(&self) -> Range<u64> {
-        self.memory.start as u64..self.memory.end as u64
-    }
-
-    fn store(&self, address: u64, value: u32) {
-        // SAFETY: init() requires that the range above is mapped.
-        unsafe { mmio::write(mm::phys_to_virt(address as usize), value) };
-    }
-}
 
 /// The blocks of the PCIe port.
 struct Registers([usize; BLOCKS]);
@@ -86,8 +44,6 @@ impl n1::Host for Registers {
 /// The file /dev/n1.
 struct Switch {
     id: usize,
-    smc: [usize; 2],
-    memory: Range<usize>,
     port: Registers,
     used: AtomicBool,
 }
@@ -98,14 +54,7 @@ impl Switch {
             return Err("this only works once, restart the Mac".into());
         }
         kinfo!("n1: connecting to the SMC");
-        let [cpu, mailbox] = self.smc;
-        let controller = Controller {
-            // SAFETY: init() requires this, and the flag above makes this
-            // the only user.
-            asc: unsafe { Asc::new(cpu, mailbox) },
-            memory: self.memory.clone(),
-        };
-        n1::bring_up(&self.port, Smc::open(controller)?)
+        n1::bring_up(&self.port, power::open_smc()?)
     }
 }
 
@@ -175,14 +124,10 @@ impl INode for Switch {
 /// Create /dev/n1.
 ///
 /// # Safety
-/// `smc` must be the mapped CPU control and mailbox of the SMC, `memory` the
-/// physical range of its memory, which is mapped as well, and `port` the
-/// mapped blocks of the N1's PCIe port.
-pub unsafe fn init(smc: [usize; 2], memory: Range<usize>, port: [usize; BLOCKS]) {
+/// `port` must be the mapped blocks of the N1's PCIe port.
+pub unsafe fn init(port: [usize; BLOCKS]) {
     let switch = Switch {
         id: INODE_COUNT.fetch_add(1, Ordering::SeqCst) as usize,
-        smc,
-        memory,
         port: Registers(port),
         used: AtomicBool::new(false),
     };

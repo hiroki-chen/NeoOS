@@ -2,7 +2,7 @@
 //! Output goes to the boot framebuffer and, when /chosen/stdout-path names
 //! one, an already configured debug UART. Input comes from the built-in
 //! keyboard.
-pub use crate::drivers::apple::poll;
+pub use crate::drivers::apple::{poll, power::control as power};
 
 use super::{ramdisk, screen::Screen};
 use crate::{
@@ -14,11 +14,10 @@ use crate::{
         mm,
     },
     drivers::{
-        apple::{keyboard, wifi},
+        apple::{keyboard, power, wifi},
         serial::SerialDriver,
         Driver, Type,
     },
-    error::{Errno, KResult},
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 use alloc::{boxed::Box, sync::Arc};
@@ -121,12 +120,6 @@ pub fn usable(ram: Range<usize>) -> Range<usize> {
     start..start.saturating_add(SIZE).min(ram.end)
 }
 
-/// Turning the machine off needs an SMC driver.
-pub fn power(_restart: bool) -> KResult<()> {
-    kwarn!("hold the power button to turn off");
-    Err(Errno::ENOSYS)
-}
-
 /// Timers bypass the AIC. Each core receives its own as a level-triggered
 /// FIQ, and only the timer registers tell which one fired.
 struct Fiq {
@@ -166,15 +159,23 @@ fn map_all<const N: usize>(node: FdtNode) -> Option<[usize; N]> {
     Some(mapped)
 }
 
-/// The N1 needs the SMC, which controls its power.
-fn init_wifi(tree: &Fdt) -> Option<()> {
-    let port = tree.find_compatible(&["neoos,n1"])?;
-    let smc = tree.find_compatible(&["neoos,smc"])?;
-    let memory = smc.reg()?.nth(2)?;
+// SAFETY of these: The device tree describes the ranges, and they are mapped.
+fn init_smc(tree: &Fdt) -> Option<()> {
+    let node = tree.find_compatible(&["neoos,smc"])?;
+    let memory = node.reg()?.nth(2)?;
     let start = memory.starting_address as usize;
-    let [cpu, mailbox, _] = map_all(smc)?;
-    // SAFETY: The device tree describes these ranges, and they are mapped.
-    unsafe { wifi::init([cpu, mailbox], start..start + memory.size?, map_all(port)?) };
+    let [cpu, mailbox, _] = map_all(node)?;
+    unsafe { power::init_smc(cpu, mailbox, start..start + memory.size?) };
+    Some(())
+}
+
+fn init_power(tree: &Fdt) -> Option<()> {
+    unsafe { power::init(map_all(tree.find_compatible(&["neoos,power"])?)?) };
+    Some(())
+}
+
+fn init_wifi(tree: &Fdt) -> Option<()> {
+    unsafe { wifi::init(map_all(tree.find_compatible(&["neoos,n1"])?)?) };
     Some(())
 }
 
@@ -184,8 +185,14 @@ pub fn init(tree: &Fdt) {
         // SAFETY: The device tree describes them.
         unsafe { keyboard::init(registers) };
     }
-    if init_wifi(tree).is_none() {
-        kwarn!("no N1 in the device tree");
+    for (found, name) in [
+        (init_smc(tree), "SMC"),
+        (init_power(tree), "power control"),
+        (init_wifi(tree), "N1"),
+    ] {
+        if found.is_none() {
+            kwarn!("no {name} in the device tree");
+        }
     }
     // The loader may have used the other EL1 timer.
     unsafe { asm!("msr cntp_ctl_el0, xzr", "isb", options(nostack)) };

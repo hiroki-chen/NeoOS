@@ -8,8 +8,7 @@
 //! github.com/rolotrealanis98/m5pro-linux (MIT). The power domains, the reset
 //! and the time limits follow the m1n1 patches 0023 and 0026 in the same
 //! repository, which are licensed under GPL-2.0-or-later. These patches also
-//! write the parameters of the PHY. macOS does not, so iBoot has probably done
-//! that already, but no Mac has confirmed this yet.
+//! write the parameters of the PHY. That is not necessary after iBoot.
 //!
 //! This file only depends on core so that tools/n1.rs can test it on the host.
 use super::smc::{self, Failure, Smc};

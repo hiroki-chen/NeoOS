@@ -1,19 +1,31 @@
-//! Devices of Apple Silicon. The files named after a protocol only depend on
-//! core, so that the tests in tools can run them on the host. The others
-//! connect them to the registers and the rest of the kernel.
+//! Devices of Apple Silicon. asc, keyboard, power and wifi access the registers
+//! and the rest of the kernel. The other files only depend on core, so that the
+//! tests in tools can run them on the host.
 mod asc;
 pub mod keyboard;
 mod mtp;
 mod n1;
+pub mod power;
 mod rtkit;
+mod shutdown;
 mod smc;
 pub mod wifi;
 
-use crate::arch::interrupt::timer;
+use crate::arch::{interrupt::timer, mmio};
+use core::time::Duration;
 
 /// Milliseconds since boot.
 fn now() -> u64 {
     timer::monotonic().as_millis() as u64
+}
+
+fn delay(microseconds: u64) {
+    // The time starts when the last write has arrived.
+    mmio::sync();
+    let end = timer::monotonic() + Duration::from_micros(microseconds);
+    while timer::monotonic() < end {
+        core::hint::spin_loop();
+    }
 }
 
 /// Called on every timer tick. Without an AIC driver there are no device

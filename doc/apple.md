@@ -145,6 +145,10 @@ With `initrd-min` the last line is `AArch64 checks passed`. There is no shell
 then, but the terminal still shows what you type. Hold the power button to turn
 the Mac off.
 
+In the shell, `poweroff` and `reboot` do that. After a restart the Mac starts
+from its startup disk. Hold the power button if nothing happens within 15
+seconds.
+
 - If macOS reports that the custom kernel failed to boot, iBoot refused m1n1.
   Start the main system from the startup options.
 - If m1n1's text stays on the display, the kernel stopped before it found
@@ -159,15 +163,21 @@ the Mac off.
   The last line should be `found 106b:1900, the N1 waits for firmware`. Any
   other line that starts with `n1:` names the last step or the failure, with the
   register value in parentheses. Nothing touches the chip without this command.
-  Everything after the power domains has only run in a simulation so far, with
-  the register values that others recorded. The keyboard does not react while
-  the command runs, which takes about a second, or some more if it fails. Turn
-  the Mac off after a failure, because a restart can leave the port as it is.
+  The keyboard does not react while the command runs, which takes about a
+  second, or some more if it fails. Turn the Mac off after a failure, because a
+  restart can leave the port as it is.
 - A panic names the exception registers. Photograph it before turning off.
 
-iBoot counts starts that never reach macOS. After several of them it can claim
-that macOS on the selected disk needs to be reinstalled. Do not reinstall.
-Starting the main system normally resets the counter.
+- A line that starts with `power:` names the step of `poweroff` or `reboot` that
+  failed. `no power control in the device tree` means that `neoos.dtb` on the
+  `NEOBOOT` volume is older than `Image`. Copy both.
+
+iBoot counts starts that fail, which includes those that end with a reset by the
+watchdog. After several of them it can claim that macOS on the selected disk
+needs to be reinstalled. Do not reinstall. Starting the main system normally
+resets the counter. NeoOS also resets it whenever it starts, and logs
+`iBoot counted 1 failed starts and 0 panics`, so only failures before that line
+add up.
 
 ## Restore the second system
 
@@ -197,9 +207,16 @@ system starts macOS again.
   controller. The [driver](../kernel/src/drivers/apple/n1.rs) repeats what macOS
   does to start that port. It resets the chip through the SMC, the coprocessor
   that controls power lines, so that the boot ROM of the chip answers. Like
-  macOS it does not write the parameters of the PHY, on the assumption that
-  iBoot has done so. There is no driver for the DART and no firmware yet, so
+  macOS it does not write the parameters of the PHY, because iBoot has done
+  so. There is no driver for the DART and no firmware yet, so
   there is no network either.
+- The [driver](../kernel/src/drivers/apple/shutdown.rs) for `poweroff` and
+  `reboot` asks the SMC to act. Before that it clears the boot stage in the
+  scratch registers of the power chip, where iBoot looks for it, and sets or
+  clears the flag that keeps the Mac off. If the SMC does not restart the Mac,
+  the watchdog does, which iBoot counts as a failed start. The same registers
+  hold the counters of failed starts. Linux uses the same steps on this model.
+  NeoOS has only run them in a simulation so far.
 - The kernel leaves the first 512 MiB of RAM alone, because coprocessors keep
   writing there, and uses at most 1 GiB behind that.
 - The console supports the 32-bit `x8r8g8b8` and `x2r10g10b10` formats and

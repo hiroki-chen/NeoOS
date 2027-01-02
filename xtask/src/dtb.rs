@@ -101,6 +101,12 @@ pub fn j716s() -> Vec<u8> {
                 ];
                 dt.prop("reg", &cells(registers.as_flattened()));
             });
+            // The watchdog, and the bus to the chip that controls the power.
+            dt.node("power@28836c000", |dt| {
+                dt.prop("compatible", b"neoos,power\0");
+                let registers = [[0x2, 0x8836_c000, 0, 0x4000], [0x2, 0x8a01_4000, 0, 0x4000]];
+                dt.prop("reg", &cells(registers.as_flattened()));
+            });
             // Everything on the way to the N1, which is behind port 0 of the
             // first PCIe controller. The driver defines the order.
             dt.node("wifi@1cb0100000", |dt| {
