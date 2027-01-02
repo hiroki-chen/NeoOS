@@ -177,16 +177,18 @@ seconds.
   device tree are wrong. Remove the `keyboard` node to boot without it.
 - `echo up > /dev/n1` starts the wireless chip, once per boot and only as root.
   The command takes about a second, in which the keyboard does not react. The
-  chip then loads its firmware in the background. The last line should be
-  `the firmware is loaded`, at most 20 seconds later. Without the
+  chip then loads its firmware in the background, and a line like
+  `answer 0x1, stage 0x0` follows whenever it reports something new. The last
+  line should be `the firmware is loaded`, at most 20 seconds later. Without the
   [firmware](#wi-fi-firmware) it is `there is no /lib/firmware/...`. Any other
   line that starts with `n1:` names the last step or the failure, with the
   register value in parentheses. Nothing touches the chip without this command.
   Turn the Mac off after a failure, because a restart can leave the port as it
   is.
 - `the boot ROM refuses the firmware` means that the signature does not fit.
-  `the boot ROM does not answer` means that the chip could not read the file, and
-  the line before it may name the address that the DART stopped.
+  `the boot ROM does not answer` usually means that the chip could not read the
+  file, and the line before it may name the address that the DART stopped. The
+  firmware is loaded at stage 4. The answer can be 0 again by then.
 - A panic names the exception registers. Photograph it before turning off.
 
 - A line that starts with `power:` names the step of `poweroff` or `reboot` that

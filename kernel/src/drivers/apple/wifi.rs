@@ -2,7 +2,8 @@
 //! firmware. That happens on request, when root writes "up" to /dev/n1, so
 //! that a problem with it cannot keep the system from booting.
 use super::{
-    delay, loader,
+    delay,
+    loader::{self, Progress},
     n1::{self, Block, BLOCKS},
     now, power,
     smc::Failure,
@@ -110,8 +111,8 @@ struct Switch {
     id: usize,
     port: Registers,
     used: AtomicBool,
-    /// When the boot ROM of the chip must have loaded the firmware.
-    deadline: Mutex<Option<u64>>,
+    /// A running download, and when it must be over.
+    download: Mutex<Option<(Progress, u64)>>,
 }
 
 impl Switch {
@@ -133,19 +134,21 @@ impl Switch {
         // From now on the chip can use this memory.
         mem::forget(memory);
         result?;
-        *self.deadline.lock() = Some(now() + DOWNLOAD);
+        *self.download.lock() = Some((Progress::default(), now() + DOWNLOAD));
         Ok(())
     }
 
     fn poll(&self) {
-        let mut deadline = self.deadline.lock();
-        let Some(end) = *deadline else { return };
-        match loader::finished(&self.port, now() >= end) {
+        let mut download = self.download.lock();
+        let Some((progress, end)) = &mut *download else {
+            return;
+        };
+        match progress.poll(&self.port, now() >= *end) {
             Ok(false) => return,
             Ok(true) => kinfo!("n1: the firmware is loaded"),
             Err(failure) => kerror!("n1: {failure}"),
         }
-        *deadline = None;
+        *download = None;
     }
 }
 
@@ -229,7 +232,7 @@ pub unsafe fn init(port: [usize; BLOCKS]) {
             id: INODE_COUNT.fetch_add(1, Ordering::SeqCst) as usize,
             port: Registers(port),
             used: AtomicBool::new(false),
-            deadline: Mutex::new(None),
+            download: Mutex::new(None),
         })
     });
     DEV_FS

@@ -189,24 +189,43 @@ pub fn start<H: Host>(
     Ok(())
 }
 
-/// Find out if the firmware has arrived. This may take seconds, so call it
-/// from time to time. `late` turns a missing answer into a failure.
-pub fn finished<H: Host>(host: &H, late: bool) -> Result<bool, Failure> {
-    let registers = Registers(host);
-    registers.check_link()?;
-    let answer = registers.read(Block::Rom, ANSWER);
-    let stage = registers.read(Block::Rom, STAGE);
-    let failure = match (answer, stage) {
-        (ACCEPTED, LOADED) => return Ok(true),
-        (0 | ACCEPTED, _) if !late => return Ok(false),
-        (0, _) => Failure("the boot ROM does not answer", Some(stage.into())),
-        (ACCEPTED, _) => Failure("the firmware does not start", Some(stage.into())),
-        _ => Failure("the boot ROM refuses the firmware", Some(answer.into())),
-    };
-    if let Some((error, address)) = dart::fault(&registers) {
-        host.log(format_args!(
-            "the DART stopped an access to {address:#x} ({error:#x})"
-        ));
+/// What the boot ROM has reported since start().
+#[derive(Default)]
+pub struct Progress {
+    answer: u32,
+    stage: u32,
+    accepted: bool,
+}
+
+impl Progress {
+    /// Find out if the firmware has arrived. This may take seconds, so call it
+    /// from time to time. `late` turns a missing answer into a failure.
+    pub fn poll<H: Host>(&mut self, host: &H, late: bool) -> Result<bool, Failure> {
+        let registers = Registers(host);
+        registers.check_link()?;
+        let answer = registers.read(Block::Rom, ANSWER);
+        let stage = registers.read(Block::Rom, STAGE);
+        if (answer, stage) != (self.answer, self.stage) {
+            host.log(format_args!("answer {answer:#x}, stage {stage:#x}"));
+            (self.answer, self.stage) = (answer, stage);
+        }
+        // A Mac has shown the last stage without an answer. The firmware that
+        // runs by then may have cleared it, so do not expect both together.
+        self.accepted |= answer == ACCEPTED;
+        let failure = match (answer, stage) {
+            (0 | ACCEPTED, LOADED) => return Ok(true),
+            (0 | ACCEPTED, _) if !late => return Ok(false),
+            (0 | ACCEPTED, _) if self.accepted => {
+                Failure("the firmware does not start", Some(stage.into()))
+            }
+            (0, _) => Failure("the boot ROM does not answer", Some(stage.into())),
+            _ => Failure("the boot ROM refuses the firmware", Some(answer.into())),
+        };
+        if let Some((error, address)) = dart::fault(&registers) {
+            host.log(format_args!(
+                "the DART stopped an access to {address:#x} ({error:#x})"
+            ));
+        }
+        Err(failure)
     }
-    Err(failure)
 }

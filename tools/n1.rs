@@ -966,48 +966,91 @@ fn the_chip_finds_its_firmware() {
     }
 }
 
-#[test]
-fn a_download_has_three_results() {
+/// The result of a download after the chip has shown these answers and stages,
+/// and what the driver has logged.
+fn result(steps: &[(u32, u32)], late: bool) -> (Result<bool, String>, Vec<String>) {
     let (result, fake) = download(Fault::None);
     assert_eq!(result, Ok(()));
-    let set = |offset, value| fake.registers_set(Block::Rom, offset, value);
-    let finished = |late| loader::finished(&fake, late).map_err(|failure| failure.to_string());
-    assert_eq!(finished(false), Ok(false));
-    assert_eq!(
-        finished(true).unwrap_err(),
-        "the boot ROM does not answer (0x0)"
-    );
-    set(0x8040, 1);
-    set(0x8000, 3);
-    assert_eq!(finished(false), Ok(false));
-    assert_eq!(
-        finished(true).unwrap_err(),
-        "the firmware does not start (0x3)"
-    );
-    set(0x8000, 4);
-    assert_eq!(finished(false), Ok(true));
-    assert_eq!(finished(true), Ok(true));
-    let lines = fake.0.log.borrow().len();
-    set(0x8040, 7);
-    let refused = "the boot ROM refuses the firmware (0x7)";
-    assert_eq!(finished(false).unwrap_err(), refused);
-    assert_eq!(fake.0.log.borrow().len(), lines);
+    fake.0.log.borrow_mut().clear();
+    let mut progress = loader::Progress::default();
+    // The chip needs some time until it reports anything.
+    assert_eq!(progress.poll(&fake, false), Ok(false));
+    assert_eq!(progress.poll(&fake, false), Ok(false));
+    let mut last = Ok(false);
+    for (index, &(answer, stage)) in steps.iter().enumerate() {
+        assert_eq!(last, Ok(false), "it does not wait for step {index}");
+        fake.registers_set(Block::Rom, 0x8040, answer);
+        fake.registers_set(Block::Rom, 0x8000, stage);
+        let late = late && index + 1 == steps.len();
+        last = progress.poll(&fake, late);
+    }
+    let log = fake.0.log.borrow().clone();
+    (last.map_err(|failure| failure.to_string()), log)
+}
+
+#[test]
+fn a_download_ends_with_the_last_stage() {
+    for late in [false, true] {
+        for steps in [
+            &[(1, 0), (1, 4)][..],
+            // The answer is gone once the firmware runs.
+            &[(1, 0), (0, 0), (0, 4)],
+            &[(1, 0), (0, 4)],
+            &[(0, 4)],
+            &[(1, 4)],
+        ] {
+            let (result, log) = result(steps, late);
+            assert_eq!(result, Ok(true));
+            let lines = steps.iter();
+            let lines =
+                lines.map(|(answer, stage)| format!("answer {answer:#x}, stage {stage:#x}"));
+            assert_eq!(log, lines.collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn a_download_can_fail() {
+    for (steps, text) in [
+        (&[(0, 0)][..], "the boot ROM does not answer (0x0)"),
+        (&[(0, 3)], "the boot ROM does not answer (0x3)"),
+        (&[(1, 0), (1, 3)], "the firmware does not start (0x3)"),
+        (&[(1, 0), (0, 3)], "the firmware does not start (0x3)"),
+    ] {
+        // It waits until it is late.
+        assert_eq!(result(steps, false).0, Ok(false));
+        assert_eq!(result(steps, true).0.unwrap_err(), text);
+    }
+    // Only changes are worth a line.
+    assert!(result(&[(0, 0), (0, 0)], true).1.is_empty());
+    for steps in [&[(7, 0)][..], &[(7, 4)], &[(1, 0), (7, 3)]] {
+        let refused = "the boot ROM refuses the firmware (0x7)";
+        assert_eq!(result(steps, false).0.unwrap_err(), refused);
+    }
+}
+
+#[test]
+fn a_failed_download_names_its_reason() {
+    let (_, fake) = download(Fault::None);
+    let poll = |late| {
+        let failure = loader::Progress::default().poll(&fake, late).unwrap_err();
+        let log = fake.0.log.borrow();
+        (failure.to_string(), log.last().unwrap().clone())
+    };
     // A wrong table would end like this.
     fake.registers_set(Block::Dart, 0x100, 0x8010_0004);
     fake.registers_set(Block::Dart, 0x170, 0xf000_8000);
     fake.registers_set(Block::Dart, 0x174, 1);
-    assert_eq!(finished(false).unwrap_err(), refused);
+    let (failure, line) = poll(true);
+    assert_eq!(failure, "the boot ROM does not answer (0x0)");
     assert_eq!(
-        fake.0.log.borrow().last().unwrap(),
+        line,
         "the DART stopped an access to 0x1f0008000 (0x80100004)"
     );
     // The chip is gone.
     let link = fake.get(Block::Port, 0x208) & !1;
     fake.registers_set(Block::Port, 0x208, link);
-    assert_eq!(
-        finished(false).unwrap_err(),
-        "the link went down (0xc3002208)"
-    );
+    assert_eq!(poll(false).0, "the link went down (0xc3002208)");
 }
 
 #[test]
