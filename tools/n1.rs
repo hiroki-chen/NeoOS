@@ -97,7 +97,7 @@ struct Fake(Rc<Machine>);
 
 impl Fake {
     fn new(fault: Fault) -> Self {
-        // The values that macOS found on the J716s.
+        // The values that macOS and m1n1 found on the J716s.
         let mut registers: BTreeMap<_, _> = [
             (Block::Power, 0x118, 0xff),
             (Block::Power, 0x138, 0xf00_00ff),
@@ -128,11 +128,12 @@ impl Fake {
             (Block::Phy, 8, 0),
             (Block::Clock, 0, 0),
             (Block::Common, 0x50, 0),
-            (Block::Common, 0x58, 0),
+            // This is ready even though the controller does not run.
+            (Block::Common, 0x58, 1),
             (Block::Port, 0x80, 0),
             (Block::Port, 0xa8, 0),
             (Block::Port, 0x208, 0xc300_220c),
-            (Block::Port, 0x804, 0),
+            (Block::Port, 0x804, 6),
             (Block::Port, 0x8a8, 0),
             (Block::Port, 0x8ac, 0),
         ]
@@ -318,7 +319,7 @@ impl n1::Host for Fake {
             (Block::Port, 0x82c) if value == 0x1_0001 => self.react(block, 0xa8, 1),
             (Block::Port, 0x82c) if value == 1 => {
                 assert_eq!(self.get(block, 0x800) & 1, 1);
-                self.react(block, 0x804, 5);
+                self.change(block, 0x804, 2, 5);
                 self.clear(block, 0x208, 1 << 2);
             }
             (Block::Lanes, 0) => {
@@ -577,14 +578,19 @@ fn failure(fault: Fault) -> (String, Fake) {
 #[test]
 fn a_port_in_use_stays_as_it_is() {
     for (block, offset, value, text) in [
-        (Block::Common, 0x58, 1, "the PCIe port is in use (0x1)"),
+        (
+            Block::Common,
+            0x50,
+            1,
+            "the PCIe controller already runs (0x1)",
+        ),
         (
             Block::Port,
             0x208,
             0x9b00_1001,
-            "the PCIe port is in use (0x9b001001)",
+            "the PCIe port already has a link (0x9b001001)",
         ),
-        (Block::Port, 0x80, 1, "the PCIe port is in use (0x1)"),
+        (Block::Port, 0x80, 1, "the PCIe port already trains (0x1)"),
         (Block::Phy, 8, 0x10, "the PCIe PHY already runs (0x10)"),
     ] {
         let (found, fake) = failure(Fault::Value(block, offset, value));
@@ -622,13 +628,8 @@ fn every_step_has_a_limit() {
         (Block::Supply, 0x494, "the PHY has no supply (0x2)"),
         (Block::Clock, 0, "no PCIe clock (0x0)"),
         (Block::Phy, 8, "the PHY does not start (0x0)"),
-        (
-            Block::Common,
-            0x58,
-            "the PCIe controller does not run (0x0)",
-        ),
         (Block::Port, 0xa8, "the port stays in reset (0x0)"),
-        (Block::Port, 0x804, "the port does not get ready (0x0)"),
+        (Block::Port, 0x804, "the port does not get ready (0x6)"),
         (Block::Lanes, 0, "no clock for the link (0x23000071)"),
     ] {
         let (found, fake) = failure(Fault::Stuck(block, offset));
@@ -649,6 +650,12 @@ fn registers_must_take_their_values() {
             0x148,
             0x1f00_03ff,
             "a power domain stays off (0x1f0003ff)",
+        ),
+        (
+            Block::Common,
+            0x58,
+            0,
+            "the PCIe controller does not run (0x0)",
         ),
         // The answer to a reset that is not ours.
         (

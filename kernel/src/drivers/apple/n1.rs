@@ -61,6 +61,10 @@ const PAD_MODE: u32 = 0x27f;
 const PAD_LOW: u32 = 0x202;
 const PAD_HIGH: u32 = 0x203;
 
+// Registers of the controller.
+const RUN: usize = 0x50;
+const READY: usize = 0x58;
+
 // Registers of the port.
 const LINK_CONTROL: usize = 0x80;
 const RESET_STATUS: usize = 0xa8;
@@ -179,13 +183,14 @@ impl<H: Host> Registers<'_, H> {
 
     /// Hold the link in reset, unless something already uses the port.
     fn claim(&self) -> Result<(), Failure> {
-        // The controller also runs if one of its other ports is in use.
-        for (block, offset) in [
-            (Block::Common, 0x58),
-            (Block::Port, LINK_STATUS),
-            (Block::Port, LINK_CONTROL),
+        // The controller also runs if one of its other ports is in use. Its
+        // ready bit says nothing, because iBoot leaves it on.
+        for (step, block, offset) in [
+            ("the PCIe controller already runs", Block::Common, RUN),
+            ("the PCIe port already has a link", Block::Port, LINK_STATUS),
+            ("the PCIe port already trains", Block::Port, LINK_CONTROL),
         ] {
-            self.wait("the PCIe port is in use", (block, offset), (1, 0), 0)?;
+            self.wait(step, (block, offset), (1, 0), 0)?;
         }
         let phy = (Block::Phy, 8);
         self.wait("the PCIe PHY already runs", phy, (u32::MAX, 0), 0)?;
@@ -210,8 +215,8 @@ impl<H: Host> Registers<'_, H> {
         self.change(Block::Clock, 0, 0, 1);
         self.change(Block::Phy, 0, 0, 1 << 27);
         self.write(Block::Common, 0x54, 0x140);
-        self.change(Block::Common, 0x50, 0, 1);
-        let ready = (Block::Common, 0x58);
+        self.change(Block::Common, RUN, 0, 1);
+        let ready = (Block::Common, READY);
         self.wait("the PCIe controller does not run", ready, (1, 1), 250)
     }
 

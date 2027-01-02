@@ -159,7 +159,8 @@ the Mac off.
   The last line should be `found 106b:1900, the N1 waits for firmware`. Any
   other line that starts with `n1:` names the last step or the failure, with the
   register value in parentheses. Nothing touches the chip without this command.
-  This has only run in a simulation so far. The keyboard does not react while
+  Everything after the power domains has only run in a simulation so far, with
+  the register values that others recorded. The keyboard does not react while
   the command runs, which takes about a second, or some more if it fails. Turn
   the Mac off after a failure, because a restart can leave the port as it is.
 - A panic names the exception registers. Photograph it before turning off.
