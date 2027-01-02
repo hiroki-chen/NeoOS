@@ -138,10 +138,11 @@ el1:
     cbz     x0, park
     mov     x21, x0
 
-    // MAIR: write-back, Device-nGnRnE and uncached normal memory.
+    // MAIR: write-back, Device-nGnRnE, uncached normal memory and
+    // Device-nGnRE.
     // TCR: 47-bit halves, 16 KiB pages, WBWA inner shareable walks. Without
     // FEAT_LPA2 this granule is limited to 48-bit physical addresses.
-    ldr     x2, =0x4400ff
+    ldr     x2, =0x044400ff
     msr     mair_el1, x2
     mrs     x3, id_aa64mmfr0_el1
     and     x3, x3, #15

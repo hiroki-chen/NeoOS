@@ -28,6 +28,8 @@ const MAX_DTB: usize = 2 << 20;
 const NORMAL: usize = AF | INNER;
 const DEVICE: usize = AF | memory_type(1) | PXN | UXN; // nGnRnE
 const UNCACHED: usize = AF | INNER | memory_type(2) | PXN | UXN;
+#[cfg(feature = "apple")]
+const POSTED: usize = AF | memory_type(3) | PXN | UXN; // nGnRE
 const DATA: usize = NORMAL | PXN | UXN;
 
 extern "C" {
@@ -191,6 +193,14 @@ fn map_kernel(
 /// Map device registers and return their kernel address.
 pub fn map_device(addr: usize, len: usize) -> Option<usize> {
     map_kernel(pages(addr, len)?, DEVICE, Existing::Same).ok()?;
+    Some(phys_to_virt(addr))
+}
+
+/// Map the registers of a PCIe device. On Apple Silicon these only accept
+/// writes that do not wait for an answer, and all others only the opposite.
+#[cfg(feature = "apple")]
+pub fn map_pcie(addr: usize, len: usize) -> Option<usize> {
+    map_kernel(pages(addr, len)?, POSTED, Existing::Same).ok()?;
     Some(phys_to_virt(addr))
 }
 

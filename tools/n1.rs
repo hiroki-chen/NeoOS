@@ -1,6 +1,11 @@
-//! Host tests for the start of the N1 through the SMC and PCIe. Run with
+//! Host tests for the start of the N1 through the SMC and PCIe, and for the
+//! download of its firmware. Run with
 //! rustc --edition=2021 --test tools/n1.rs -o n1-test && ./n1-test
 
+#[path = "../kernel/src/drivers/apple/dart.rs"]
+mod dart;
+#[path = "../kernel/src/drivers/apple/loader.rs"]
+mod loader;
 #[path = "../kernel/src/drivers/apple/n1.rs"]
 mod n1;
 #[path = "../kernel/src/drivers/apple/rtkit.rs"]
@@ -75,6 +80,9 @@ struct Machine {
     powered: Cell<Option<u64>>,
     off: Cell<Option<u64>>,
     linked: Cell<Option<u64>>,
+    /// The last write to the boot ROM, and whether it has to start.
+    settled: Cell<Option<u64>>,
+    asked: Cell<bool>,
     writes: RefCell<Vec<(Block, usize, u32)>>,
     sent: RefCell<Vec<(u64, u8)>>,
     /// Until then the mailbox of the SMC is full.
@@ -136,6 +144,27 @@ impl Fake {
             (Block::Port, 0x804, 6),
             (Block::Port, 0x8a8, 0),
             (Block::Port, 0x8ac, 0),
+            (Block::Root, 4, 0x10_0000),
+            (Block::Endpoint, 4, 0x10_0000),
+            (Block::Endpoint, 0x10, 0xc),
+            (Block::Endpoint, 0x14, 0),
+            (Block::Endpoint, 0x20, 0xc),
+            (Block::Endpoint, 0x24, 0),
+            // Power management, PCIe, and then four message interrupts.
+            (Block::Endpoint, 0x34, 0x40),
+            (Block::Endpoint, 0x40, 0xc9c3_7001),
+            (Block::Endpoint, 0x70, 0x2_5010),
+            (Block::Endpoint, 0x50, 0x84_0005),
+            (Block::Endpoint, 0x5c, 0),
+            (Block::Dart, 0x80, 0),
+            (Block::Dart, 0x100, 0),
+            (Block::Dart, 0x170, 0),
+            (Block::Dart, 0x174, 0),
+            (Block::Dart, 0x200, 0),
+            (Block::Dart, 0x208, 0),
+            (Block::Dart, 0xc00, 0),
+            (Block::Rom, 0x8000, 0),
+            (Block::Rom, 0x8040, 0),
         ]
         .map(|(block, offset, value)| ((block as usize, offset), value))
         .into();
@@ -155,6 +184,8 @@ impl Fake {
             powered: Cell::new(None),
             off: Cell::new(None),
             linked: Cell::new(None),
+            settled: Cell::new(None),
+            asked: Cell::new(false),
             writes: RefCell::default(),
             sent: RefCell::default(),
             busy: Cell::new(0),
@@ -195,6 +226,11 @@ impl Fake {
         }
     }
 
+    fn registers_set(&self, block: Block, offset: usize, value: u32) {
+        let place = (block as usize, offset);
+        self.0.registers.borrow_mut().insert(place, value);
+    }
+
     fn react(&self, block: Block, offset: usize, set: u32) {
         self.change(block, offset, 0, set);
     }
@@ -213,6 +249,18 @@ impl Fake {
     fn check_power(&self, block: Block) {
         if !matches!(block, Block::Power | Block::Gpio) {
             assert!(self.active(), "{block:?} has no power");
+        }
+    }
+
+    /// An access to the chip stalls the machine if the chip cannot answer.
+    fn check_device(&self, block: Block) {
+        assert_eq!(self.get(Block::Port, 0x208) & 5, 1);
+        assert_eq!(self.get(Block::Root, 0x18) & 0xff_ffff, 0x1_0100);
+        if block == Block::Rom {
+            assert_ne!(self.get(Block::Root, 4) & 2, 0);
+            assert_ne!(self.get(Block::Endpoint, 4) & 2, 0);
+            assert_eq!(self.get(Block::Root, 0x24) & 0xfff0_fff0, 0x8200_8000);
+            assert_eq!(self.get(Block::Endpoint, 0x10), 0x8200_000c);
         }
     }
 
@@ -264,7 +312,10 @@ impl n1::Host for Fake {
                     _ => 0x1900_106b,
                 }
             }
-            (Block::Endpoint, _) => panic!("unexpected access"),
+            (Block::Endpoint | Block::Rom, _) => {
+                self.check_device(block);
+                self.get(block, offset)
+            }
             _ => self.get(block, offset),
         };
         match self.0.fault {
@@ -289,6 +340,12 @@ impl n1::Host for Fake {
             (Block::Root, 0x78 | 0x80 | 0xa0) => value & 0xffff | old & !value & 0xffff_0000,
             // The hardware sets the actual state.
             (Block::Power, _) => value & !0xf0 | old & 0xf0,
+            // The areas have 64 KiB and 32 MiB. Both are 64-bit addresses.
+            (Block::Endpoint, 0x10) => value & 0xffff_0000 | 0xc,
+            (Block::Endpoint, 0x20) => value & 0xfe00_0000 | 0xc,
+            // The window takes 64-bit addresses.
+            (Block::Root, 0x24) => value & 0xfff0_fff0 | 0x1_0001,
+            (Block::Root | Block::Endpoint, 4) => value & 0xffff | old & !value & 0xffff_0000,
             _ => value,
         };
         self.0.registers.borrow_mut().insert(place, value);
@@ -309,12 +366,10 @@ impl n1::Host for Fake {
                 assert_ne!(self.get(Block::Clock, 0) & 1, 0);
                 self.react(block, 0x58, 1);
             }
-            (Block::Port, 0x3000..=0x3bff) => {
-                assert!(!self
-                    .0
-                    .registers
-                    .borrow()
-                    .contains_key(&(block as usize, 0x130)));
+            // Before the link starts, the tables are only cleared.
+            (Block::Port, 0x3000..=0x3bff) if self.0.linked.get().is_none() => {
+                let registers = self.0.registers.borrow();
+                assert!(value == 0 && !registers.contains_key(&(block as usize, 0x130)));
             }
             (Block::Port, 0x82c) if value == 0x1_0001 => self.react(block, 0xa8, 1),
             (Block::Port, 0x82c) if value == 1 => {
@@ -344,6 +399,35 @@ impl n1::Host for Fake {
                 self.react(Block::Root, 0x80, 0x2000_0000);
             }
             (Block::Root, 0x18) => assert!(self.0.linked.get().is_some()),
+            (Block::Endpoint, _) => {
+                self.check_device(block);
+                // Its first access must already find the tables.
+                if offset == 4 && value & 4 != 0 {
+                    assert_eq!(self.get(Block::Dart, 0xc00), 2);
+                    assert_eq!(self.get(Block::Dart, 0x1004), 1);
+                    assert_eq!(self.get(Block::Dart, 0x1404) & 1, 1);
+                    assert_eq!(self.get(Block::Port, 0x3004), 0x8001_0100);
+                    assert_ne!(self.get(Block::Root, 4) & 4, 0);
+                }
+            }
+            (Block::Dart, 0x80) => {
+                assert_eq!((value, self.get(block, 0xc00)), (0, 2));
+                self.registers_set(block, 0x80, 1 << 31);
+                self.clear(block, 0x80, 1 << 31);
+            }
+            (Block::Dart, 0xc00) => {
+                assert_ne!(self.get(block, 0x1404) & 1, 0);
+            }
+            (Block::Rom, 0x9000) => {
+                assert_eq!(value, 1);
+                // The memory must be up to date before this.
+                assert!(self.since(&self.0.settled) >= 1);
+                self.0.asked.set(true);
+            }
+            (Block::Rom, _) => {
+                self.check_device(block);
+                self.0.settled.set(Some(self.0.now.get()));
+            }
             _ => (),
         }
     }
@@ -782,4 +866,209 @@ fn earlier_and_later_sessions() {
     let fake = Fake::new(Fault::SmcStaysOpen);
     assert!(matches!(fake.run(), Ok(())));
     assert_eq!(fake.0.log.borrow()[2], "the SMC does not end the session");
+}
+
+/// Where the test pretends that its memory is. The address uses the highest
+/// bits that the memory of the Mac has.
+const PHYSICAL: u64 = 0x103_9000_4000;
+
+/// A valid file with a recognizable content.
+fn firmware(size: usize) -> Vec<u8> {
+    let mut file: Vec<u8> = (0..size).map(|i| (i / 4096 + i) as u8).collect();
+    file[0x10..0x14].copy_from_slice(&(size as u32 - 100).to_le_bytes());
+    file[0x14..0x18].copy_from_slice(&100u32.to_le_bytes());
+    file[0x20..0x28].copy_from_slice(b"rkosftab");
+    file
+}
+
+fn memory(file: &[u8]) -> Vec<u64> {
+    let mut bytes = vec![0; loader::memory_size(file.len()).unwrap()];
+    bytes[loader::FILE..][..file.len()].copy_from_slice(file);
+    let words = bytes.chunks(8);
+    words
+        .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+        .collect()
+}
+
+/// Boot the machine and start the download of a small file.
+fn download(fault: Fault) -> (Result<(), Failure>, Fake) {
+    let fake = Fake::new(fault);
+    fake.run().unwrap();
+    let file = firmware(5000);
+    let result = loader::start(&fake, &mut memory(&file), PHYSICAL, file.len());
+    (result, fake)
+}
+
+/// Read a page like the chip does, through the registers of the DART.
+fn fetch<'a>(fake: &Fake, memory: &'a [u64], bus: u64) -> Option<&'a [u64]> {
+    let page = |physical: u64| {
+        let start = usize::try_from(physical.checked_sub(PHYSICAL).unwrap()).unwrap();
+        assert_eq!(start % dart::PAGE, 0);
+        &memory[start / 8..][..dart::PAGE / 8]
+    };
+    // The last two fields are an address without its lowest 14 bits.
+    let next = |entry: u64| (entry & 1 != 0).then_some((entry >> 10 & 0xfff_ffff) << 14);
+    let root = fake.get(Block::Dart, 0x1404);
+    assert_eq!(root & 3, 1);
+    let root = page(u64::from(root >> 2) << 14);
+    let table = page(next(root[(bus >> 25) as usize])?);
+    let entry = table[(bus >> 14) as usize % 2048];
+    let data = next(entry)?;
+    assert_eq!(entry >> 38, 0xfff << 2, "only a part of the page");
+    Some(page(data))
+}
+
+#[test]
+fn the_chip_finds_its_firmware() {
+    // The real file ends within a unit of 4 KiB, and needs several tables.
+    for size in [0x30 + 100, 5000, 32 << 20, (64 << 20) - 1, 64 << 20] {
+        let fake = Fake::new(Fault::None);
+        fake.run().unwrap();
+        let file = firmware(size);
+        assert_eq!(loader::check_file(&file), Ok(()));
+        let mut memory = memory(&file);
+        assert_eq!(loader::start(&fake, &mut memory, PHYSICAL, size), Ok(()));
+        assert!(fake.0.asked.get());
+        // Nothing from earlier translations is left.
+        assert_eq!(fake.written(Block::Dart).last(), Some(&(0x80, 0)));
+
+        let rom = |offset| u64::from(fake.get(Block::Rom, offset));
+        assert_eq!((rom(0x807c), rom(0x803c), rom(0x804c)), (0xc_6050, 0, 32));
+        let descriptor = rom(0x8048) << 32 | rom(0x8044);
+        let words = fetch(&fake, &memory, descriptor).unwrap();
+        let (start, length) = (words[0], words[1] as usize);
+        assert!(words[2..].iter().all(|word| *word == 0));
+        assert_eq!(length, size.next_multiple_of(4096));
+        let mut found = Vec::new();
+        for offset in (0..length).step_by(dart::PAGE) {
+            let words = fetch(&fake, &memory, start + offset as u64).unwrap();
+            found.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+        }
+        assert_eq!(found[..size], file);
+        assert!(found[size..].iter().all(|byte| *byte == 0));
+
+        // Interrupts go to a page of their own.
+        let config = |offset| fake.get(Block::Endpoint, offset);
+        assert_eq!(config(0x50), 0xa5_0005);
+        let messages = u64::from(config(0x58)) << 32 | u64::from(config(0x54));
+        assert!(fetch(&fake, &memory, messages)
+            .unwrap()
+            .iter()
+            .all(|word| *word == 0));
+        assert!(messages != descriptor && !(start..start + length as u64).contains(&messages));
+        // The chip sees nothing else, above all not the tables.
+        let pages = 2 + size.div_ceil(dart::PAGE);
+        let visible = (0..1 << 32)
+            .step_by(dart::PAGE)
+            .filter_map(|bus| fetch(&fake, &memory, bus));
+        assert!(visible.clone().all(|page| page.as_ptr() >= words.as_ptr()));
+        assert_eq!(visible.count(), pages);
+    }
+}
+
+#[test]
+fn a_download_has_three_results() {
+    let (result, fake) = download(Fault::None);
+    assert_eq!(result, Ok(()));
+    let set = |offset, value| fake.registers_set(Block::Rom, offset, value);
+    let finished = |late| loader::finished(&fake, late).map_err(|failure| failure.to_string());
+    assert_eq!(finished(false), Ok(false));
+    assert_eq!(
+        finished(true).unwrap_err(),
+        "the boot ROM does not answer (0x0)"
+    );
+    set(0x8040, 1);
+    set(0x8000, 3);
+    assert_eq!(finished(false), Ok(false));
+    assert_eq!(
+        finished(true).unwrap_err(),
+        "the firmware does not start (0x3)"
+    );
+    set(0x8000, 4);
+    assert_eq!(finished(false), Ok(true));
+    assert_eq!(finished(true), Ok(true));
+    let lines = fake.0.log.borrow().len();
+    set(0x8040, 7);
+    let refused = "the boot ROM refuses the firmware (0x7)";
+    assert_eq!(finished(false).unwrap_err(), refused);
+    assert_eq!(fake.0.log.borrow().len(), lines);
+    // A wrong table would end like this.
+    fake.registers_set(Block::Dart, 0x100, 0x8010_0004);
+    fake.registers_set(Block::Dart, 0x170, 0xf000_8000);
+    fake.registers_set(Block::Dart, 0x174, 1);
+    assert_eq!(finished(false).unwrap_err(), refused);
+    assert_eq!(
+        fake.0.log.borrow().last().unwrap(),
+        "the DART stopped an access to 0x1f0008000 (0x80100004)"
+    );
+    // The chip is gone.
+    let link = fake.get(Block::Port, 0x208) & !1;
+    fake.registers_set(Block::Port, 0x208, link);
+    assert_eq!(
+        finished(false).unwrap_err(),
+        "the link went down (0xc3002208)"
+    );
+}
+
+#[test]
+fn a_download_needs_its_surroundings() {
+    use Block::{Dart, Endpoint, Port, Rom, Root};
+    for (block, offset, value, text) in [
+        (Root, 0x24, 0x1_0001, "the bridge has no window (0x10001)"),
+        (Endpoint, 0x10, 0xc, "the N1 refuses its address (0xc)"),
+        (Endpoint, 0x20, 0xc, "the N1 refuses its address (0xc)"),
+        (Port, 0x3004, 0, "the port refuses the stream (0x0)"),
+        (Dart, 0x200, 1, "the boot loader has locked the DART (0x1)"),
+        (Dart, 0x208, 2, "the boot loader has locked the DART (0x2)"),
+        (Dart, 0xc00, 2, "the DART is in use (0x2)"),
+        (Dart, 0x1004, 2, "the DART refuses a setting (0x2)"),
+        (Dart, 0x1404, 0, "the DART refuses a setting (0x0)"),
+        (Dart, 0x80, 1 << 31, "the DART stays busy (0x80000000)"),
+        (Endpoint, 0x34, 0, "the N1 has no message interrupts"),
+        // This list never ends.
+        (Endpoint, 0x40, 0x4001, "the N1 has no message interrupts"),
+        (Endpoint, 4, 0x10_0000, "the N1 stays passive (0x100000)"),
+        (Rom, 0x8000, 4, "the boot ROM is not ready (0x4)"),
+        (Rom, 0x8040, 1, "the boot ROM has already answered (0x1)"),
+    ] {
+        let (result, fake) = download(Fault::Fixed(block, offset, value));
+        assert_eq!(result.unwrap_err().to_string(), text);
+        assert!(!fake.0.asked.get());
+        // Without a working DART the chip must not reach the memory.
+        if matches!(block, Root | Port | Dart) {
+            let writes = fake.written(Endpoint);
+            assert!(writes.iter().all(|(offset, _)| *offset != 4));
+        }
+    }
+}
+
+#[test]
+fn a_download_needs_a_link() {
+    let fake = Fake::new(Fault::None);
+    fake.run().unwrap();
+    fake.registers_set(Block::Root, 0x80, 0x1011_0400);
+    fake.0.writes.borrow_mut().clear();
+    let file = firmware(5000);
+    let result = loader::start(&fake, &mut memory(&file), PHYSICAL, file.len());
+    let text = "the link carries no data (0x10110400)";
+    assert_eq!(result.unwrap_err().to_string(), text);
+    assert!(fake.0.writes.borrow().is_empty());
+}
+
+#[test]
+fn unusable_files_are_found_early() {
+    for size in [0, 0x2f, (64 << 20) + 1, usize::MAX] {
+        assert!(loader::memory_size(size).is_err(), "{size}");
+    }
+    let check = |file: &[u8]| loader::check_file(file).unwrap_err().to_string();
+    let good = firmware(5000);
+    assert_eq!(check(&[]), "this is not firmware for the N1");
+    assert_eq!(check(&good[..0x27]), "this is not firmware for the N1");
+    // Apple's own file has no manifest, and a copy can be incomplete.
+    for (offset, value) in [(0x10, 0), (0x14, 0), (0x14, 101), (0x10, u32::MAX)] {
+        let mut file = good.clone();
+        file[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(check(&file), "the firmware has no manifest");
+    }
+    assert_eq!(check(&good[..4999]), "the firmware has no manifest");
 }

@@ -4,6 +4,7 @@ mod alpine;
 mod arm;
 mod build;
 mod dtb;
+mod firmware;
 mod image;
 mod m1n1;
 mod qemu;
@@ -35,6 +36,7 @@ Usage: cargo xtask <task> [options]  (from the repository root)
 ARM platforms:
   --platform aarch64   QEMU virt, one core, read-only SFS in WORK_DIR/aarch64
   --platform apple     Build the files that m1n1 boots in WORK_DIR/apple
+  firmware             Fetch the N1's wireless firmware from Apple for later builds
   m1n1                 Also build our m1n1 fork and attach NeoOS, always optimized
   test-run --platform aarch64   Boot /init, test the console and power off
   image --platform aarch64      Create a new disk without replacing existing files
@@ -118,7 +120,7 @@ impl Options {
         let mut filesystem = None;
         let mut disk = None;
         let mut opts = Self {
-            platform: if task == "m1n1" {
+            platform: if matches!(task, "m1n1" | "firmware") {
                 Platform::Apple
             } else {
                 Platform::X86

@@ -147,16 +147,25 @@ impl Controller for Fiq {
     fn complete(&self, _: Source) {}
 }
 
-/// Map all register ranges of a device.
-fn map_all<const N: usize>(node: FdtNode) -> Option<[usize; N]> {
-    let mut ranges = node
-        .reg()?
-        .map(|range| mm::map_device(range.starting_address as usize, range.size?));
+/// Map all register ranges of a device. From the range number `pcie` on they
+/// belong to a PCIe device and not to the Mac.
+fn map_some<const N: usize>(node: FdtNode, pcie: usize) -> Option<[usize; N]> {
+    let mut ranges = node.reg()?;
     let mut mapped = [0; N];
-    for address in &mut mapped {
-        *address = ranges.next()??;
+    for (index, address) in mapped.iter_mut().enumerate() {
+        let range = ranges.next()?;
+        let map = if index < pcie {
+            mm::map_device
+        } else {
+            mm::map_pcie
+        };
+        *address = map(range.starting_address as usize, range.size?)?;
     }
     Some(mapped)
+}
+
+fn map_all<const N: usize>(node: FdtNode) -> Option<[usize; N]> {
+    map_some(node, N)
 }
 
 // SAFETY of these: The device tree describes the ranges, and they are mapped.
@@ -175,7 +184,8 @@ fn init_power(tree: &Fdt) -> Option<()> {
 }
 
 fn init_wifi(tree: &Fdt) -> Option<()> {
-    unsafe { wifi::init(map_all(tree.find_compatible(&["neoos,n1"])?)?) };
+    let node = tree.find_compatible(&["neoos,n1"])?;
+    unsafe { wifi::init(map_some(node, wifi::PCIE)?) };
     Some(())
 }
 

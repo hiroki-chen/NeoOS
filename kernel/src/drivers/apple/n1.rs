@@ -33,13 +33,19 @@ pub enum Block {
     Port,
     /// Status of the PHY's power supply.
     Supply,
+    /// Translates the addresses that the N1 accesses.
+    Dart,
+    /// Registers of the N1 itself. They only exist after loader::start() has
+    /// assigned their address. All other blocks belong to the Mac.
+    Rom,
 }
 
-pub const BLOCKS: usize = Block::Supply as usize + 1;
+pub const BLOCKS: usize = Block::Rom as usize + 1;
 
 pub trait Host {
     fn read(&self, block: Block, offset: usize) -> u32;
     fn write(&self, block: Block, offset: usize, value: u32);
+    /// Wait, starting when all earlier writes have arrived.
     fn delay(&self, microseconds: u64);
     fn log(&self, text: Arguments);
 }
@@ -111,18 +117,18 @@ const PORT_SETTINGS: [(usize, u32); 6] = [
     (0x83c, 0),
 ];
 
-struct Registers<'a, H>(&'a H);
+pub struct Registers<'a, H>(pub &'a H);
 
 impl<H: Host> Registers<'_, H> {
-    fn read(&self, block: Block, offset: usize) -> u32 {
+    pub fn read(&self, block: Block, offset: usize) -> u32 {
         self.0.read(block, offset)
     }
 
-    fn write(&self, block: Block, offset: usize, value: u32) {
+    pub fn write(&self, block: Block, offset: usize, value: u32) {
         self.0.write(block, offset, value);
     }
 
-    fn change(&self, block: Block, offset: usize, clear: u32, set: u32) {
+    pub fn change(&self, block: Block, offset: usize, clear: u32, set: u32) {
         self.write(block, offset, self.read(block, offset) & !clear | set);
     }
 
@@ -149,7 +155,7 @@ impl<H: Host> Registers<'_, H> {
     }
 
     /// Wait until the bits in the mask have this value.
-    fn wait(
+    pub fn wait(
         &self,
         step: &'static str,
         place: (Block, usize),
@@ -307,7 +313,7 @@ impl<H: Host> Registers<'_, H> {
     }
 
     /// An access to the N1 without a link can stall the machine.
-    fn check_link(&self) -> Result<(), Failure> {
+    pub fn check_link(&self) -> Result<(), Failure> {
         let port = (Block::Port, PORT_STATUS);
         self.wait("the port stopped", port, (1, 1), 0)?;
         let link = (Block::Port, LINK_STATUS);

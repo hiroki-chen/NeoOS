@@ -2,7 +2,9 @@
 //! and the rest of the kernel. The other files only depend on core, so that the
 //! tests in tools can run them on the host.
 mod asc;
+mod dart;
 pub mod keyboard;
+mod loader;
 mod mtp;
 mod n1;
 pub mod power;
@@ -32,4 +34,5 @@ fn delay(microseconds: u64) {
 /// interrupts.
 pub fn poll() {
     keyboard::poll();
+    wifi::poll();
 }

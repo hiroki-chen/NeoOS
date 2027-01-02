@@ -21,11 +21,27 @@ cargo kbuild --platform apple --release
 |---|---|
 | `Image` | The kernel. It shares the entry code, page tables and EL0 support with the [virt board](aarch64.md). |
 | `neoos.dtb` | A [skeleton device tree](../xtask/src/dtb.rs). m1n1 adds the framebuffer, the RAM range and the RAM disk. |
-| `initrd` | A 6 MiB SFS volume with `/init`, BusyBox and the [self-test](../userspace/arm-init/root/etc/selftest.sh). |
+| `initrd` | An SFS volume with `/init`, BusyBox and the [self-test](../userspace/arm-init/root/etc/selftest.sh). It has 6 MiB, or 40 MiB with the [Wi-Fi firmware](#wi-fi-firmware). |
 | `initrd-min` | A 2 MiB volume with `/init` only. It runs the [architecture checks](../userspace/arm-init/checks.rs) instead. |
 
 The command line in the device tree selects the self-test. Edit it there to
 run something else first.
+
+## Wi-Fi firmware
+
+The N1 wireless chip starts without firmware, and only accepts a file that Apple
+has signed. Run this once before the build:
+
+```sh
+cargo xtask firmware
+```
+
+It downloads two files, 12.6 MB in total, out of the public system image of macOS
+27.3.1 and joins them in `test/apple/firmware/j716s-ftab.bin`. The next build puts
+the result into `initrd`. The firmware does not have to match the installed macOS,
+but the two files must come from the same version. This only works for the
+16-inch MacBook Pro with M5 Pro, whose manifest it is. The firmware belongs to
+Apple. Do not commit it or share an `initrd` that contains it.
 
 ## Build together with m1n1
 
@@ -160,12 +176,17 @@ seconds.
   `looking for the coprocessor` is the last line, the register addresses in the
   device tree are wrong. Remove the `keyboard` node to boot without it.
 - `echo up > /dev/n1` starts the wireless chip, once per boot and only as root.
-  The last line should be `found 106b:1900, the N1 waits for firmware`. Any
-  other line that starts with `n1:` names the last step or the failure, with the
+  The command takes about a second, in which the keyboard does not react. The
+  chip then loads its firmware in the background. The last line should be
+  `the firmware is loaded`, at most 20 seconds later. Without the
+  [firmware](#wi-fi-firmware) it is `there is no /lib/firmware/...`. Any other
+  line that starts with `n1:` names the last step or the failure, with the
   register value in parentheses. Nothing touches the chip without this command.
-  The keyboard does not react while the command runs, which takes about a
-  second, or some more if it fails. Turn the Mac off after a failure, because a
-  restart can leave the port as it is.
+  Turn the Mac off after a failure, because a restart can leave the port as it
+  is.
+- `the boot ROM refuses the firmware` means that the signature does not fit.
+  `the boot ROM does not answer` means that the chip could not read the file, and
+  the line before it may name the address that the DART stopped.
 - A panic names the exception registers. Photograph it before turning off.
 
 - A line that starts with `power:` names the step of `poweroff` or `reboot` that
@@ -208,8 +229,13 @@ system starts macOS again.
   does to start that port. It resets the chip through the SMC, the coprocessor
   that controls power lines, so that the boot ROM of the chip answers. Like
   macOS it does not write the parameters of the PHY, because iBoot has done
-  so. There is no driver for the DART and no firmware yet, so
-  there is no network either.
+  so. The [loader](../kernel/src/drivers/apple/loader.rs) then tells the ROM where
+  the firmware is, and the chip fetches it through the
+  [DART](../kernel/src/drivers/apple/dart.rs), which only lets it see these pages.
+  This second part has only run in a simulation so far. Nothing talks to the
+  firmware yet, so there is no network either.
+- Registers of the Mac need the memory type Device-nGnRnE and those of a PCIe
+  device Device-nGnRE. The wrong one raises an exception.
 - The [driver](../kernel/src/drivers/apple/shutdown.rs) for `poweroff` and
   `reboot` asks the SMC to act. Before that it clears the boot stage in the
   scratch registers of the power chip, where iBoot looks for it, and sets or

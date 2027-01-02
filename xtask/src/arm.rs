@@ -1,5 +1,5 @@
 //! Direct arm64 Image boot. No x86 firmware, host mount or cross C compiler.
-use super::{cargo, dtb, setup::installed, Options, Platform, Result, MAC};
+use super::{cargo, dtb, firmware, setup::installed, Options, Platform, Result, MAC};
 use std::{
     fs,
     io::{IsTerminal, Read, Write},
@@ -60,6 +60,7 @@ impl Options {
             }
             "build" | "check" | "clippy" => self.arm_build(task),
             "m1n1" if apple => self.m1n1_image(),
+            "firmware" if apple => self.fetch_firmware(),
             _ if apple => Err("Apple is build-only. See doc/apple.md for booting it.".into()),
             "image" => {
                 self.arm_init("build")?;
@@ -177,9 +178,21 @@ impl Options {
             self.mkdir(root.join(name))?;
         }
         self.copy(self.work.join("init"), root.join("init"))?;
+        let root_full = self.work.join("root");
+        let firmware = self.work.join("firmware").join(firmware::NAME);
+        let with_firmware = firmware.is_file();
+        if with_firmware {
+            // The kernel looks for it there, like the driver for Linux.
+            let dir = root_full.join("lib/firmware/apple/centauri");
+            self.mkdir(&dir)?;
+            self.copy(&firmware, dir.join(firmware::NAME))?;
+        } else {
+            println!("No Wi-Fi firmware. To add it, run: cargo xtask firmware");
+        }
         // Mostly empty blocks, which compress well.
         let [full, min] = disks;
-        self.run(self.mksfs(full, &self.work.join("root")).arg("6"))?;
+        let size = if with_firmware { "40" } else { "6" };
+        self.run(self.mksfs(full, &root_full).arg(size))?;
         self.run(self.mksfs(min, &root).arg("2"))
     }
 

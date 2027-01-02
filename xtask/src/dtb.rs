@@ -122,6 +122,8 @@ pub fn j716s() -> Vec<u8> {
                     [0x4, 0x1701_0000, 0, 0x1_0000], // lanes
                     [0x4, 0x1002_8000, 0, 0x4000],   // port
                     [0x4, 0x1798_0000, 0, 0x4000],   // PHY supply
+                    [0x4, 0x1000_0000, 0, 0x4000],   // DART
+                    [0xb, 0x8200_0000, 0, 0x1_0000], // N1, see loader.rs
                 ];
                 dt.prop("reg", &cells(registers.as_flattened()));
             });

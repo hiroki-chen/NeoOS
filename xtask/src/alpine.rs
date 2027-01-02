@@ -88,6 +88,29 @@ fn install(apk: &Path, root: &Path, entry: &str, arch: Arch) -> Result {
     Ok(())
 }
 
+/// Downloads files without any configuration of the user.
+pub fn curl() -> Command {
+    let mut cmd = Command::new("curl");
+    cmd.args(["--disable", "--fail", "--silent", "--show-error"])
+        .args(["--location", "--proto", "=https"])
+        .args(["--connect-timeout", "20", "--retry", "2"]);
+    cmd
+}
+
+/// Compares files with a list of SHA-256 sums.
+pub fn check_sums() -> Command {
+    // BusyBox has no --quiet.
+    let mut cmd = if MAC {
+        let mut cmd = Command::new("shasum");
+        cmd.args(["-a", "256"]);
+        cmd
+    } else {
+        Command::new("sha256sum")
+    };
+    cmd.arg("-c");
+    cmd
+}
+
 impl Options {
     /// BusyBox under all its names, for the root filesystem on AArch64.
     pub fn arm_busybox(&self, root: &Path) -> Result {
@@ -203,24 +226,10 @@ impl Options {
         let stage = root.parent().unwrap().join("apk");
         self.mkdir(&stage)?;
         self.mkdir(&cache)?;
-        let mut fetch = Command::new("curl");
-        fetch.current_dir(&stage).args([
-            "--disable",
-            "--fail",
-            "--fail-early",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "20",
-            "--retry",
-            "2",
-            "--parallel",
-            "--parallel-max",
-            "6",
-        ]);
+        let mut fetch = curl();
+        fetch
+            .current_dir(&stage)
+            .args(["--fail-early", "--parallel", "--parallel-max", "6"]);
         let mut missing = Vec::new();
         let mut checksums = String::new();
         for (hash, apk, _) in packages(manifest) {
@@ -243,15 +252,7 @@ impl Options {
         if !self.dry {
             fs::write(stage.join("SHA256SUMS"), checksums)?;
         }
-        let mut check = if MAC {
-            let mut cmd = Command::new("shasum");
-            cmd.args(["-a", "256"]);
-            cmd
-        } else {
-            Command::new("sha256sum")
-        };
-        // BusyBox has no --quiet.
-        self.run(check.current_dir(&stage).args(["-c", "SHA256SUMS"]))?;
+        self.run(check_sums().current_dir(&stage).arg("SHA256SUMS"))?;
         eprintln!(
             "+ install {} Alpine packages into {}",
             packages(manifest).count(),
