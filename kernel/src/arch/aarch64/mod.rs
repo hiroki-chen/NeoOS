@@ -1,6 +1,5 @@
 //! Single-core arm64 Image entry shared by the virtual and Apple boards.
 use crate::platform;
-use buddy_system_allocator::LockedHeap;
 use core::{
     arch::{asm, global_asm},
     fmt::{self, Write},
@@ -10,8 +9,25 @@ use fdt::Fdt;
 
 global_asm!(include_str!("boot.S"));
 
-#[global_allocator]
-static HEAP: LockedHeap<32> = LockedHeap::empty();
+pub(crate) mod interrupt {
+    use core::arch::asm;
+
+    pub unsafe fn disable_and_store() -> usize {
+        let flags: usize;
+        // Kernel code runs at EL1. Keep accesses inside the IRQ guard.
+        unsafe {
+            asm!("mrs {}, daif", "msr daifset, #3", out(reg) flags, options(nostack));
+        }
+        flags
+    }
+
+    pub unsafe fn restore(flags: usize) {
+        // The guard supplies this CPU's saved DAIF after unlocking.
+        unsafe {
+            asm!("msr daif, {}", in(reg) flags, options(nostack));
+        }
+    }
+}
 
 struct Console;
 impl Write for Console {
@@ -46,7 +62,7 @@ pub(crate) fn uptime() -> (u64, u64) {
 }
 
 extern "C" {
-    static __heap_start: u8;
+    static mut __heap_start: u8;
     static __image_end: u8;
 }
 
@@ -56,9 +72,9 @@ unsafe extern "C" fn arm_start(dtb: *const u8, initial_el: usize) -> ! {
     // Keep the MMU-off Apple path allocation-free.
     #[cfg(not(feature = "apple"))]
     {
-        let heap = &raw const __heap_start as usize;
-        HEAP.lock()
-            .init(heap, &raw const __image_end as usize - heap);
+        let heap = (&raw mut __heap_start).expose_provenance();
+        // This linker range belongs to the bootstrap core until handoff.
+        crate::heap::init(heap, &raw const __image_end as usize - heap);
     }
     // The loader must provide a complete, stable, aligned DTB in RAM.
     assert!(!dtb.is_null() && (dtb as usize).is_multiple_of(8));

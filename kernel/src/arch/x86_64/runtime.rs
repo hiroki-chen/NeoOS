@@ -4,11 +4,9 @@ use crate::{
     debug::{Frame, UNWIND_DEPTH},
     fs,
     logging::print_banner,
-    memory, net, process,
+    net, process,
     process::scheduler::SCHEDULER,
-    sync::irq_alloc::IrqSafeAllocator,
 };
-use buddy_system_allocator::LockedHeapWithRescue;
 use core::panic::PanicInfo;
 
 pub const LOG_LEVEL: &str = match option_env!("OS_LOG_LEVEL") {
@@ -81,10 +79,6 @@ pub fn cpu_idle() -> ! {
         }
     }
 }
-
-#[global_allocator]
-pub(crate) static ALLOCATOR: IrqSafeAllocator<LockedHeapWithRescue<32>> =
-    IrqSafeAllocator::new(LockedHeapWithRescue::new(memory::grow_heap_on_oom));
 
 /// The kernel aborts on panic after logging a stack trace.
 #[panic_handler]

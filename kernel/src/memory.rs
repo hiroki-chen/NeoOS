@@ -31,7 +31,6 @@
 //! ==================|============|==================|=========|================================
 //! ```
 
-use bit_field::BitField;
 use core::{ffi::c_void, fmt::Debug, ops::Range, sync::atomic::Ordering};
 use num_traits::AsPrimitive;
 
@@ -41,6 +40,7 @@ use crate::{
         KERNEL_BASE, KERNEL_HEAP_SIZE, PAGE_MASK, PAGE_SIZE, PHYSICAL_MEMORY_START, USER_MEM_TOP,
     },
     error::{Errno, KResult},
+    heap::PHYSICAL,
 };
 use alloc::{
     alloc::{alloc, dealloc, Layout},
@@ -48,20 +48,17 @@ use alloc::{
     vec::Vec,
 };
 
-use buddy_system_allocator::Heap;
 use x86_64::{PhysAddr, VirtAddr};
 
 pub const USER_STACK_SIZE: usize = 0x0040_0000;
 pub const USER_STACK_START: usize = USER_MEM_TOP as usize - USER_STACK_SIZE;
-pub const HEAP_UNIT: usize = 0x4000;
-pub const BITMAP_SIZE: usize = 256_000_000usize;
 pub const ELF_DEFAULT_ENTRY: u64 = 0x400000;
 
 mod frames;
+mod physical;
 
-/// Covers page tables, demand-paged user memory, DMA and pages permanently
-/// lent to the heap.
-static FRAMES: frames::FrameAllocator<Chunk256MiB> = frames::FrameAllocator::new();
+use physical::FRAMES;
+pub(crate) use physical::{borrow_run, init_frame_index, return_run};
 
 /// Called at boot for each disjoint conventional-memory range in the UEFI map.
 pub(crate) fn add_frame_range(range: Range<usize>) -> KResult<()> {
@@ -102,264 +99,6 @@ pub extern "C" fn mmap_hook() {}
 #[no_mangle]
 pub extern "C" fn brk_hook() {}
 
-/// A helper function for bitmap allocation that finds a contiguous free memory region given `size`.
-fn find_contiguous(
-    ba: &impl BitMapAlloc,
-    capacity: usize,
-    size: usize,
-    align_log2: usize,
-) -> KResult<usize> {
-    if capacity < (1 << align_log2) || ba.is_empty() {
-        return Err(Errno::ENOMEM);
-    }
-    let mut base = 0;
-    let mut offset = base;
-    while offset < capacity {
-        if let Ok(next) = ba.next(offset) {
-            if next != offset {
-                // it can be guarenteed that no bit in (offset..next) is free
-                // move to next aligned position after next-1
-                assert!(next > offset, "find_contiguous(): sanity check failed.");
-                base = (((next - 1) >> align_log2) + 1) << align_log2;
-                assert_ne!(offset, next, "find_contiguous(): sanity check failed.");
-                offset = base;
-                continue;
-            }
-        } else {
-            return Err(Errno::EINVAL);
-        }
-        offset += 1;
-        if offset - base == size {
-            return Ok(base);
-        }
-    }
-
-    Err(Errno::ENOMEM)
-}
-
-/// Implements the bitmap allocation.
-pub trait BitMapAlloc: Default {
-    /// The bitmap has a total of CAP bits, numbered from 0 to CAP-1 inclusively.
-    const CAPBILITY: usize;
-    /// Hack for non-const `new` functions while we intend to initialize a trait statically.
-    const DEFAULT: Self;
-    /// Allocate a free bit.
-    fn alloc(&mut self) -> KResult<usize>;
-
-    /// Allocate a free block with a given size, and return the first bit position.
-    fn alloc_contiguous(&mut self, size: usize, align_log2: usize) -> KResult<usize>;
-
-    /// Find a index not less than a given key, where the bit is free.
-    fn next(&self, key: usize) -> KResult<usize>;
-
-    /// Free an allocated bit.
-    fn dealloc(&mut self, key: usize) -> KResult<()>;
-
-    /// Mark bits in the range as unallocated (available)
-    fn insert(&mut self, range: Range<usize>) -> KResult<()>;
-
-    /// Reverse of insert
-    fn remove(&mut self, range: Range<usize>) -> KResult<()>;
-
-    /// Returns true if it is empty.
-    fn is_empty(&self) -> bool;
-
-    /// Gets the correpsonding bit.
-    fn get_bit(&self, key: usize) -> bool;
-}
-
-/// Implement the bit allocator by segment tree algorithm. This allocator is used to support user-space memory allocations.
-/// Ported from rCore.
-#[derive(Default)]
-pub struct BitAllocUnit<T>
-where
-    T: BitMapAlloc,
-{
-    bitset: u16, // for each bit, 1 indicates available, 0 indicates inavailable
-    sub: [T; 16],
-}
-
-/// A bitmap consisting of only 16 bits => the minimal one.
-/// BitAlloc16 acts as the leaf (except the leaf bits of course) nodes in the segment trees.
-/// An adaptive port of <https://github.com/rcore-os/bitmap-allocator/blob/main/src/lib.rs>
-#[derive(Default)]
-pub struct BitAlloc16bit(u16);
-
-impl BitMapAlloc for BitAlloc16bit {
-    const CAPBILITY: usize = u16::BITS as usize;
-    const DEFAULT: Self = Self(0);
-
-    fn alloc(&mut self) -> KResult<usize> {
-        let i = self.0.trailing_zeros() as usize;
-        if i < Self::CAPBILITY {
-            BitField::set_bit(&mut self.0, i, false);
-            Ok(i)
-        } else {
-            Err(Errno::ENOMEM)
-        }
-    }
-
-    fn alloc_contiguous(&mut self, size: usize, align_log2: usize) -> KResult<usize> {
-        find_contiguous(self, Self::CAPBILITY, size, align_log2).map(|base| {
-            self.remove(base..base + size).unwrap();
-            base
-        })
-    }
-
-    fn dealloc(&mut self, key: usize) -> KResult<()> {
-        // Check if the bit is set.
-        match self.0.get_bit(key) {
-            true => Err(Errno::EINVAL),
-            false => {
-                // Free this bit.
-                BitField::set_bit(&mut self.0, key, true);
-
-                Ok(())
-            }
-        }
-    }
-
-    fn insert(&mut self, range: Range<usize>) -> KResult<()> {
-        self.0.set_bits(range.clone(), 0xffff.get_bits(range));
-        Ok(())
-    }
-
-    fn next(&self, key: usize) -> KResult<usize> {
-        match (key..Self::CAPBILITY).find(|&i| self.0.get_bit(i)) {
-            Some(v) => Ok(v),
-            None => Err(Errno::ENOMEM),
-        }
-    }
-
-    fn remove(&mut self, range: Range<usize>) -> KResult<()> {
-        self.0.set_bits(range, 0);
-        Ok(())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0 == 0
-    }
-
-    fn get_bit(&self, key: usize) -> bool {
-        self.0.get_bit(key)
-    }
-}
-
-impl<T> BitAllocUnit<T>
-where
-    T: BitMapAlloc,
-{
-    fn for_range(&mut self, range: Range<usize>, f: impl Fn(&mut T, Range<usize>)) -> KResult<()> {
-        let start = range.start;
-        let end = range.end;
-
-        if start > end || end > Self::CAPBILITY {
-            return Err(Errno::EINVAL);
-        }
-
-        for i in start / T::CAPBILITY..=(end - 1) / T::CAPBILITY {
-            let begin = if start / T::CAPBILITY == i {
-                start % T::CAPBILITY
-            } else {
-                0
-            };
-            let end = if end / T::CAPBILITY == i {
-                end % T::CAPBILITY
-            } else {
-                T::CAPBILITY
-            };
-            f(&mut self.sub[i], begin..end);
-            BitField::set_bit(&mut self.bitset, i, !self.sub[i].is_empty());
-        }
-
-        Ok(())
-    }
-}
-
-impl<T> BitMapAlloc for BitAllocUnit<T>
-where
-    T: BitMapAlloc,
-{
-    const CAPBILITY: usize = 0x10 * T::CAPBILITY;
-    const DEFAULT: Self = Self {
-        bitset: 0,
-        sub: [T::DEFAULT; 16],
-    };
-
-    fn alloc(&mut self) -> KResult<usize> {
-        match self.is_empty() {
-            false => {
-                let i = self.bitset.trailing_zeros() as usize;
-                let res = self.sub[i].alloc().unwrap() + i * T::CAPBILITY;
-                BitField::set_bit(&mut self.bitset, i, !self.sub[i].is_empty());
-                Ok(res)
-            }
-            true => Err(Errno::ENOMEM),
-        }
-    }
-
-    fn alloc_contiguous(&mut self, size: usize, align_log2: usize) -> KResult<usize> {
-        find_contiguous(self, Self::CAPBILITY, size, align_log2).map(|base| {
-            self.remove(base..base + size).unwrap();
-            base
-        })
-    }
-
-    fn dealloc(&mut self, key: usize) -> KResult<()> {
-        let i = key / T::CAPBILITY;
-        self.sub[i].dealloc(key % T::CAPBILITY)?;
-        BitField::set_bit(&mut self.bitset, i, true);
-
-        Ok(())
-    }
-
-    fn insert(&mut self, range: Range<usize>) -> KResult<()> {
-        self.for_range(range, |sub: &mut T, range| sub.insert(range).unwrap())
-    }
-
-    fn next(&self, key: usize) -> KResult<usize> {
-        let idx = key / T::CAPBILITY;
-
-        // A nonempty child may only have free frames *before* key.
-        // Continue with its siblings in that case.
-        for i in idx..16 {
-            if self.bitset.get_bit(i) {
-                let start = key.saturating_sub(i * T::CAPBILITY);
-                if let Ok(next) = self.sub[i].next(start) {
-                    return Ok(next + i * T::CAPBILITY);
-                }
-            }
-        }
-        Err(Errno::ENOMEM)
-    }
-
-    fn remove(&mut self, range: Range<usize>) -> KResult<()> {
-        self.for_range(range, |sub: &mut T, range| sub.remove(range).unwrap())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.bitset == 0
-    }
-
-    fn get_bit(&self, key: usize) -> bool {
-        self.sub[key / T::CAPBILITY].get_bit(key % T::CAPBILITY)
-    }
-}
-
-// A sequence of chunks managed by the bitmap. The minimal unit is 16 bits.
-/// A bitmap of 256 bits
-pub type Chunk256bit = BitAllocUnit<BitAlloc16bit>;
-/// A bitmap of 4K bits
-pub type Chunk4KiB = BitAllocUnit<Chunk256bit>;
-/// A bitmap of 64K bits
-pub type Chunk64KiB = BitAllocUnit<Chunk4KiB>;
-/// A bitmap of 1M bits
-pub type Chunk1MiB = BitAllocUnit<Chunk64KiB>;
-/// A bitmap of 16M bits
-pub type Chunk16MiB = BitAllocUnit<Chunk1MiB>;
-/// A bitmap of 256M bits
-pub type Chunk256MiB = BitAllocUnit<Chunk16MiB>;
-
 /// The kernel frame allocator.
 #[derive(Debug, Clone)]
 pub struct KernelFrameAllocator;
@@ -375,17 +114,28 @@ pub trait FrameAlloc: Debug + Clone + Send + Sync + 'static {
 
 impl FrameAlloc for KernelFrameAllocator {
     fn alloc(&self) -> KResult<PhysAddr> {
-        let frame = FRAMES.alloc()?;
+        let frame = FRAMES.alloc().or_else(|_| {
+            // Empty heap slabs and runs can replenish the frame pool.
+            crate::heap::trim();
+            FRAMES.alloc()
+        })?;
         Ok(PhysAddr::new((frame * PAGE_SIZE) as u64))
     }
 
     fn alloc_contiguous(&self, size: usize, align_log2: usize) -> KResult<PhysAddr> {
-        let frame = FRAMES.alloc_contiguous(size, align_log2)?;
+        let frame = FRAMES.alloc_contiguous(size, align_log2).or_else(|_| {
+            crate::heap::trim();
+            FRAMES.alloc_contiguous(size, align_log2)
+        })?;
         Ok(PhysAddr::new((frame * PAGE_SIZE) as u64))
     }
 
     fn dealloc(&self, addr: u64) -> KResult<()> {
-        FRAMES.dealloc(addr as usize / PAGE_SIZE)
+        let frame = addr as usize / PAGE_SIZE;
+        if frame >= PHYSICAL.get().slabs.pages {
+            return Err(Errno::EINVAL);
+        }
+        FRAMES.dealloc(frame)
     }
 }
 
@@ -403,48 +153,16 @@ pub const fn offset_from_kernel_base(virt: u64) -> u64 {
     virt - KERNEL_BASE
 }
 
-/// The memory can be used only after we have initialized the heap!
-pub fn init_heap() -> usize {
-    const MACHINE_ALIGN: usize = core::mem::size_of::<usize>();
-    const HEAP_BLOCK: usize = KERNEL_HEAP_SIZE / MACHINE_ALIGN;
-    static mut HEAP: [usize; HEAP_BLOCK] = [0; HEAP_BLOCK];
-
-    // The BSP transfers the backing storage to the allocator before starting APs.
-    let start = &raw mut HEAP as usize;
-    unsafe {
-        super::ALLOCATOR
-            .heap
-            .lock()
-            .init(start, HEAP_BLOCK * MACHINE_ALIGN);
-    }
+/// # Safety
+/// Called once by the BSP before any allocation or interrupt.
+pub unsafe fn init_heap() -> usize {
+    #[repr(align(4096))]
+    struct Storage([u8; KERNEL_HEAP_SIZE]);
+    static mut HEAP: Storage = Storage([0; KERNEL_HEAP_SIZE]);
+    let start = (&raw mut HEAP).expose_provenance();
+    // The BSP transfers the backing storage before interrupts and APs.
+    unsafe { crate::heap::init(start, KERNEL_HEAP_SIZE) };
     start
-}
-
-/// Grow by one aligned buddy block. This runs under the heap lock, so
-/// avoid logging, allocating temporary buffers or panicking on exhaustion.
-pub fn grow_heap_on_oom(mem: &mut Heap<32>, layout: &Layout) {
-    let Some(size) = layout
-        .size()
-        .max(layout.align())
-        .max(PAGE_SIZE)
-        .checked_next_power_of_two()
-    else {
-        return;
-    };
-    let pages = size / PAGE_SIZE;
-    let frame = if pages == 1 {
-        KernelFrameAllocator.alloc()
-    } else {
-        KernelFrameAllocator.alloc_contiguous(pages, pages.trailing_zeros() as usize)
-    };
-    if let Ok(frame) = frame {
-        // The frame allocator permanently hands these mapped pages to the heap.
-        unsafe {
-            mem.init(phys_to_virt(frame.as_u64()) as usize, size);
-        }
-    } else {
-        super::ALLOCATOR.reclaim(|ptr, layout| mem.dealloc(ptr, layout));
-    }
 }
 
 /// Allocate the kernel stack from the heap.

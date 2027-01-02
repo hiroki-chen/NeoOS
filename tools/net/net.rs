@@ -8,6 +8,13 @@ macro_rules! kdebug {
 #[path = "../../kernel/src/error.rs"]
 mod error;
 mod frame_tests;
+use frame_tests::physical as memory;
+#[path = "../../kernel/src/heap.rs"]
+mod heap;
+mod heap_model;
+mod heap_support;
+mod heap_tests;
+use heap_support::Arena;
 #[path = "../../kernel/src/sync/irq_alloc.rs"]
 mod irq_alloc;
 mod irq_tests;
@@ -15,6 +22,8 @@ mod irq_tests;
 pub mod mutex;
 #[path = "../../kernel/src/fs/pipe.rs"]
 mod pipe;
+#[path = "../../kernel/src/memory/runs.rs"]
+mod runs;
 #[path = "../../kernel/src/vfs.rs"]
 mod vfs;
 use arch::cpu::cpu_id;
@@ -257,78 +266,47 @@ mod random {
 mod drivers;
 
 #[test]
-fn heap_masks_irqs_for_both_operations_and_restores_the_caller() {
+fn heap_preserves_irqs_during_both_operations_and_restores_the_caller() {
     use arch::interrupt::IRQ;
-    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::alloc::{GlobalAlloc, Layout};
 
-    struct Checked;
-    unsafe impl GlobalAlloc for Checked {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            assert_eq!(IRQ.get(), 0);
-            unsafe { System.alloc(layout) }
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            assert_eq!(IRQ.get(), 0);
-            unsafe { System.dealloc(ptr, layout) }
+    struct Checked<'a>(usize, heap_support::Backing<'a>);
+
+    // Forward to the same backing and verify the caller's IRQ state.
+    unsafe impl irq_alloc::Supply for Checked<'_> {
+        fn regions(&self) -> [&runs::Slabs<'_>; 2] {
+            self.1.regions()
         }
     }
 
-    let heap = irq_alloc::IrqSafeAllocator::new(Checked);
+    unsafe impl GlobalAlloc for Checked<'_> {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            assert_eq!(IRQ.get(), self.0);
+            unsafe { self.1.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            assert_eq!(IRQ.get(), self.0);
+            unsafe { self.1.dealloc(ptr, layout) }
+        }
+    }
+
     let layout = Layout::new::<[u8; 16384]>();
     for enabled in [0, 1] {
         IRQ.set(enabled);
+        let mut arena = Arena::new(32768);
+        let backing = arena.heap::<2>(1, arch::cpu::local_cpu).heap;
+        let heap = irq_alloc::IrqSafeAllocator::<_, 2>::new(
+            Checked(enabled, backing),
+            arch::cpu::local_cpu,
+        );
+        // The pointer and layout are paired through the cache drain.
         let ptr = unsafe { heap.alloc(layout) };
         assert!(!ptr.is_null());
         assert_eq!(IRQ.get(), enabled);
         unsafe { heap.dealloc(ptr, layout) };
+        heap.reclaim(|p, layout| unsafe { heap.heap.dealloc(p.as_ptr(), layout) });
+        assert_eq!(heap.heap.1.blocks(), 0);
         assert_eq!(IRQ.get(), enabled);
-    }
-}
-
-/// A backing heap of limited size that counts the blocks it has lent out.
-/// Like the kernel's, it reclaims the caches before giving up.
-struct Backing {
-    limit: usize,
-    blocks: std::sync::atomic::AtomicUsize,
-    rescue: fn(&dyn Fn(std::ptr::NonNull<u8>, std::alloc::Layout)),
-}
-
-impl Backing {
-    const fn new(
-        limit: usize,
-        rescue: fn(&dyn Fn(std::ptr::NonNull<u8>, std::alloc::Layout)),
-    ) -> Self {
-        let blocks = std::sync::atomic::AtomicUsize::new(0);
-        Self {
-            limit,
-            blocks,
-            rescue,
-        }
-    }
-
-    fn blocks(&self) -> usize {
-        self.blocks.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-unsafe impl std::alloc::GlobalAlloc for Backing {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.blocks() >= self.limit {
-            (self.rescue)(&|ptr, layout| unsafe { self.dealloc(ptr.as_ptr(), layout) });
-            if self.blocks() >= self.limit {
-                return std::ptr::null_mut();
-            }
-        }
-        self.blocks.fetch_add(1, SeqCst);
-        unsafe { std::alloc::System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        let old = self
-            .blocks
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        assert_ne!(old, 0);
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
     }
 }
 
@@ -336,46 +314,47 @@ unsafe impl std::alloc::GlobalAlloc for Backing {
 fn heap_shortage_recovers_blocks_cached_by_other_cpus() {
     use arch::cpu::CPU;
     use std::alloc::{GlobalAlloc, Layout};
-    static HEAP: irq_alloc::IrqSafeAllocator<Backing> =
-        irq_alloc::IrqSafeAllocator::new(Backing::new(2, |free| HEAP.reclaim(free)));
+    let mut arena = Arena::new(16384);
+    let heap = arena.heap::<2>(2, arch::cpu::local_cpu);
     // One slab has seven slots of this size, all cached by CPU 1.
     let slot = Layout::from_size_align(1024, 1024).unwrap();
     let page = Layout::from_size_align(4096, 4096).unwrap();
     CPU.set(1);
-    let first = unsafe { HEAP.alloc(slot) };
-    let other = unsafe { HEAP.alloc(page) };
+    let first = unsafe { heap.alloc(slot) };
+    let other = unsafe { heap.alloc(page) };
     assert!(!first.is_null() && !other.is_null());
-    assert_eq!(HEAP.heap.blocks(), 2);
+    assert_eq!(heap.heap.blocks(), 2);
     // The slab stays live, so only its slots can satisfy CPU 0.
     CPU.set(0);
     let mut live = Vec::new();
     for _ in 0..6 {
-        let p = unsafe { HEAP.alloc(slot) };
+        let p = unsafe { heap.alloc(slot) };
         assert!(!p.is_null() && p != first && !live.contains(&p));
         live.push(p);
     }
-    assert!(unsafe { HEAP.alloc(slot) }.is_null());
+    assert!(unsafe { heap.alloc(slot) }.is_null());
     // Once empty, the slab in CPU 1's magazines can become a page.
     CPU.set(1);
     live.push(first);
     for p in live {
-        unsafe { HEAP.dealloc(p, slot) };
+        unsafe { heap.dealloc(p, slot) };
     }
     CPU.set(0);
-    let reused = unsafe { HEAP.alloc(page) };
+    let reused = unsafe { heap.alloc(page) };
     assert!(!reused.is_null());
     unsafe {
-        HEAP.dealloc(reused, page);
-        HEAP.dealloc(other, page);
+        heap.dealloc(reused, page);
+        heap.dealloc(other, page);
     }
-    HEAP.reclaim(|p, layout| unsafe { HEAP.heap.dealloc(p.as_ptr(), layout) });
-    assert_eq!(HEAP.heap.blocks(), 0);
+    heap.reclaim(|p, layout| unsafe { heap.heap.dealloc(p.as_ptr(), layout) });
+    assert_eq!(heap.heap.blocks(), 0);
 }
 
 #[test]
 fn small_heap_blocks_preserve_alignment_and_can_be_reclaimed() {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    let heap = irq_alloc::IrqSafeAllocator::new(System);
+    use std::alloc::{GlobalAlloc, Layout};
+    let mut arena = Arena::new(8192);
+    let heap = arena.heap::<2>(1, arch::cpu::local_cpu);
     let small = Layout::from_size_align(97, 1).unwrap();
     let aligned = Layout::from_size_align(8, 128).unwrap();
     let first = unsafe { heap.alloc(small) };
@@ -389,7 +368,7 @@ fn small_heap_blocks_preserve_alignment_and_can_be_reclaimed() {
     heap.reclaim(|ptr, layout| {
         // The backing allocator owns the entire slab, never a slot.
         assert_eq!(layout, Layout::from_size_align(8192, 8192).unwrap());
-        unsafe { System.dealloc(ptr.as_ptr(), layout) };
+        unsafe { heap.heap.dealloc(ptr.as_ptr(), layout) };
         returned += 1;
     });
     assert_eq!(returned, 1);
@@ -398,11 +377,12 @@ fn small_heap_blocks_preserve_alignment_and_can_be_reclaimed() {
 
 #[test]
 fn page_bursts_reuse_aligned_blocks_and_reclaim_once() {
-    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::alloc::{GlobalAlloc, Layout};
     use std::collections::BTreeSet;
-    // The shared cache holds 4096 pages and this CPU two chains of eight.
+    // The shared cache holds 4096 pages and this CPU holds 16.
     const CACHED: usize = 4096 + 16;
-    let heap = irq_alloc::IrqSafeAllocator::new(Backing::new(usize::MAX, |_| {}));
+    let mut arena = Arena::new(32 << 20);
+    let heap = arena.heap::<2>(usize::MAX, arch::cpu::local_cpu);
     let bytes = Layout::from_size_align(4096, 1).unwrap();
     let page = Layout::from_size_align(4096, 4096).unwrap();
     let mut live = BTreeSet::new();
@@ -441,9 +421,10 @@ fn page_bursts_reuse_aligned_blocks_and_reclaim_once() {
 
 #[test]
 fn fragmented_slabs_return_only_when_empty() {
-    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::alloc::{GlobalAlloc, Layout};
     use std::collections::HashSet;
-    let heap = irq_alloc::IrqSafeAllocator::new(Backing::new(usize::MAX, |_| {}));
+    let mut arena = Arena::new(32 << 20);
+    let heap = arena.heap::<2>(usize::MAX, arch::cpu::local_cpu);
     for order in 3..=10 {
         let n = 1 << order;
         let layout = Layout::from_size_align(n, n).unwrap();
@@ -472,7 +453,7 @@ fn fragmented_slabs_return_only_when_empty() {
         while !keep.is_empty() {
             release(keep.swap_remove(keep.len() / 2));
         }
-        // 64 empty slabs, and those of 64 slots in this CPU's magazines.
+        // 64 empty slabs and at most 32 slabs pinned by cached slots.
         assert!((64.min(slabs.len())..=128).contains(&heap.heap.blocks()));
         heap.reclaim(|ptr, layout| {
             assert!(slabs.remove(&(ptr.as_ptr() as usize / 8192)));
@@ -484,9 +465,10 @@ fn fragmented_slabs_return_only_when_empty() {
 
 #[test]
 fn slab_allocations_can_be_freed_by_other_cpus() {
-    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::alloc::{GlobalAlloc, Layout};
     use std::sync::Barrier;
-    let heap = irq_alloc::IrqSafeAllocator::new(Backing::new(usize::MAX, |_| {}));
+    let mut arena = Arena::new(32 << 20);
+    let heap = arena.heap::<2>(usize::MAX, arch::cpu::local_cpu);
     let barrier = Barrier::new(4);
     let layout = Layout::from_size_align(257, 8).unwrap();
     let queues = [const { std::sync::Mutex::new(Vec::<usize>::new()) }; 4];
@@ -494,7 +476,7 @@ fn slab_allocations_can_be_freed_by_other_cpus() {
         for cpu in 0..4 {
             let (heap, queues, barrier) = (&heap, &queues, &barrier);
             scope.spawn(move || {
-                // The stub has two CPUs. The others use the shared lists.
+                // Out-of-range CPU indices deliberately share CPU 0.
                 arch::cpu::CPU.set(cpu);
                 for round in 0..12 {
                     if cpu == 3 && round % 4 == 3 {

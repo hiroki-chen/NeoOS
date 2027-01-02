@@ -692,14 +692,30 @@ pub fn init_mm(header: &'static Header) -> KResult<()> {
         )
     };
 
-    for descriptor in mmap.iter() {
+    for descriptor in mmap {
         kdebug!("init_mm(): {:x?}", descriptor);
-
-        if descriptor.ty == MemoryType::CONVENTIONAL {
-            let start_frame = descriptor.phys_start as usize / PAGE_SIZE;
-            let end_frame = start_frame + descriptor.page_count as usize;
-            add_frame_range(start_frame..end_frame)?;
+    }
+    let ranges = mmap
+        .iter()
+        .filter(|d| d.ty == MemoryType::CONVENTIONAL)
+        .map(|d| {
+            let start = d.phys_start as usize / PAGE_SIZE;
+            start..start + d.page_count as usize
+        });
+    let end = ranges.clone().map(|r| r.end).max().ok_or(Errno::ENOMEM)?;
+    let largest = ranges
+        .clone()
+        .max_by_key(|r| r.len())
+        .ok_or(Errno::ENOMEM)?;
+    // Conventional ranges are disjoint and still owned by the BSP.
+    let index = unsafe {
+        crate::memory::init_frame_index(crate::arch::PHYSICAL_MEMORY_START as usize, end, largest)
+    }?;
+    for mut range in ranges {
+        if range.end == index.end {
+            range.end = index.start;
         }
+        add_frame_range(range)?;
     }
 
     Ok(())

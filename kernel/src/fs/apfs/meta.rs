@@ -130,9 +130,8 @@ pub const INO_EXT_TYPE_DSTREAM: u8 = 8;
 
 pub const CASTAGNOLI: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
 
-/// Only the prefix is a packed disk structure. Keeping a 1 KiB scratch
-/// array in each live inode forced every unlink to free a 2 KiB buddy
-/// block. Most directory records have no extended fields at all.
+/// Only the prefix is a packed disk structure. Most directory records
+/// have no extended fields and need no separate allocation.
 #[derive(Clone, Debug)]
 pub struct XfieldRecord<T> {
     prefix: T,

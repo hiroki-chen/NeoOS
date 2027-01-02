@@ -1,425 +1,532 @@
-use super::mutex::FlagsGuard;
-use crate::arch::cpu::{local_cpu, MAX_CPU_NUM};
+//! Reentrant heap. CPU numbers and stack positions are hints, so an
+//! interrupt or a migration between any two operations is harmless.
+use crate::runs::{Slabs, PAGE};
 use core::{
     alloc::{GlobalAlloc, Layout},
-    mem,
     ptr::{self, NonNull},
-};
-use spin::Mutex;
-
-// The backing heap searches a whole free list when coalescing buddies.
-// Freeing thousands of scattered APFS records individually made sync
-// quadratic. Group small allocations by size in aligned 8 KiB slabs.
-const MIN_ORDER: usize = size_of::<usize>().trailing_zeros() as usize;
-const SMALL_ORDER: usize = 10;
-const MAX_ORDER: usize = 13;
-const SLAB_SIZE: usize = 1 << MAX_ORDER;
-const SLAB_LAYOUT: Layout = match Layout::from_size_align(SLAB_SIZE, SLAB_SIZE) {
-    Ok(layout) => layout,
-    Err(_) => panic!("invalid slab layout"),
+    sync::atomic::{
+        AtomicUsize,
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
+    },
 };
 
-// The header lives at the low end of a slab. Allocate from the high end
-// downwards, reusing returned slots before touching any fresh ones.
-struct Slab {
-    prev: *mut Slab,
-    next: *mut Slab,
-    free: *mut u8,
-    live: usize,
+const MIN: usize = 3;
+const SMALL: usize = 11;
+const LAST: usize = 16;
+const SLAB: usize = 2 * PAGE;
+const BATCH: usize = 8;
+const GROUPS: usize = 16;
+const BATCHES: usize = 4096 / BATCH / GROUPS;
+
+/// # Safety
+/// Supply disjoint, naturally aligned power-of-two blocks. The same
+/// permanent index must cover each block until the heap is destroyed.
+pub unsafe trait Supply: GlobalAlloc {
+    fn regions(&self) -> [&Slabs<'_>; 2];
 }
 
-// Only partially occupied slabs are on this doubly linked list. Every
-// header and every free slot belongs to exactly one size-class lock.
-struct Partial {
-    head: *mut Slab,
+fn order(layout: Layout) -> usize {
+    layout
+        .size()
+        .max(layout.align())
+        .max(8)
+        .next_power_of_two()
+        .trailing_zeros() as usize
 }
 
-// The allocator owns the backing blocks, and all list access is serialized.
-unsafe impl Send for Partial {}
+fn block(order: usize) -> Layout {
+    // The caller has excluded orders above the largest representable layout.
+    Layout::from_size_align(1 << order, 1 << order).unwrap()
+}
 
-impl Partial {
-    const fn new() -> Self {
-        Self {
-            head: ptr::null_mut(),
+// The end can lag a concurrent drain or nested operation. Only the slot
+// transfers ownership. Wrap once to recover stranded entries
+// and holes. Relaxed hints never grant access to a block.
+struct Cache<const N: usize> {
+    end: AtomicUsize,
+    slots: [AtomicUsize; N],
+}
+
+impl<const N: usize> Cache<N> {
+    const EMPTY: Self = Self {
+        end: AtomicUsize::new(0),
+        slots: [const { AtomicUsize::new(0) }; N],
+    };
+
+    #[inline]
+    fn push(&self, addr: usize, limit: usize) -> bool {
+        let start = self.end.load(Relaxed);
+        #[cfg(all(test, not(target_os = "none")))]
+        cache_tests::pause(self, 1);
+        for pos in (start..limit).chain(0..start) {
+            let slot = &self.slots[pos];
+            if slot.load(Relaxed) != 0 {
+                continue;
+            }
+            #[cfg(all(test, not(target_os = "none")))]
+            cache_tests::pause(self, 2);
+            if slot.compare_exchange(0, addr, Release, Relaxed).is_ok() {
+                #[cfg(all(test, not(target_os = "none")))]
+                cache_tests::pause(self, 3);
+                self.end.store(pos + 1, Relaxed);
+                return true;
+            }
         }
+        false
     }
 
-    unsafe fn insert(&mut self, slab: *mut Slab) {
-        (*slab).prev = ptr::null_mut();
-        (*slab).next = self.head;
-        if !self.head.is_null() {
-            (*self.head).prev = slab;
+    #[inline]
+    fn pop(&self) -> Option<usize> {
+        let start = self.end.load(Relaxed);
+        #[cfg(all(test, not(target_os = "none")))]
+        cache_tests::pause(self, 4);
+        for pos in (0..start).rev().chain((start..N).rev()) {
+            let slot = &self.slots[pos];
+            if slot.load(Relaxed) == 0 {
+                continue;
+            }
+            #[cfg(all(test, not(target_os = "none")))]
+            cache_tests::pause(self, 5);
+            let addr = slot.swap(0, Acquire);
+            if addr != 0 {
+                #[cfg(all(test, not(target_os = "none")))]
+                cache_tests::pause(self, 6);
+                self.end.store(pos, Relaxed);
+                return Some(addr);
+            }
         }
-        self.head = slab;
-    }
-
-    unsafe fn remove(&mut self, slab: *mut Slab) {
-        let Slab { prev, next, .. } = *slab;
-        if prev.is_null() {
-            self.head = next;
-        } else {
-            (*prev).next = next;
-        }
-        if !next.is_null() {
-            (*next).prev = prev;
-        }
-    }
-
-    // The caller supplies an initialized, non-full head. All slots have
-    // room and alignment for a pointer, including the smallest class.
-    unsafe fn take(&mut self, size: usize) -> *mut u8 {
-        let slab = self.head;
-        let slot = (*slab).free;
-        (*slab).live += 1;
-        let result = if slot.is_null() {
-            slab.cast::<u8>().add(SLAB_SIZE - (*slab).live * size)
-        } else {
-            (*slab).free = slot.cast::<*mut u8>().read();
-            slot
-        };
-        if (*slab).live == (SLAB_SIZE - size_of::<Slab>()) / size {
-            self.remove(slab);
-        }
-        result
-    }
-
-    // Return an empty backing block only after unlinking it. The caller
-    // must drop the class lock before returning the block to the heap.
-    unsafe fn release(&mut self, slot: *mut u8, size: usize) -> Option<NonNull<u8>> {
-        let slab = slot.map_addr(|addr| addr & !(SLAB_SIZE - 1)).cast::<Slab>();
-        if (*slab).live == (SLAB_SIZE - size_of::<Slab>()) / size {
-            self.insert(slab);
-        }
-        (*slab).live -= 1;
-        if (*slab).live == 0 {
-            self.remove(slab);
-            return NonNull::new(slab.cast());
-        }
-        slot.cast::<*mut u8>().write((*slab).free);
-        (*slab).free = slot;
         None
     }
-}
 
-// Bound the cache of empty slabs and standalone blocks. Under memory
-// pressure reclaim() can drain these without touching any active slab.
-// Closing a file can release thousands of scattered 4 KiB buffers at
-// once. Let the next burst reuse them instead of searching the buddy
-// lists for every page. This retains at most 16 MiB, allocated on demand.
-const PAGE_ORDER: usize = 12;
-const PAGE_DEPTH: usize = 4096;
-struct Bin<const DEPTH: usize = 64> {
-    slots: [usize; DEPTH],
-    count: usize,
-}
-
-impl<const DEPTH: usize> Bin<DEPTH> {
-    const fn new() -> Self {
-        Self {
-            slots: [0; DEPTH],
-            count: 0,
-        }
-    }
-
-    fn pop(&mut self) -> Option<NonNull<u8>> {
-        self.count = self.count.checked_sub(1)?;
-        NonNull::new(ptr::with_exposed_provenance_mut(self.slots[self.count]))
-    }
-
-    /// Move up to `count` blocks into the chain.
-    unsafe fn take(&mut self, chain: &mut Chain, count: usize) {
-        while chain.len < count {
-            let Some(ptr) = self.pop() else { break };
-            chain.push(ptr);
-        }
-    }
-
-    /// Cache blocks until the bin is full and leave the rest in the chain.
-    unsafe fn put(&mut self, chain: &mut Chain) {
-        while self.count < DEPTH {
-            let Some(ptr) = chain.pop() else { break };
-            self.slots[self.count] = ptr.as_ptr().expose_provenance();
-            self.count += 1;
-        }
-    }
-
-    fn drain(&mut self, order: usize, free: &mut impl FnMut(NonNull<u8>, Layout)) {
-        let size = 1 << order;
-        let layout = Layout::from_size_align(size, size).unwrap();
-        // Return adjacent buddies together. The heap lock is already held,
-        // so the sort must be in place and must not allocate.
-        self.slots[..self.count].sort_unstable();
-        while let Some(ptr) = self.pop() {
-            free(ptr, layout);
+    fn drain(&self, mut release: impl FnMut(usize)) {
+        self.end.store(0, Relaxed);
+        for slot in &self.slots {
+            if slot.load(Relaxed) != 0 {
+                let addr = slot.swap(0, Acquire);
+                if addr != 0 {
+                    release(addr);
+                }
+            }
         }
     }
 }
 
-/// Free blocks of one size class, linked through their first word.
-struct Chain {
-    head: *mut u8,
-    len: usize,
-}
-
-// A chain exclusively owns its blocks.
-unsafe impl Send for Chain {}
-
-impl Chain {
-    const EMPTY: Self = Self {
-        head: ptr::null_mut(),
-        len: 0,
-    };
-
-    unsafe fn push(&mut self, ptr: NonNull<u8>) {
-        ptr.cast::<*mut u8>().write(self.head);
-        self.head = ptr.as_ptr();
-        self.len += 1;
-    }
-
-    unsafe fn pop(&mut self) -> Option<NonNull<u8>> {
-        let ptr = NonNull::new(self.head)?;
-        self.head = ptr.cast::<*mut u8>().read();
-        self.len -= 1;
-        Some(ptr)
-    }
-}
-
-/// Two chains of up to depth() blocks. Exchanging only whole chains with
-/// the shared lists leaves at least a chain's worth of calls between two
-/// exchanges, even if the caller alternates around a boundary.
-struct Magazine {
-    loaded: Chain,
-    spare: Chain,
-}
-
-impl Magazine {
-    const EMPTY: Self = Self {
-        loaded: Chain::EMPTY,
-        spare: Chain::EMPTY,
-    };
-
-    unsafe fn pop(&mut self) -> Option<NonNull<u8>> {
-        if self.loaded.len == 0 {
-            mem::swap(&mut self.loaded, &mut self.spare);
-        }
-        self.loaded.pop()
-    }
-
-    /// Returns the older chain, possibly empty, once the newer one is full.
-    unsafe fn push(&mut self, ptr: NonNull<u8>, depth: usize) -> Chain {
-        let mut old = Chain::EMPTY;
-        if self.loaded.len == depth {
-            let full = mem::replace(&mut self.loaded, Chain::EMPTY);
-            old = mem::replace(&mut self.spare, full);
-        }
-        self.loaded.push(ptr);
-        old
-    }
-}
-
-// Limit a chain to 32 blocks and 32 KiB.
-const fn depth(order: usize) -> usize {
-    if order <= SMALL_ORDER {
-        32
-    } else {
-        1 << (15 - order)
-    }
-}
-
-/// Only its own CPU allocates from or frees to a set of magazines. The
-/// lock admits reclaim() on another CPU and is otherwise uncontended.
 #[repr(align(64))]
-struct Local(Mutex<[Magazine; MAX_ORDER - MIN_ORDER + 1]>);
+struct Local([Cache<32>; LAST - MIN + 1]);
 
-/// Mask local interrupts before taking any allocator lock so that an
-/// interrupt cannot wait for an allocation it interrupted.
-///
-/// The rescue path calls reclaim() with the backing heap locked, and it
-/// then takes every other lock here. Never hold one of them while calling
-/// the backing heap, including to refill or flush a magazine.
-pub struct IrqSafeAllocator<A> {
-    pub(crate) heap: A,
-    partial: [Mutex<Partial>; SMALL_ORDER + 1],
-    bins: [Mutex<Bin>; MAX_ORDER + 1],
-    pages: Mutex<Bin<PAGE_DEPTH>>,
-    locals: [Local; MAX_CPU_NUM],
+#[repr(align(64))]
+struct Pages(Cache<BATCHES>);
+
+fn depth(order: usize) -> usize {
+    (65536usize >> order).clamp(2, 32)
 }
 
-impl<A> IrqSafeAllocator<A> {
-    pub const fn new(heap: A) -> Self {
+// The low bit denotes the next untouched slot. Returned nodes contain
+// the previous head. Only the holder of the partial bit can read a link.
+struct Slab {
+    head: AtomicUsize,
+    live: AtomicUsize,
+}
+
+pub struct IrqSafeAllocator<A, const CPUS: usize> {
+    pub(crate) heap: A,
+    cpu: fn() -> Option<usize>,
+    local: [Local; CPUS],
+    pages: [Pages; GROUPS],
+    slabs: Cache<64>,
+}
+
+impl<A: Supply + Sync, const CPUS: usize> IrqSafeAllocator<A, CPUS> {
+    pub const fn new(heap: A, cpu: fn() -> Option<usize>) -> Self {
         Self {
             heap,
-            partial: [const { Mutex::new(Partial::new()) }; SMALL_ORDER + 1],
-            bins: [const { Mutex::new(Bin::new()) }; MAX_ORDER + 1],
-            pages: Mutex::new(Bin::new()),
-            locals: [const {
-                Local(Mutex::new(
-                    [const { Magazine::EMPTY }; MAX_ORDER - MIN_ORDER + 1],
-                ))
-            }; MAX_CPU_NUM],
+            cpu,
+            local: [const { Local([const { Cache::EMPTY }; LAST - MIN + 1]) }; CPUS],
+            pages: [const { Pages(Cache::EMPTY) }; GROUPS],
+            slabs: Cache::EMPTY,
         }
     }
 
-    /// Return all cached blocks, including those of other CPUs. Blocks in
-    /// magazines can be the last ones keeping a slab alive, so start there.
-    pub(crate) fn reclaim(&self, mut free: impl FnMut(NonNull<u8>, Layout)) {
-        for local in &self.locals {
-            for order in MIN_ORDER..=MAX_ORDER {
-                let Magazine { loaded, spare } =
-                    mem::replace(&mut local.0.lock()[order - MIN_ORDER], Magazine::EMPTY);
-                for mut chain in [loaded, spare] {
-                    let mut size = 1 << order;
-                    if order <= SMALL_ORDER {
-                        chain = unsafe { self.release_slots(order, chain) };
-                        size = SLAB_SIZE;
-                    }
-                    let layout = Layout::from_size_align(size, size).unwrap();
-                    while let Some(ptr) = unsafe { chain.pop() } {
-                        free(ptr, layout);
-                    }
-                }
-            }
-        }
-        self.pages.lock().drain(PAGE_ORDER, &mut free);
-        for (order, bin) in self.bins.iter().enumerate() {
-            bin.lock().drain(order, &mut free);
+    #[inline]
+    fn local(&self, order: usize) -> &Cache<32> {
+        let cpu = (self.cpu)().filter(|&n| n < CPUS).unwrap_or(0);
+        &self.local[cpu].0[order - MIN]
+    }
+
+    fn region(&self, addr: usize) -> &Slabs<'_> {
+        let [boot, frames] = self.heap.regions();
+        if boot.contains(addr) {
+            boot
+        } else {
+            frames
         }
     }
 
-    /// Return slots to their slabs. The result holds the slabs this empties.
-    unsafe fn release_slots(&self, order: usize, mut slots: Chain) -> Chain {
-        let mut empty = Chain::EMPTY;
-        if slots.len != 0 {
-            let mut list = self.partial[order].lock();
-            while let Some(slot) = slots.pop() {
-                if let Some(slab) = list.release(slot.as_ptr(), 1 << order) {
-                    empty.push(slab);
-                }
+    // The last release can race a consumer, or even another use of this
+    // address. Claim the current token before inspecting the header again.
+    fn unpin(&self, base: usize, class: usize) {
+        let region = self.region(base);
+        loop {
+            // The caller holds a live reference up to the RMW. Release
+            // its writes and acquire earlier drops before recycling.
+            let slab = unsafe { &*ptr::with_exposed_provenance::<Slab>(base) };
+            if slab.live.fetch_sub(1, AcqRel) != 1 {
+                break;
+            }
+            #[cfg(all(test, not(target_os = "none")))]
+            crate::heap_tests::interrupt(self, "retire");
+            if !region.claim_partial(class, base) {
+                break;
+            }
+            // This token pins the current incarnation. Acquire all returns
+            // before handing an empty slab back, including other publishers.
+            let slab = unsafe { &*ptr::with_exposed_provenance::<Slab>(base) };
+            if slab.live.fetch_add(1, Acquire) == 0 {
+                self.return_run(base, 13);
+                break;
+            }
+            region.publish_partial(class, base);
+        }
+    }
+
+    fn release_slot(&self, addr: usize, order: usize) {
+        let base = addr & !(SLAB - 1);
+        let class = order - MIN;
+        // The returned slot pins its slab through publication. Never read
+        // the old head's link. ABA on a producer only changes its successor.
+        let slab = unsafe { &*ptr::with_exposed_provenance::<Slab>(base) };
+        let mut head = slab.head.load(Relaxed);
+        loop {
+            // This slot is private until its successful release CAS.
+            unsafe { ptr::with_exposed_provenance_mut::<usize>(addr).write(head) };
+            #[cfg(all(test, not(target_os = "none")))]
+            crate::heap_tests::interrupt(self, "push");
+
+            match slab
+                .head
+                .compare_exchange_weak(head, addr, Release, Relaxed)
+            {
+                Ok(_) => break,
+                Err(now) => head = now,
             }
         }
-        empty
-    }
-}
-
-// Use the exact same layout at both ends of the backing allocator, even
-// when successive callers request different sizes and alignments.
-fn class(layout: Layout) -> Option<(usize, Layout)> {
-    let n = layout.size().max(layout.align()).max(size_of::<usize>());
-    if n > 1 << MAX_ORDER {
-        return None;
-    }
-    let size = n.next_power_of_two();
-    Some((
-        size.trailing_zeros() as usize,
-        Layout::from_size_align(size, size).ok()?,
-    ))
-}
-
-impl<A: GlobalAlloc> IrqSafeAllocator<A> {
-    /// Take up to `count` blocks from the shared lists. The result is only
-    /// empty if the backing heap has no memory left either.
-    unsafe fn take(&self, order: usize, block: Layout, count: usize) -> Chain {
-        let mut chain = Chain::EMPTY;
-        if order > SMALL_ORDER {
-            if order == PAGE_ORDER {
-                self.pages.lock().take(&mut chain, count);
-            } else {
-                self.bins[order].lock().take(&mut chain, count);
-            }
-            if chain.len == 0 {
-                if let Some(ptr) = NonNull::new(self.heap.alloc(block)) {
-                    chain.push(ptr);
-                }
-            }
-            return chain;
+        if head == 0 {
+            self.region(base).publish_partial(class, base);
         }
-        let mut list = self.partial[order].lock();
-        if list.head.is_null() {
-            drop(list);
-            let slab = self.take(MAX_ORDER, SLAB_LAYOUT, 1).pop();
-            list = self.partial[order].lock();
-            // Without a slab, the list can still have gained slots that
-            // the rescue path took from other CPUs.
-            if let Some(slab) = slab {
-                let slab = slab.as_ptr().cast::<Slab>();
-                slab.write(Slab {
-                    prev: ptr::null_mut(),
-                    next: ptr::null_mut(),
-                    free: ptr::null_mut(),
-                    live: 0,
+        self.unpin(base, class);
+    }
+
+    fn refill(&self, order: usize, local: &Cache<32>) -> Option<usize> {
+        let class = order - MIN;
+        let size = 1 << order;
+        let base = self
+            .heap
+            .regions()
+            .into_iter()
+            .find_map(|r| r.take_partial(class));
+        let base = if let Some(base) = base {
+            // The bitmap token grants exclusive consumption. Keep a pin
+            // even after removing the last link and passing on the token.
+            let slab = unsafe { &*ptr::with_exposed_provenance::<Slab>(base) };
+            // The token already synchronizes with publication.
+            slab.live.fetch_add(1, Relaxed);
+            base
+        } else {
+            let base = self.slabs.pop().or_else(|| self.request(13))?;
+            // A fresh 8 KiB block has room for the header and at least
+            // three slots. Start with a private token and a pin.
+            unsafe {
+                ptr::with_exposed_provenance_mut::<Slab>(base).write(Slab {
+                    head: AtomicUsize::new((base + SLAB - size) | 1),
+                    live: AtomicUsize::new(1),
                 });
-                list.insert(slab);
+            }
+            base
+        };
+
+        // No other consumer can remove a node until the successful CAS
+        // to zero or republication. Producers only prepend private slots.
+        let slab = unsafe { &*ptr::with_exposed_provenance::<Slab>(base) };
+        let mut head = slab.head.load(Acquire);
+        let mut slots = [0; 16];
+        let count = loop {
+            let mut next = head;
+            let mut count = 0;
+            while next != 0 && count < slots.len() {
+                let addr = next & !1;
+                slots[count] = addr;
+                count += 1;
+                next = if next & 1 == 0 {
+                    // Acquire of the head covers the chain of release RMWs.
+                    unsafe { ptr::with_exposed_provenance::<usize>(addr).read() }
+                } else if addr - base >= size + size_of::<Slab>() {
+                    (addr - size) | 1
+                } else {
+                    0
+                };
+            }
+            #[cfg(all(test, not(target_os = "none")))]
+            crate::heap_tests::interrupt(self, "consume");
+            // Publish the new chain and acquire any intervening pushes
+            // before retrying their links.
+            match slab.head.compare_exchange_weak(head, next, AcqRel, Acquire) {
+                Ok(_) => {
+                    // Convert the private pin to the first slot. The other
+                    // slots are still private until their release to a cache.
+                    if count > 1 {
+                        slab.live.fetch_add(count - 1, Relaxed);
+                    }
+                    if next != 0 {
+                        self.region(base).publish_partial(class, base);
+                    }
+                    break count;
+                }
+                Err(now) => head = now,
+            }
+        };
+        for &addr in &slots[1..count] {
+            if !local.push(addr, depth(order)) {
+                self.release_slot(addr, order);
             }
         }
-        while chain.len < count && !list.head.is_null() {
-            chain.push(NonNull::new_unchecked(list.take(block.size())));
-        }
-        chain
+        Some(slots[0])
     }
 
-    unsafe fn put(&self, order: usize, block: Layout, mut chain: Chain) {
-        if order <= SMALL_ORDER {
-            let slabs = self.release_slots(order, chain);
-            if slabs.len != 0 {
-                self.put(MAX_ORDER, SLAB_LAYOUT, slabs);
-            }
+    fn request(&self, order: usize) -> Option<usize> {
+        // The supply accepts naturally aligned nonzero layouts.
+        NonNull::new(unsafe { self.heap.alloc(block(order)) })
+            .map(|p| p.as_ptr().expose_provenance())
+    }
+
+    fn return_run(&self, addr: usize, order: usize) {
+        if order == 13 && self.slabs.push(addr, 64) {
             return;
         }
-        if order == PAGE_ORDER {
-            self.pages.lock().put(&mut chain);
-        } else {
-            self.bins[order].lock().put(&mut chain);
+        // The run is privately owned and has its original supply layout.
+        unsafe {
+            self.heap
+                .dealloc(ptr::with_exposed_provenance_mut(addr), block(order))
+        };
+    }
+
+    // Keep unrelated bursts on different cache lines. A single CPU can
+    // still fill or reuse the whole shared reserve.
+    fn groups(&self) -> impl Iterator<Item = &Cache<BATCHES>> {
+        let first = (self.cpu)().unwrap_or(0) % GROUPS;
+        (0..GROUPS).map(move |i| &self.pages[(first + i) % GROUPS].0)
+    }
+
+    fn return_page(&self, local: &Cache<32>, addr: usize) {
+        // The first page carries the other seven addresses. Only a complete
+        // batch crosses the depot and nobody reads it before acquiring it.
+        let links = ptr::with_exposed_provenance_mut::<usize>(addr);
+        let mut n = 0;
+        while n < BATCH - 1 {
+            let Some(page) = local.pop() else { break };
+            // Seven words fit in the exclusively owned page.
+            unsafe { links.add(n).write(page) };
+            n += 1;
         }
-        while let Some(ptr) = chain.pop() {
-            self.heap.dealloc(ptr.as_ptr(), block);
+        if n == BATCH - 1 && self.groups().any(|group| group.push(addr, BATCHES)) {
+            return;
+        }
+        for i in 0..n {
+            // Publication failed, so the initialized prefix remains ours.
+            self.return_run(unsafe { links.add(i).read() }, 12);
+        }
+        self.return_run(addr, 12);
+    }
+
+    fn unpack(addr: usize, mut release: impl FnMut(usize)) {
+        for i in 0..BATCH - 1 {
+            // The caller acquired a complete batch and retains its head.
+            release(unsafe { ptr::with_exposed_provenance::<usize>(addr).add(i).read() });
         }
     }
 
-    /// None until every CPU can read its own index cheaply.
-    fn local(&self) -> Option<&Local> {
-        self.locals.get(local_cpu()?)
+    fn slow(&self, order: usize) -> Option<usize> {
+        if order <= SMALL {
+            return self.refill(order, self.local(order));
+        }
+        if order == 12 {
+            if let Some(addr) = self.groups().find_map(Cache::pop) {
+                let local = self.local(order);
+                Self::unpack(addr, |page| {
+                    if !local.push(page, depth(order)) {
+                        self.return_run(page, order);
+                    }
+                });
+                return Some(addr);
+            }
+        } else if order == 13 {
+            if let Some(addr) = self.slabs.pop() {
+                return Some(addr);
+            }
+        }
+        self.request(order)
+    }
+
+    pub fn reclaim(&self, mut free: impl FnMut(NonNull<u8>, Layout)) {
+        let mut run = |addr, order| {
+            // Zero is the empty sentinel, never an allocated block.
+            free(
+                NonNull::new(ptr::with_exposed_provenance_mut(addr)).unwrap(),
+                block(order),
+            );
+        };
+        for local in &self.local {
+            for order in MIN..=LAST {
+                local.0[order - MIN].drain(|addr| {
+                    if order <= SMALL {
+                        self.release_slot(addr, order);
+                    } else {
+                        run(addr, order);
+                    }
+                });
+            }
+        }
+        for group in &self.pages {
+            group.0.drain(|addr| {
+                Self::unpack(addr, |page| run(page, 12));
+                run(addr, 12);
+            });
+        }
+        self.slabs.drain(|addr| run(addr, 13));
+    }
+
+    pub fn trim(&self) {
+        self.reclaim(|p, layout| {
+            // Draining transfers whole supply allocations with their layouts.
+            unsafe { self.heap.dealloc(p.as_ptr(), layout) }
+        });
     }
 }
 
-unsafe impl<A: GlobalAlloc> GlobalAlloc for IrqSafeAllocator<A> {
+// Each returned block has a unique slot or run token. The layout selects
+// the same class on both paths, including over-aligned small requests.
+unsafe impl<A: Supply + Sync, const CPUS: usize> GlobalAlloc for IrqSafeAllocator<A, CPUS> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _irq = FlagsGuard::no_irq_region();
-        let Some((order, block)) = class(layout) else {
-            return unsafe { self.heap.alloc(layout) };
+        let order = order(layout);
+        if order > 12 + crate::runs::MAX_ORDER {
+            return ptr::null_mut();
+        }
+        let addr = if order <= LAST {
+            self.local(order).pop()
+        } else {
+            None
         };
-        let local = self.local();
-        if let Some(local) = local {
-            if let Some(ptr) = unsafe { local.0.lock()[order - MIN_ORDER].pop() } {
-                return ptr.as_ptr();
-            }
-        }
-        let count = if local.is_some() { depth(order) } else { 1 };
-        let mut chain = unsafe { self.take(order, block, count) };
-        let ptr = unsafe { chain.pop() };
-        if let Some(local) = local.filter(|_| chain.len != 0) {
-            // With interrupts masked, nothing can have refilled it since.
-            let magazine = &mut local.0.lock()[order - MIN_ORDER];
-            debug_assert_eq!(magazine.loaded.len, 0);
-            magazine.loaded = chain;
-        }
-        ptr.map_or(ptr::null_mut(), NonNull::as_ptr)
+        #[cfg(all(test, not(target_os = "none")))]
+        crate::heap_tests::interrupt(self, "cache");
+        ptr::with_exposed_provenance_mut(
+            addr.or_else(|| self.slow(order))
+                .or_else(|| {
+                    self.trim();
+                    self.slow(order)
+                })
+                .unwrap_or(0),
+        )
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let _irq = FlagsGuard::no_irq_region();
-        let Some((order, block)) = class(layout) else {
-            return unsafe { self.heap.dealloc(ptr, layout) };
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        let order = order(layout);
+        let addr = p.expose_provenance();
+        if order <= LAST {
+            let local = self.local(order);
+            if local.push(addr, depth(order)) {
+                return;
+            }
+            if order == 12 {
+                return self.return_page(local, addr);
+            }
+            if order <= SMALL {
+                return self.release_slot(addr, order);
+            }
+        }
+        self.return_run(addr, order);
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let Ok(new) = Layout::from_size_align(size, layout.align()) else {
+            return ptr::null_mut();
         };
-        let ptr = unsafe { NonNull::new_unchecked(ptr) };
-        let chain = if let Some(local) = self.local() {
-            unsafe { local.0.lock()[order - MIN_ORDER].push(ptr, depth(order)) }
-        } else {
-            let mut chain = Chain::EMPTY;
-            unsafe { chain.push(ptr) };
-            chain
-        };
-        if chain.len != 0 {
-            unsafe { self.put(order, block, chain) };
+        if order(layout) == order(new) {
+            return p;
+        }
+        // The original remains live on failure. A successful allocation is
+        // disjoint, and only the common prefix belongs to both layouts.
+        unsafe {
+            let dst = self.alloc(new);
+            if !dst.is_null() {
+                p.copy_to_nonoverlapping(dst, size.min(layout.size()));
+                self.dealloc(p, layout);
+            }
+            dst
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "none")))]
+mod cache_tests {
+    use super::Cache;
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static AT: Cell<(usize,bool)> = const {Cell::new((0,false))};
+        static TAKEN: Cell<usize> = const {Cell::new(0)};
+    }
+
+    pub(super) fn pause<const N: usize>(cache: &Cache<N>, step: usize) {
+        let (at, push) = AT.get();
+        if at == step {
+            AT.set((0, false));
+            if push {
+                assert!(cache.push(4, N));
+            } else {
+                TAKEN.set(cache.pop().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn restore_full_depth_after_nested_push_or_pop() {
+        for step in 1..=6 {
+            for push in [false, true] {
+                let cache = Cache::<32>::EMPTY;
+                assert!(cache.push(1, 32) && cache.push(2, 32));
+                let mut seen = vec![];
+                AT.set((step, push));
+                if step <= 3 {
+                    assert!(cache.push(3, 32));
+                } else {
+                    seen.push(cache.pop().unwrap());
+                }
+                assert_eq!(AT.get().0, 0);
+                if !push {
+                    seen.push(TAKEN.get());
+                }
+                while let Some(p) = cache.pop() {
+                    seen.push(p);
+                }
+                seen.sort_unstable();
+                let mut expected = vec![1, 2];
+                if step <= 3 {
+                    expected.push(3)
+                }
+                if push {
+                    expected.push(4)
+                }
+                assert_eq!(seen, expected);
+                for _ in 0..1000 {
+                    for p in 1..=32 {
+                        assert!(cache.push(p, 32));
+                    }
+                    assert!(!cache.push(33, 32));
+                    for _ in 0..32 {
+                        cache.pop().unwrap();
+                    }
+                    assert_eq!(cache.pop(), None);
+                }
+            }
         }
     }
 }

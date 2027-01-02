@@ -14,10 +14,8 @@ pub(super) use incremental::{Kind, Tree, Trees};
 
 type Record<'a> = (&'a [u8], &'a [u8]);
 
-/// The buddy allocator linearly scans its free lists on deallocation.
-/// Retaining two heap objects per record made dropping a sorted catalog
-/// take minutes with interrupts disabled. Keep byte offsets into one buffer
-/// so sorting moves only indices and a whole level is freed at once.
+/// Keep byte offsets into one buffer so sorting moves only indices and
+/// a whole level is freed at once.
 #[derive(Default)]
 pub(super) struct Records {
     bytes: Vec<u8>,

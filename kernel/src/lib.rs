@@ -22,6 +22,11 @@ extern crate alloc;
 pub mod error;
 #[path = "elf/headers.rs"]
 mod elf_headers;
+mod heap;
+#[path = "sync/irq_alloc.rs"]
+mod irq_alloc;
+#[path = "memory/runs.rs"]
+mod runs;
 pub mod vfs;
 
 #[cfg(target_arch = "aarch64")]
@@ -63,6 +68,10 @@ pub mod process;
 mod random;
 #[cfg(target_arch = "x86_64")]
 pub mod signal;
+#[cfg(target_arch = "aarch64")]
+mod sync {
+    pub mod mutex;
+}
 #[cfg(target_arch = "x86_64")]
 pub mod sync;
 #[cfg(target_arch = "x86_64")]

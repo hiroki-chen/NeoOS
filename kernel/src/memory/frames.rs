@@ -1,112 +1,116 @@
-//! Physical frames: a shared bitmap behind small per-CPU stacks.
-//!
-//! A fault takes one frame and munmap returns its frames one by one. The
-//! stacks exchange batches with the bitmap, so most calls touch only the
-//! local CPU's cache lines. Lock order is stack, then bitmap. Neither
-//! lock may be held while allocating from the heap, which grows from here.
-use super::BitMapAlloc;
+//! Per-CPU frame stacks. A CPU number selects a starting point only.
+//! Interrupts and remote withdrawals can leave holes below the top.
 use crate::{
     arch::cpu::{local_cpu, MAX_CPU_NUM},
     error::{Errno, KResult},
-    sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 use core::{
     ops::Range,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{
+        AtomicU32, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
+
+pub(crate) trait BitMapAlloc {
+    const CAPACITY: usize;
+    const DEFAULT: Self;
+    fn refill(&self, batch: &mut [u32]) -> usize;
+    fn release(&self, batch: &[u32]) -> KResult<()>;
+    fn alloc_contiguous(&self, size: usize, align_log2: usize) -> KResult<usize>;
+    fn insert(&self, range: Range<usize>) -> KResult<()>;
+}
 
 pub const DEPTH: usize = 64;
 pub const BATCH: usize = DEPTH / 2;
 
-/// Count pages under the same lock as the bitmap. Frames in a CPU's
-/// stack are clear in the bitmap and counted by that stack instead.
-struct Pool<B> {
-    bitmap: B,
-    total: usize,
-    free: usize,
-}
-
-impl<B: BitMapAlloc> Pool<B> {
-    fn take(&mut self) -> KResult<usize> {
-        let frame = self.bitmap.alloc()?;
-        self.free -= 1;
-        Ok(frame)
-    }
-
-    fn take_contiguous(&mut self, size: usize, align_log2: usize) -> KResult<usize> {
-        let frame = self.bitmap.alloc_contiguous(size, align_log2)?;
-        self.free -= size;
-        Ok(frame)
-    }
-
-    fn put(&mut self, frame: usize) -> KResult<()> {
-        if self.free == self.total {
-            return Err(Errno::EINVAL);
-        }
-        self.bitmap.dealloc(frame)?;
-        self.free += 1;
-        Ok(())
-    }
-}
-
-/// The lock guards the stack. Other CPUs only take it when memory runs
-/// out. `len` also lets them skip empty stacks and count free frames.
+// Frame zero uses the value one. Only the cells transfer ownership.
 #[repr(align(64))]
 struct Local {
-    len: AtomicUsize,
-    frames: Mutex<[u32; DEPTH]>,
+    top: AtomicUsize,
+    frames: [AtomicU32; DEPTH],
 }
 
 impl Local {
     const fn new() -> Self {
         Self {
-            len: AtomicUsize::new(0),
-            frames: Mutex::new([0; DEPTH]),
+            top: AtomicUsize::new(0),
+            frames: [const { AtomicU32::new(0) }; DEPTH],
         }
     }
 
-    fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
+    fn take(&self, i: usize) -> Option<usize> {
+        // Acquire the frame published by refill or deallocation.
+        (self.frames[i].swap(0, Acquire) as usize).checked_sub(1)
     }
 
-    fn set_len(&self, len: usize) {
-        self.len.store(len, Ordering::Relaxed);
+    fn pop(&self) -> Option<usize> {
+        let mut pos = self.top.load(Relaxed);
+        while pos > 0 {
+            pos -= 1;
+            if let Some(frame) = self.take(pos) {
+                self.top.store(pos, Relaxed);
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    fn push(&self, frame: usize) -> bool {
+        // Step over returns above a stale hint. Overflow empties both
+        // halves, including holes left by an interrupt or remote drain.
+        for pos in self.top.load(Relaxed)..DEPTH {
+            if self.frames[pos]
+                .compare_exchange(0, frame as u32 + 1, Release, Relaxed)
+                .is_ok()
+            {
+                self.top.store(pos + 1, Relaxed);
+                return true;
+            }
+        }
+        false
     }
 }
 
 pub struct FrameAllocator<B> {
-    pool: Mutex<Pool<B>>,
+    pool: B,
+    total: AtomicUsize,
+    free: AtomicUsize,
     locals: [Local; MAX_CPU_NUM],
 }
 
 impl<B: BitMapAlloc> FrameAllocator<B> {
     pub const fn new() -> Self {
-        assert!(B::CAPBILITY <= u32::MAX as usize);
+        assert!(B::CAPACITY <= u32::MAX as usize);
         Self {
-            pool: Mutex::new(Pool {
-                bitmap: B::DEFAULT,
-                total: 0,
-                free: 0,
-            }),
+            pool: B::DEFAULT,
+            total: AtomicUsize::new(0),
+            free: AtomicUsize::new(0),
             locals: [const { Local::new() }; MAX_CPU_NUM],
         }
     }
 
     pub fn insert(&self, range: Range<usize>) -> KResult<()> {
         let pages = range.len();
-        let mut pool = self.pool.lock();
-        pool.bitmap.insert(range)?;
-        pool.total += pages;
-        pool.free += pages;
+        self.pool.insert(range)?;
+        self.total.fetch_add(pages, Relaxed);
+        self.credit(pages);
         Ok(())
     }
 
-    /// Total and free frames. Batches move with the bitmap lock held, so
-    /// this never misses or double counts a frame that is in transit.
+    // Only crossing the allocator boundary affects the count. Credit
+    // before publishing and debit after claiming. Ownership synchronizes
+    // through the run or stack, never through these statistics.
     pub fn counts(&self) -> (usize, usize) {
-        let pool = self.pool.lock();
-        let cached: usize = self.locals.iter().map(Local::len).sum();
-        (pool.total, pool.free + cached)
+        (self.total.load(Relaxed), self.free.load(Relaxed))
+    }
+
+    pub fn debit(&self, pages: usize) {
+        self.free.fetch_sub(pages, Relaxed);
+    }
+
+    pub fn credit(&self, pages: usize) {
+        self.free.fetch_add(pages, Relaxed);
     }
 
     /// None until every CPU can read its own index cheaply.
@@ -114,94 +118,94 @@ impl<B: BitMapAlloc> FrameAllocator<B> {
         self.locals.get(local_cpu()?)
     }
 
+    #[inline]
     pub fn alloc(&self) -> KResult<usize> {
-        let Some(local) = self.local() else {
-            return self.pool.lock().take();
+        if let Some(local) = self.local() {
+            if let Some(frame) = local.pop().or_else(|| self.refill(local)) {
+                self.debit(1);
+                return Ok(frame);
+            }
+        }
+        self.alloc_contiguous(1, 0)
+    }
+
+    #[inline(never)]
+    fn refill(&self, local: &Local) -> Option<usize> {
+        let mut batch = [0; BATCH];
+        // Leave the last few frames visible to an interrupt before
+        // this CPU can publish its refill.
+        let limit = if self.free.load(Relaxed) <= BATCH {
+            1
+        } else {
+            BATCH
         };
-        {
-            let mut frames = local.frames.lock();
-            let mut len = local.len();
-            if len == 0 {
-                let mut pool = self.pool.lock();
-                while len < BATCH {
-                    let Ok(frame) = pool.take() else { break };
-                    frames[len] = frame as u32;
-                    len += 1;
-                }
-                local.set_len(len);
-            }
-            if len != 0 {
-                local.set_len(len - 1);
-                return Ok(frames[len - 1] as usize);
+        let n = self.pool.refill(&mut batch[..limit]);
+        for i in 1..n {
+            if !local.push(batch[i] as usize) {
+                self.pool.release(&batch[i..n]).expect("duplicate frame");
+                break;
             }
         }
-        self.steal()
+        (n != 0).then_some(batch[0] as usize)
     }
 
-    /// The bitmap is empty. Use up the frames cached by other CPUs before
-    /// failing. One of them may also have returned a batch in the meantime.
-    fn steal(&self) -> KResult<usize> {
-        for local in self.locals.iter().filter(|local| local.len() != 0) {
-            let frames = local.frames.lock();
-            let len = local.len();
-            if len != 0 {
-                local.set_len(len - 1);
-                return Ok(frames[len - 1] as usize);
-            }
-        }
-        self.pool.lock().take()
-    }
-
+    #[inline(never)]
     pub fn alloc_contiguous(&self, size: usize, align_log2: usize) -> KResult<usize> {
-        let result = self.pool.lock().take_contiguous(size, align_log2);
-        // A cached frame can be the only hole in an otherwise free range.
-        if result.is_err() && self.drain() != 0 {
-            return self.pool.lock().take_contiguous(size, align_log2);
-        }
-        result
+        let frame = self.pool.alloc_contiguous(size, align_log2).or_else(|_| {
+            self.drain();
+            self.pool.alloc_contiguous(size, align_log2)
+        })?;
+        self.debit(size);
+        Ok(frame)
     }
 
-    /// Return every cached frame to the bitmap and report how many.
-    fn drain(&self) -> usize {
-        let mut count = 0;
-        for local in self.locals.iter().filter(|local| local.len() != 0) {
-            let frames = local.frames.lock();
-            let mut pool = self.pool.lock();
-            let len = local.len();
-            for &frame in &frames[..len] {
-                pool.put(frame as usize).expect("frame freed twice");
+    pub fn drain(&self) {
+        for local in &self.locals {
+            self.flush(local).expect("frame freed twice");
+        }
+    }
+
+    fn flush(&self, local: &Local) -> KResult<()> {
+        local.top.store(0, Relaxed);
+        self.release(local, 0).and(self.release(local, BATCH))
+    }
+
+    fn release(&self, local: &Local, start: usize) -> KResult<()> {
+        let mut batch = [0; BATCH];
+        let mut n = 0;
+        for i in start..start + BATCH {
+            if local.frames[i].load(Relaxed) != 0 {
+                if let Some(frame) = local.take(i) {
+                    batch[n] = frame as u32;
+                    n += 1;
+                }
             }
-            local.set_len(0);
-            count += len;
         }
-        count
+        self.pool.release(&batch[..n])
     }
 
-    /// The bitmap rejects a frame that is already free. For a cached frame
-    /// that check, and the resulting error, wait until its batch returns.
+    /// A double free of a cached frame may surface at batch return.
     pub fn dealloc(&self, frame: usize) -> KResult<()> {
-        if frame >= B::CAPBILITY {
+        if frame >= B::CAPACITY {
             return Err(Errno::EINVAL);
         }
-        let Some(local) = self.local() else {
-            return self.pool.lock().put(frame);
-        };
-        let mut frames = local.frames.lock();
-        let mut len = local.len();
-        debug_assert!(!frames[..len].contains(&(frame as u32)));
-        let mut result = Ok(());
-        if len == DEPTH {
-            // Keep the recently used half, which may still be in cache.
-            let mut pool = self.pool.lock();
-            for &old in &frames[..BATCH] {
-                result = result.and(pool.put(old as usize));
+        self.credit(1);
+        let result = if let Some(local) = self.local() {
+            if local.push(frame) {
+                return Ok(());
             }
-            frames.copy_within(BATCH.., 0);
-            len -= BATCH;
-            local.set_len(len);
+            let result = self.flush(local);
+            if !local.push(frame) {
+                result.and(self.pool.release(&[frame as u32]))
+            } else {
+                result
+            }
+        } else {
+            self.pool.release(&[frame as u32])
+        };
+        if result.is_err() {
+            self.debit(1);
         }
-        frames[len] = frame as u32;
-        local.set_len(len + 1);
         result
     }
 }

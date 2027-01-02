@@ -1,5 +1,4 @@
 pub mod futex;
-pub mod irq_alloc;
 pub mod mutex;
 pub mod once;
 pub mod raw_mutex;

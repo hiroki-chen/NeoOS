@@ -205,8 +205,8 @@ fn advance(table: &Shift, delta: u32) -> u32 {
 }
 
 // The payload remains in the exact-sized snapshot taken before locking.
-// Keeping headers and padding separate also avoids a second buddy block
-// for power-of-two writes. Only the DMA transfer joins the fragments.
+// Keep headers and padding separate so power-of-two writes stay in the
+// same size class. Only the DMA transfer joins the fragments.
 pub(super) struct Record {
     header: [u8; HEADER],
     pub(super) payload: Vec<u8>,

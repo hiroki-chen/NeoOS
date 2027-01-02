@@ -79,9 +79,10 @@ while a guest is running. The x86 disk and firmware are separate.
    [boot.S](../kernel/src/arch/aarch64/boot.S) accepts EL1 or EL2, selects
    EL1h, clears BSS, applies relative relocations and installs VBAR_EL1.
 2. The [virt platform](../kernel/src/platform/aarch64.rs) maps the kernel,
-   device windows and FDT, starts PL011 and enables the heap. The FDT supplies
-   RAM information, the PSCI conduit and VirtIO-MMIO register banks. The
-   driver uses identity-mapped coherent DMA without an IOMMU.
+   device windows and FDT, starts PL011 and enables the [kernel heap](heap.md)
+   in the 8 MiB linker reservation. The FDT supplies RAM information,
+   the PSCI conduit and VirtIO-MMIO register banks. The driver uses
+   identity-mapped coherent DMA without an IOMMU.
 3. NeoOS opens [SFS](../kernel/src/fs/sfs/mod.rs) and reads the ELF64
    headers through a [shared parser](../kernel/src/elf/headers.rs).
    The ARM loader accepts a static AArch64 executable with disjoint pages

@@ -13,42 +13,50 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
 
-pub trait BitMapAlloc {
-    const CAPBILITY: usize;
-    const DEFAULT: Self;
-    fn alloc(&mut self) -> KResult<usize>;
-    fn alloc_contiguous(&mut self, size: usize, align_log2: usize) -> KResult<usize>;
-    fn dealloc(&mut self, key: usize) -> KResult<()>;
-    fn insert(&mut self, range: Range<usize>) -> KResult<()>;
-}
-
 #[path = "../../kernel/src/memory/frames.rs"]
 mod frames;
-use frames::{FrameAllocator, BATCH, DEPTH};
+use frames::{BitMapAlloc, FrameAllocator, BATCH, DEPTH};
+#[path = "../../kernel/src/memory/physical.rs"]
+pub(crate) mod physical;
 
-struct Bits(BTreeSet<usize>);
+use crate::sync::mutex::SpinLockNoInterrupt as Mutex;
+struct Bits(Mutex<BTreeSet<usize>>);
 
 impl BitMapAlloc for Bits {
-    const CAPBILITY: usize = 512;
-    const DEFAULT: Self = Self(BTreeSet::new());
-    fn alloc(&mut self) -> KResult<usize> {
+    const CAPACITY: usize = 512;
+    const DEFAULT: Self = Self(Mutex::new(BTreeSet::new()));
+    fn refill(&self, batch: &mut [u32]) -> usize {
+        let mut set = self.0.lock();
         assert_eq!(IRQ.get(), 0);
-        self.0.pop_first().ok_or(Errno::ENOMEM)
+        let n = set.len().min(batch.len());
+        for f in &mut batch[..n] {
+            *f = set.pop_first().unwrap() as u32;
+        }
+        n
     }
-    fn alloc_contiguous(&mut self, size: usize, align_log2: usize) -> KResult<usize> {
-        let start = (0..Self::CAPBILITY)
+    fn release(&self, batch: &[u32]) -> KResult<()> {
+        let mut set = self.0.lock();
+        assert_eq!(IRQ.get(), 0);
+        let mut result = Ok(());
+        for &f in batch.iter() {
+            if !set.insert(f as usize) {
+                result = Err(Errno::EINVAL);
+            }
+        }
+        result
+    }
+    fn alloc_contiguous(&self, size: usize, align_log2: usize) -> KResult<usize> {
+        let mut set = self.0.lock();
+        assert_eq!(IRQ.get(), 0);
+        let start = (0..Self::CAPACITY)
             .step_by(1 << align_log2)
-            .find(|&i| self.0.range(i..i + size).count() == size)
+            .find(|&i| set.range(i..i + size).count() == size)
             .ok_or(Errno::ENOMEM)?;
-        self.0.retain(|i| !(start..start + size).contains(i));
+        set.retain(|i| !(start..start + size).contains(i));
         Ok(start)
     }
-    fn dealloc(&mut self, key: usize) -> KResult<()> {
-        assert_eq!(IRQ.get(), 0);
-        self.0.insert(key).then_some(()).ok_or(Errno::EINVAL)
-    }
-    fn insert(&mut self, range: Range<usize>) -> KResult<()> {
-        self.0.extend(range);
+    fn insert(&self, range: Range<usize>) -> KResult<()> {
+        self.0.lock().extend(range);
         Ok(())
     }
 }
@@ -108,7 +116,7 @@ fn contiguous_allocation_recovers_frames_cached_by_any_cpu() {
 #[test]
 fn invalid_frees_are_reported_at_the_latest_with_their_batch() {
     let pool = pool(4 * DEPTH);
-    assert_eq!(pool.dealloc(Bits::CAPBILITY), Err(Errno::EINVAL));
+    assert_eq!(pool.dealloc(Bits::CAPACITY), Err(Errno::EINVAL));
     let live: Vec<_> = (0..3 * DEPTH).map(|_| pool.alloc().unwrap()).collect();
     let (twice, rest) = live.split_first().unwrap();
     let (first, second) = rest.split_at(DEPTH);
@@ -178,4 +186,80 @@ fn concurrent_cpus_never_share_a_frame_or_lose_count() {
     });
     assert_eq!(pool.counts(), (FRAMES, FRAMES));
     assert_eq!(pool.alloc_contiguous(FRAMES, 0), Ok(0));
+}
+
+#[test]
+fn heap_growth_recovers_cached_frames_and_returns_loans() {
+    use crate::{heap, runs::PAGE};
+    use physical::FRAMES;
+    use std::alloc::{GlobalAlloc, Layout};
+    // Boot storage and the emulated direct map outlive the static indexes.
+    #[repr(align(4096))]
+    struct Boot([u8; 2 * PAGE]);
+    static mut BOOT: Boot = Boot([0; 2 * PAGE]);
+    const PAGES: usize = 256;
+    let map = Box::leak(Box::new(crate::heap_support::Arena::new(PAGES * PAGE)));
+    // This is the only test using the two boot indexes. Install them
+    // before use and exclude all metadata pages from the physical pool.
+    let reserved = unsafe {
+        heap::init((&raw mut BOOT).expose_provenance(), 2 * PAGE);
+        physical::init_frame_index(map.base, PAGES, 0..PAGES).unwrap()
+    };
+    FRAMES.insert(0..reserved.start).unwrap();
+    let total = reserved.start;
+    assert_eq!(FRAMES.counts(), (total, total));
+    let boot = Layout::from_size_align(PAGE, PAGE).unwrap();
+    let large = Layout::from_size_align(128 * PAGE, 128 * PAGE).unwrap();
+    let page = Layout::from_size_align(PAGE, PAGE).unwrap();
+    // Hold both boot pages, then split the only suitable aligned run
+    // among the frame stacks of two CPUs.
+    let mut held = Vec::new();
+    for cpu in [0, 1] {
+        CPU.set(cpu);
+        // Both live pointers are released below with their original layout.
+        let p = unsafe { heap::ALLOCATOR.alloc(boot) };
+        assert!(!p.is_null());
+        held.push(p);
+    }
+    assert_eq!(FRAMES.counts(), (total, total));
+    let mut frames = Vec::new();
+    for _ in 0..total {
+        frames.push(FRAMES.alloc().unwrap());
+    }
+    assert_eq!(FRAMES.counts(), (total, 0));
+    for &f in &frames {
+        if f < 128 {
+            CPU.set(f % 2);
+            FRAMES.dealloc(f).unwrap();
+        }
+    }
+    assert_eq!(FRAMES.counts(), (total, 128));
+    // The full aligned run spans both frame stacks.
+    let p = unsafe { heap::ALLOCATOR.alloc(large) };
+    assert_eq!(p.addr(), map.base);
+    assert_eq!(FRAMES.counts(), (total, 0));
+    // This allocation bypasses the page caches on return.
+    unsafe { heap::ALLOCATOR.dealloc(p, large) };
+    assert_eq!(FRAMES.counts(), (total, 128));
+    // A cached heap page is charged until the cache is drained.
+    let p = unsafe { heap::ALLOCATOR.alloc(page) };
+    assert!(!p.is_null());
+    unsafe { heap::ALLOCATOR.dealloc(p, page) };
+    assert_eq!(FRAMES.counts(), (total, 127));
+    for p in held {
+        // Return the two boot pages, which are outside physical accounting.
+        unsafe { heap::ALLOCATOR.dealloc(p, boot) };
+    }
+    heap::trim();
+    assert_eq!(FRAMES.counts(), (total, 128));
+    for f in frames.into_iter().filter(|&f| f >= 128) {
+        FRAMES.dealloc(f).unwrap();
+    }
+    assert_eq!(FRAMES.counts(), (total, total));
+    assert_eq!(FRAMES.alloc_contiguous(total, 0), Ok(0));
+    assert_eq!(FRAMES.counts(), (total, 0));
+    for f in 0..total {
+        FRAMES.dealloc(f).unwrap();
+    }
+    assert_eq!(FRAMES.counts(), (total, total));
 }
