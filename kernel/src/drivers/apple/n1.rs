@@ -1,7 +1,8 @@
 //! The PCIe port of the N1, which provides Wi-Fi and Bluetooth in recent
 //! MacBooks. iBoot leaves the port without power and the chip in reset.
 //! bring_up() starts both, up to the point where the boot ROM of the N1
-//! answers and waits for its firmware.
+//! answers and waits for its firmware. The chip only runs the firmware after
+//! restart_link().
 //!
 //! The order of the accesses is that of macOS on the J716s, as recorded in
 //! contrib/pending/hv/captures/DECODE-N1-DEEP-20261109.md of
@@ -12,7 +13,7 @@
 //!
 //! This file only depends on core so that tools/n1.rs can test it on the host.
 use super::smc::{self, Failure, Smc};
-use core::fmt::Arguments;
+use core::{fmt::Arguments, future::Future};
 
 /// The register ranges, in the order of the device tree.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,7 +23,7 @@ pub enum Block {
     Gpio,
     /// Configuration space of the root port.
     Root,
-    /// Configuration space of the first function of the N1.
+    /// Configuration space of the N1, with FUNCTION bytes for each function.
     Endpoint,
     /// Shared by all ports of the controller, like the next two.
     Common,
@@ -35,18 +36,25 @@ pub enum Block {
     Supply,
     /// Translates the addresses that the N1 accesses.
     Dart,
-    /// Registers of the N1 itself. They only exist after loader::start() has
-    /// assigned their address. All other blocks belong to the Mac.
-    Rom,
+    /// Registers of the N1 itself, 64 KiB for each function. They only exist
+    /// after the loader has assigned their address. All other blocks belong to
+    /// the Mac.
+    Chip,
 }
 
-pub const BLOCKS: usize = Block::Rom as usize + 1;
+pub const BLOCKS: usize = Block::Chip as usize + 1;
+pub const FUNCTION: usize = 0x1000;
 
 pub trait Host {
     fn read(&self, block: Block, offset: usize) -> u32;
     fn write(&self, block: Block, offset: usize, value: u32);
     /// Wait, starting when all earlier writes have arrived.
     fn delay(&self, microseconds: u64);
+    /// Let others use the processor for at least this time.
+    fn sleep(&self, milliseconds: u64) -> impl Future<Output = ()> + Send;
+    /// Keep the order of all accesses to memory and registers before and after
+    /// this.
+    fn sync(&self);
     fn log(&self, text: Arguments);
 }
 
@@ -76,6 +84,9 @@ const RESET_STATUS: usize = 0xa8;
 const LINK_STATUS: usize = 0x208;
 const LINK_UP: u32 = 1;
 const LINK_BUSY: u32 = 1 << 2;
+/// The chip has agreed to lose the link.
+const LINK_ASLEEP: u32 = 1 << 6;
+const INTERRUPTS: usize = 0x100;
 const CLOCKS: usize = 0x800;
 const PORT_STATUS: usize = 0x804;
 const PORT_RESET: usize = 0x82c;
@@ -83,16 +94,25 @@ const PORT_RESET: usize = 0x82c;
 const STREAMS: usize = 0x3000;
 const MESSAGES: usize = 0x3800;
 
-// Registers of the root port.
+// Registers of the root port and of the N1.
+pub const COMMAND: usize = 4;
+/// The bits of the command that allow accesses and DMA.
+pub const MEMORY: u32 = 2;
+pub const DMA: u32 = 4;
 const BUSES: usize = 0x18;
 /// The control of the link, with its status in the upper half.
 const ROOT_LINK: usize = 0x80;
 /// The data link layer is active.
 const DATA_LINK: u32 = 1 << 29;
 
+// Identifiers of capabilities.
+const POWER: u32 = 1;
+pub const MESSAGE_INTERRUPTS: u32 = 5;
+const PCIE: u32 = 0x10;
+
 const PORT_DEFAULTS: [(usize, u32); 13] = [
     (0x088, 0x110),
-    (0x100, 0xffff_ffff),
+    (INTERRUPTS, 0xffff_ffff),
     (0x148, 0xffff_ffff),
     (0x210, 0xffff_ffff),
     (LINK_CONTROL, 0),
@@ -323,7 +343,105 @@ impl<H: Host> Registers<'_, H> {
         self.wait("the link carries no data", data, (DATA_LINK, DATA_LINK), 0)
     }
 
-    fn identify(&self) -> Result<(), Failure> {
+    /// The offset and the first register of a capability of a function.
+    pub fn capability(&self, function: usize, id: u32) -> Option<(usize, u32)> {
+        let read = |offset| self.read(Block::Endpoint, function * FUNCTION + offset);
+        let mut offset = read(0x34) as usize & 0xfc;
+        // The list cannot be longer than the space for it.
+        for _ in 0..48 {
+            if offset < 0x40 {
+                break;
+            }
+            let register = read(offset);
+            if register & 0xff == id {
+                return Some((offset, register));
+            }
+            offset = register as usize >> 8 & 0xfc;
+        }
+        None
+    }
+
+    /// Stop the DMA of the N1 and let it sleep.
+    fn suspend(&self) -> Result<(), Failure> {
+        self.check_link()?;
+        let find = |id| self.capability(0, id);
+        let (power, _) = find(POWER).ok_or("the N1 has no power states")?;
+        let (pcie, _) = find(PCIE).ok_or("the N1 is not a PCIe device")?;
+        let chip = Block::Endpoint;
+        self.write(chip, COMMAND, MEMORY);
+        let pending = (chip, pcie + 8);
+        self.wait(
+            "the DMA of the N1 stays active",
+            pending,
+            (1 << 21, 0),
+            1000,
+        )?;
+        // The last power state, from which the chip may wake the link.
+        self.change(chip, power + 4, 1 << 15, 1 << 8 | 3);
+        self.0.delay(10_000);
+        Ok(())
+    }
+
+    /// Give a function its full power state. This can reset its registers.
+    pub fn wake(&self, function: usize) {
+        if let Some((power, _)) = self.capability(function, POWER) {
+            let state = function * FUNCTION + power + 4;
+            self.change(Block::Endpoint, state, 1 << 15 | 1 << 8 | 3, 0);
+            // The time that PCIe allows for this.
+            self.0.delay(10_000);
+        }
+    }
+
+    /// Stop what enable_port() and start_link() have started.
+    fn disable_port(&self) -> Result<(), Failure> {
+        let (port, root, lanes) = (Block::Port, Block::Root, Block::Lanes);
+        self.write(root, COMMAND, 0);
+        self.change(root, BUSES, 0xff_ffff, 0);
+        // Tell the chip that the link goes down.
+        self.change(port, CLOCKS, 0, 1 << 8);
+        self.write(port, 0x88, 0x11);
+        self.wait(
+            "the N1 does not release the link",
+            (port, 0x88),
+            (1, 0),
+            500,
+        )?;
+        let asleep = (LINK_ASLEEP, LINK_ASLEEP);
+        let status = (port, LINK_STATUS);
+        if let Err(failure) = self.wait("the link stays awake", status, asleep, 500) {
+            // The reset also ends it.
+            self.0.log(format_args!("{failure}"));
+        }
+        self.change(Block::Gpio, RESET_PAD, PAD_MODE, PAD_LOW);
+        self.change(lanes, 0, 1 << 31, 0);
+
+        if self.read(port, PORT_STATUS) & 4 == 0 {
+            self.wait("the port does not stop", (port, 0x820), (4, 4), 10)?;
+        }
+        let idle = |now| now & 0x1ff == 0 || now & 0xff_0000 == 0;
+        self.poll("the port stays active", (port, 0x820), idle, 10)?;
+        self.change(port, 0x13c, 0, 1 << 8);
+        let awake = |now| now & 0x3f != 0x14;
+        self.poll("the link stays idle", (root, 0x728), awake, 5)?;
+        let status = (port, RESET_STATUS);
+        self.wait("the port is in reset", status, (1, 1), 10)?;
+        self.change(port, PORT_RESET, 0, 1 << 24);
+        self.wait("the port refuses the reset", status, (1 << 16, 1 << 16), 20)?;
+        for (clear, set) in [(0, 1 << 16), (1, 0), (1 << 24, 0)] {
+            self.change(port, PORT_RESET, clear, set);
+            self.0.delay(1);
+        }
+        self.change(port, 0x13c, 1 << 8, 0);
+
+        for (clear, set) in [(1 << 10, 0), (1 << 9, 0), (0, 1 << 4), (1, 0), (2, 0)] {
+            self.change(lanes, 0, clear, set);
+        }
+        self.write(port, INTERRUPTS, u32::MAX);
+        self.change(port, CLOCKS, 1, 0);
+        self.wait("the port stays ready", (port, PORT_STATUS), (1, 0), 250)
+    }
+
+    fn identify(&self) -> Result<u32, Failure> {
         self.check_link()?;
         let link = self.read(Block::Root, ROOT_LINK) >> 16;
         let (speed, width) = (link & 15, link >> 4 & 0x3f);
@@ -344,8 +462,7 @@ impl<H: Host> Registers<'_, H> {
             self.0.delay(10_000);
         }
         match id {
-            BOOT_ROM => Ok(()),
-            RUNNING => Err("the N1 still runs its old firmware".into()),
+            BOOT_ROM | RUNNING => Ok(id),
             id if id & 0xffff == 0x106b => Err(Failure("the device is not an N1", Some(id.into()))),
             id => Err(Failure("no device on the link", Some(id.into()))),
         }
@@ -376,7 +493,24 @@ pub fn bring_up<H: Host, S: smc::Host>(host: &H, mut smc: Smc<S>) -> Result<(), 
     registers.enable_port()?;
     registers.configure_root()?;
     registers.start_link()?;
-    registers.identify()?;
+    if registers.identify()? != BOOT_ROM {
+        return Err("the N1 still runs its old firmware".into());
+    }
     host.log(format_args!("found 106b:1900, the N1 waits for firmware"));
     Ok(())
+}
+
+/// Start the link again, but leave the power of the chip on. That makes a chip
+/// with firmware run it. Afterwards the N1 sleeps and has lost its addresses.
+///
+/// The order is the one in which macOS gives up this port and starts it again.
+/// This can take two seconds.
+pub fn restart_link<H: Host>(host: &H) -> Result<(), Failure> {
+    let registers = Registers(host);
+    registers.suspend()?;
+    registers.disable_port()?;
+    registers.enable_port()?;
+    registers.configure_root()?;
+    registers.start_link()?;
+    registers.identify().map(|_| ())
 }

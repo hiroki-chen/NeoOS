@@ -1,17 +1,20 @@
-//! Devices of Apple Silicon. asc, keyboard, power and wifi access the registers
-//! and the rest of the kernel. The other files only depend on core, so that the
-//! tests in tools can run them on the host.
+//! Devices of Apple Silicon. asc, keyboard, power, wifi and wlan access the
+//! registers and the rest of the kernel. The other files only depend on core,
+//! so that the tests in tools can run them on the host.
 mod asc;
 mod dart;
+mod ipc;
 pub mod keyboard;
 mod loader;
 mod mtp;
 mod n1;
 pub mod power;
+mod radio;
 mod rtkit;
 mod shutdown;
 mod smc;
 pub mod wifi;
+mod wlan;
 
 use crate::arch::{interrupt::timer, mmio};
 use core::time::Duration;
@@ -34,5 +37,4 @@ fn delay(microseconds: u64) {
 /// interrupts.
 pub fn poll() {
     keyboard::poll();
-    wifi::poll();
 }

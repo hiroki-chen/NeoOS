@@ -1,6 +1,7 @@
 //! Hands the firmware to the boot ROM of the N1, which waits for it after
 //! n1::bring_up(). The ROM fetches the file from memory by itself and checks
-//! its signature.
+//! its signature. After n1::restart_link() the chip consists of three
+//! functions, which control it and provide Wi-Fi and Bluetooth.
 //!
 //! What the ROM expects was learned from the Linux driver in
 //! contrib/validated/aurora/series/patches/0036 and from the report in
@@ -10,19 +11,27 @@
 //! This file only depends on core so that tools/n1.rs can test it on the host.
 use super::{
     dart::{self, PAGE},
-    n1::{Block, Host, Registers},
+    ipc::{self, Area, Function},
+    n1::{Block, Host, Registers, COMMAND, DMA, FUNCTION, MEMORY, MESSAGE_INTERRUPTS},
     smc::Failure,
 };
+use core::sync::atomic::AtomicU16;
 
 /// The address of our memory for the chip. It is outside of the window of the
 /// bridge, and the DART needs a multiple of dart::SPAN.
 const BUS: u64 = 0xf000_0000;
-/// The stream of the first function. The boot loader bypasses others.
-const STREAM: usize = 1;
+/// The registers of the first function, as the chip sees their address.
+const REGISTERS: u32 = 0x8200_0000;
+/// The functions that the firmware adds, and the failure without them.
+const FUNCTIONS: [(u32, &str); 2] = [
+    (0x1902_106b, "the N1 has no Wi-Fi function"),
+    (0x1903_106b, "the N1 has no Bluetooth function"),
+];
 
 // The memory holds the tables of the DART, a page for the descriptor, a page
-// for message interrupts and then the file. The chip cannot see the tables.
-const TABLES: usize = dart::tables(2 * PAGE + LARGEST);
+// for message interrupts, the file, and what the firmware shares with us. The
+// chip cannot see the tables.
+const TABLES: usize = dart::tables(2 * PAGE + LARGEST + ipc::MEMORY);
 const DESCRIPTOR: usize = TABLES * PAGE;
 const MESSAGES: usize = DESCRIPTOR + PAGE;
 /// Where the file starts.
@@ -31,31 +40,39 @@ const LARGEST: usize = 64 << 20;
 
 /// The descriptor takes the length in units of this.
 const UNIT: usize = 4096;
-const DESCRIPTOR_SIZE: u32 = 0x20;
+pub const DESCRIPTOR_SIZE: u32 = 0x20;
 const MAGIC: &[u8] = b"rkosftab";
 
 // Registers of the boot ROM.
-const STAGE: usize = 0x8000;
+pub const STAGE: usize = 0x8000;
 const LOADED: u32 = 4;
 const ANSWER: usize = 0x8040;
 const ACCEPTED: u32 = 1;
 const PLATFORM: usize = 0x807c;
 /// The board and the chip of the Mac.
 const J716S: u32 = 0xc_6050;
+/// Where the descriptor is, and its size.
+pub const DESCRIPTOR_ADDRESS: usize = 0x8044;
 const START: usize = 0x9000;
-
-// Configuration space.
-const COMMAND: usize = 4;
-const MEMORY_AND_DMA: u32 = 6;
-const CAPABILITIES: usize = 0x34;
-const MESSAGE_INTERRUPTS: u32 = 5;
 
 /// The physically contiguous memory for a file of this size.
 pub fn memory_size(file: usize) -> Result<usize, Failure> {
     if !(0x30..=LARGEST).contains(&file) {
         return Err(Failure("the firmware has a wrong size", Some(file as u64)));
     }
-    Ok(FILE + file.next_multiple_of(PAGE))
+    Ok(FILE + file.next_multiple_of(PAGE) + ipc::MEMORY)
+}
+
+/// The parts of the memory that are left after start(): the descriptor, the
+/// file, and the rest, which is still unused.
+pub fn split(memory: &'static [AtomicU16], file: usize) -> [Area; 3] {
+    let visible = Area::new(&memory[DESCRIPTOR / 2..], BUS);
+    let (file, rest) = (FILE - DESCRIPTOR, file.next_multiple_of(PAGE));
+    [
+        visible.part(0, PAGE),
+        visible.part(file, rest),
+        visible.part(file + rest, ipc::MEMORY),
+    ]
 }
 
 /// The ROM only reports that it refuses a file. Find the usual reason first.
@@ -71,11 +88,12 @@ pub fn check_file(file: &[u8]) -> Result<(), Failure> {
     if manifest == 0 || size == 0 || manifest.saturating_add(size) > file.len() {
         return Err("the firmware has no manifest".into());
     }
+    ipc::find_seed(file.len(), word)?;
     Ok(())
 }
 
 impl<H: Host> Registers<'_, H> {
-    /// Give the chip its addresses. Nothing else is on this bus.
+    /// Open the way to the chip. Nothing else is on this bus.
     fn open_window(&self) -> Result<(), Failure> {
         let root = Block::Root;
         // The bridge passes on 33 MiB from 0x8000_0000, which the processor
@@ -86,57 +104,71 @@ impl<H: Host> Registers<'_, H> {
         self.write(root, 0x24, 0x8200_8000);
         let range = (0xfff0_fff0, 0x8200_8000);
         self.wait("the bridge has no window", (root, 0x24), range, 0)?;
-        // The large area first, because its size is also its alignment.
-        for (bar, address) in [(0x20, 0x8000_0000), (0x10, 0x8200_0000)] {
-            self.write(Block::Endpoint, bar, address);
-            let place = (Block::Endpoint, bar);
-            self.wait("the N1 refuses its address", place, (!15, address), 0)?;
-            // This is the upper half of a 64-bit address.
-            if self.read(Block::Endpoint, bar) & 6 == 4 {
-                self.write(Block::Endpoint, bar + 4, 0);
-            }
+        self.write(root, COMMAND, MEMORY | DMA);
+        // This area has 32 MiB, which is also its alignment.
+        self.assign(0, 0x20, 0x8000_0000)
+    }
+
+    fn assign(&self, function: usize, bar: usize, address: u32) -> Result<(), Failure> {
+        let bar = function * FUNCTION + bar;
+        self.write(Block::Endpoint, bar, address);
+        let place = (Block::Endpoint, bar);
+        self.wait("the N1 refuses its address", place, (!15, address), 0)?;
+        // This is the upper half of a 64-bit address.
+        if self.read(Block::Endpoint, bar) & 6 == 4 {
+            self.write(Block::Endpoint, bar + 4, 0);
         }
-        // The chip gets its stream by its bus number.
-        let stream = 1 << 31 | (STREAM as u32) << 16 | 0x100;
-        self.write(Block::Port, 0x3004, stream);
-        let place = (Block::Port, 0x3004);
-        self.wait("the port refuses the stream", place, (u32::MAX, stream), 0)?;
-        self.write(root, COMMAND, MEMORY_AND_DMA);
         Ok(())
     }
 
-    /// Send the message interrupts of the chip to our memory. There is no
-    /// driver for the interrupt controller yet, and the ROM may wait until it
-    /// can send one.
-    fn redirect_messages(&self) -> Result<(), Failure> {
-        let read = |offset| self.read(Block::Endpoint, offset);
-        let mut offset = read(CAPABILITIES) as usize & 0xfc;
-        // The list cannot be longer than the space for it.
-        for _ in 0..48 {
-            if offset < 0x40 {
-                break;
-            }
-            let capability = read(offset);
-            if capability & 0xff != MESSAGE_INTERRUPTS {
-                offset = capability as usize >> 8 & 0xfc;
-                continue;
-            }
-            let address = BUS + (MESSAGES - DESCRIPTOR) as u64;
-            self.write(Block::Endpoint, offset + 4, address as u32);
-            // The data follows the address, which can have two halves.
-            let mut data = offset + 8;
-            if capability & 1 << 23 != 0 {
-                self.write(Block::Endpoint, data, (address >> 32) as u32);
-                data += 4;
-            }
-            self.change(Block::Endpoint, data, 0xffff, 0);
-            // As many as the chip wants, but at most four.
-            let count = (capability >> 17 & 7).min(2);
-            let enabled = capability & !(7 << 20) | count << 20 | 1 << 16;
-            self.write(Block::Endpoint, offset, enabled);
-            return Ok(());
+    /// Give a function its registers and the access to our memory. `tables` is
+    /// the address of the tables, unless the DART already knows it. The
+    /// function can send 2^`messages` different interrupts.
+    fn open(&self, function: usize, tables: Option<u64>, messages: u32) -> Result<(), Failure> {
+        self.wake(function);
+        let registers = REGISTERS + (function << 16) as u32;
+        self.assign(function, 0x10, registers)?;
+        // The chip gets its stream by its bus number.
+        let stream = function + 1;
+        let place = (Block::Port, 0x3000 + 4 * stream);
+        let entry = (1 << 31 | stream << 16 | 0x100 | function) as u32;
+        self.write(place.0, place.1, entry);
+        self.wait("the port refuses the stream", place, (u32::MAX, entry), 0)?;
+        if let Some(tables) = tables {
+            // This also waits until the tables have reached the memory.
+            self.0.delay(1);
+            dart::enable(self, stream, tables)?;
         }
-        Err("the N1 has no message interrupts".into())
+        if messages > 0 {
+            self.redirect_messages(function, messages)?;
+        }
+        let command = (Block::Endpoint, function * FUNCTION + COMMAND);
+        let active = (MEMORY | DMA, MEMORY | DMA);
+        self.write(command.0, command.1, active.1);
+        self.wait("the N1 stays passive", command, active, 0)
+    }
+
+    /// Send the message interrupts of a function to our memory. There is no
+    /// driver for the interrupt controller yet, and the firmware may wait
+    /// until it can send one.
+    fn redirect_messages(&self, function: usize, count: u32) -> Result<(), Failure> {
+        let found = self.capability(function, MESSAGE_INTERRUPTS);
+        let (offset, capability) = found.ok_or("the N1 has no message interrupts")?;
+        let offset = function * FUNCTION + offset;
+        let address = BUS + (MESSAGES - DESCRIPTOR) as u64;
+        self.write(Block::Endpoint, offset + 4, address as u32);
+        // The data follows the address, which can have two halves.
+        let mut data = offset + 8;
+        if capability & 1 << 23 != 0 {
+            self.write(Block::Endpoint, data, (address >> 32) as u32);
+            data += 4;
+        }
+        self.change(Block::Endpoint, data, 0xffff, 0);
+        // At most as many as the chip wants.
+        let count = (capability >> 17 & 7).min(count);
+        let enabled = capability & !(7 << 20) | count << 20 | 1 << 16;
+        self.write(Block::Endpoint, offset, enabled);
+        Ok(())
     }
 }
 
@@ -158,16 +190,9 @@ pub fn start<H: Host>(
 
     registers.check_link()?;
     registers.open_window()?;
-    // This also waits until the tables have reached the memory.
-    host.delay(1);
-    dart::enable(&registers, STREAM, physical)?;
-    registers.redirect_messages()?;
-    registers.write(Block::Endpoint, COMMAND, MEMORY_AND_DMA);
-    let command = (Block::Endpoint, COMMAND);
-    let active = (MEMORY_AND_DMA, MEMORY_AND_DMA);
-    registers.wait("the N1 stays passive", command, active, 0)?;
+    registers.open(0, Some(physical), 2)?;
 
-    let rom = Block::Rom;
+    let rom = Block::Chip;
     for (step, offset) in [
         ("the boot ROM is not ready", STAGE),
         ("the boot ROM has already answered", ANSWER),
@@ -177,15 +202,39 @@ pub fn start<H: Host>(
     for (offset, value) in [
         (PLATFORM, J716S),
         (0x803c, 0),
-        (0x8044, BUS as u32),
-        (0x8048, (BUS >> 32) as u32),
-        (0x804c, DESCRIPTOR_SIZE),
+        (DESCRIPTOR_ADDRESS, BUS as u32),
+        (DESCRIPTOR_ADDRESS + 4, (BUS >> 32) as u32),
+        (DESCRIPTOR_ADDRESS + 8, DESCRIPTOR_SIZE),
     ] {
         registers.write(rom, offset, value);
     }
     // The chip may look at all of this as soon as it is told to start.
     host.delay(1);
     registers.write(rom, START, 1);
+    Ok(())
+}
+
+/// Give the chip its addresses again after n1::restart_link(), and wait for the
+/// functions that its firmware adds. `physical` is the one from start().
+pub async fn reconnect<H: Host>(host: &H, physical: u64) -> Result<(), Failure> {
+    let registers = Registers(host);
+    registers.check_link()?;
+    registers.open_window()?;
+    registers.open(0, None, 2)?;
+    // Before that, the chip only has this one.
+    let (step, control) = ("the control firmware does not load", Function::new(host, 0));
+    let ready = control.reach(step, STAGE, 1, 5000).await;
+    ready.inspect_err(|_| dart::report(&registers))?;
+    for (function, (id, missing)) in (1..).zip(FUNCTIONS) {
+        let place = (Block::Endpoint, function * FUNCTION);
+        registers.wait(missing, place, (u32::MAX, id), 100)?;
+        // Nobody uses Bluetooth yet.
+        let messages = if function == 1 { 4 } else { 0 };
+        registers.open(function, Some(physical), messages)?;
+    }
+    host.log(format_args!(
+        "found 106b:1902 (Wi-Fi) and 106b:1903 (Bluetooth)"
+    ));
     Ok(())
 }
 
@@ -203,8 +252,8 @@ impl Progress {
     pub fn poll<H: Host>(&mut self, host: &H, late: bool) -> Result<bool, Failure> {
         let registers = Registers(host);
         registers.check_link()?;
-        let answer = registers.read(Block::Rom, ANSWER);
-        let stage = registers.read(Block::Rom, STAGE);
+        let answer = registers.read(Block::Chip, ANSWER);
+        let stage = registers.read(Block::Chip, STAGE);
         if (answer, stage) != (self.answer, self.stage) {
             host.log(format_args!("answer {answer:#x}, stage {stage:#x}"));
             (self.answer, self.stage) = (answer, stage);
@@ -221,11 +270,7 @@ impl Progress {
             (0, _) => Failure("the boot ROM does not answer", Some(stage.into())),
             _ => Failure("the boot ROM refuses the firmware", Some(answer.into())),
         };
-        if let Some((error, address)) = dart::fault(&registers) {
-            host.log(format_args!(
-                "the DART stopped an access to {address:#x} ({error:#x})"
-            ));
-        }
+        dart::report(&registers);
         Err(failure)
     }
 }

@@ -89,6 +89,8 @@ fn net_dev() -> String {
 
 mod meminfo;
 mod net;
+#[cfg(feature = "apple")]
+pub(crate) use net::add_interface;
 mod system;
 pub(crate) use system::mount_id;
 mod task;

@@ -58,6 +58,12 @@ pub trait NetworkDriver: Driver {
 
     fn link_up(&self) -> bool;
 
+    /// Whether this interface can carry traffic once its link is up. Sockets
+    /// ignore the others.
+    fn routed(&self) -> bool {
+        true
+    }
+
     /// Sends a buffer via this interface.
     fn send(&self, buf: &[u8]) -> KResult<usize>;
 

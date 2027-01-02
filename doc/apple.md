@@ -177,18 +177,38 @@ seconds.
   device tree are wrong. Remove the `keyboard` node to boot without it.
 - `echo up > /dev/n1` starts the wireless chip, once per boot and only as root.
   The command takes about a second, in which the keyboard does not react. The
-  chip then loads its firmware in the background, and a line like
-  `answer 0x1, stage 0x0` follows whenever it reports something new. The last
-  line should be `the firmware is loaded`, at most 20 seconds later. Without the
-  [firmware](#wi-fi-firmware) it is `there is no /lib/firmware/...`. Any other
-  line that starts with `n1:` names the last step or the failure, with the
-  register value in parentheses. Nothing touches the chip without this command.
-  Turn the Mac off after a failure, because a restart can leave the port as it
-  is.
+  rest happens in the background and can take half a minute. `ifconfig -a` then
+  lists `wlan0` with the MAC address of the Mac. `UP` means that the radio
+  accepts commands. The interface cannot join a network yet. `dmesg | grep n1:`
+  shows all steps:
+
+  ```
+  n1: found 106b:1900, the N1 waits for firmware
+  n1: loading 30409 KiB of firmware
+  n1: answer 0x1, stage 0x0
+  n1: answer 0x1, stage 0x4
+  n1: the firmware is loaded, starting the link again
+  n1: PCIe link is Gen1 x1
+  n1: found 106b:1902 (Wi-Fi) and 106b:1903 (Bluetooth)
+  n1: the control firmware runs
+  n1: the Wi-Fi firmware runs
+  n1: wlan0 has the address 00-00-00-00-00-00
+  n1: the radio is ready
+  ```
+
+  Without the [firmware](#wi-fi-firmware) the last line is
+  `there is no /lib/firmware/...`. Any other line names the last step or the
+  failure, with the register value in parentheses. Nothing touches the chip
+  without this command. Turn the Mac off after a failure, because a restart can
+  leave the port as it is.
 - `the boot ROM refuses the firmware` means that the signature does not fit.
   `the boot ROM does not answer` usually means that the chip could not read the
   file, and the line before it may name the address that the DART stopped. The
   firmware is loaded at stage 4. The answer can be 0 again by then.
+- `no N1 in the device tree` at the start means that `neoos.dtb` on the `NEOBOOT`
+  volume is older than `Image`. Copy both.
+- `no MAC address in the device tree` means that m1n1 did not find the address.
+  `wlan0` then gets a random one.
 - A panic names the exception registers. Photograph it before turning off.
 
 - A line that starts with `power:` names the step of `poweroff` or `reboot` that
@@ -234,8 +254,12 @@ system starts macOS again.
   so. The [loader](../kernel/src/drivers/apple/loader.rs) then tells the ROM where
   the firmware is, and the chip fetches it through the
   [DART](../kernel/src/drivers/apple/dart.rs), which only lets it see these pages.
-  This second part has only run in a simulation so far. Nothing talks to the
-  firmware yet, so there is no network either.
+  Afterwards the PCIe link must start again. The chip then has a function each
+  for control, Wi-Fi and Bluetooth, and a
+  [transport](../kernel/src/drivers/apple/ipc.rs) in shared memory starts their
+  firmware. The [radio](../kernel/src/drivers/apple/radio.rs) gets its commands
+  through that. Everything after the download has only run in a simulation so
+  far. There is no scan and no connection yet.
 - Registers of the Mac need the memory type Device-nGnRnE and those of a PCIe
   device Device-nGnRE. The wrong one raises an exception.
 - The [driver](../kernel/src/drivers/apple/shutdown.rs) for `poweroff` and

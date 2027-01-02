@@ -73,7 +73,7 @@ impl Network {
         NETWORK_DRIVERS
             .read()
             .iter()
-            .find(|nic| nic.network() == self)
+            .find(|nic| nic.network() == self && nic.routed())
             .cloned()
             .ok_or(Errno::ENETUNREACH)
     }

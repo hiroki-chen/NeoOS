@@ -67,6 +67,10 @@ pub fn j716s() -> Vec<u8> {
                 dt.prop("status", b"disabled\0");
             });
         });
+        dt.node("aliases", |dt| {
+            // m1n1 stores the MAC address there.
+            dt.prop("wifi0", b"/soc/wifi@1cb0100000\0");
+        });
         dt.node("cpus", |dt| dt.bus(2, 0));
         dt.node("memory", |dt| {
             dt.prop("device_type", b"memory\0");
@@ -115,7 +119,7 @@ pub fn j716s() -> Vec<u8> {
                     [0x2, 0x8090_0000, 0, 0x4000],   // power domains
                     [0x2, 0x9c00_0000, 0, 0x4000],   // GPIO pads
                     [0x1c, 0xb000_0000, 0, 0x1000],  // root port
-                    [0x1c, 0xb010_0000, 0, 0x1000],  // N1
+                    [0x1c, 0xb010_0000, 0, 0x3000],  // N1, three functions
                     [0x4, 0x1400_0000, 0, 0x4000],   // controller
                     [0x4, 0x1700_4000, 0, 0x4000],   // clock
                     [0x4, 0x1702_0000, 0, 0x4000],   // PHY
@@ -123,7 +127,7 @@ pub fn j716s() -> Vec<u8> {
                     [0x4, 0x1002_8000, 0, 0x4000],   // port
                     [0x4, 0x1798_0000, 0, 0x4000],   // PHY supply
                     [0x4, 0x1000_0000, 0, 0x4000],   // DART
-                    [0xb, 0x8200_0000, 0, 0x1_0000], // N1, see loader.rs
+                    [0xb, 0x8200_0000, 0, 0x3_0000], // N1, see loader.rs
                 ];
                 dt.prop("reg", &cells(registers.as_flattened()));
             });

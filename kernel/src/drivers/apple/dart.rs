@@ -74,10 +74,14 @@ pub fn enable<H: Host>(registers: &Registers<H>, stream: usize, root: u64) -> Re
     registers.wait("the DART stays busy", (block, COMMAND), (BUSY, 0), 10)
 }
 
-/// The last access that the DART refused, as its error and the address.
-pub fn fault<H: Host>(registers: &Registers<H>) -> Option<(u32, u64)> {
+/// Log the last access that the DART refused.
+pub fn report<H: Host>(registers: &Registers<H>) {
     let read = |offset| registers.read(Block::Dart, offset);
     let error = read(ERROR);
     let address = u64::from(read(ERROR_ADDRESS + 4)) << 32 | u64::from(read(ERROR_ADDRESS));
-    (error & BUSY != 0).then_some((error, address))
+    if error & BUSY != 0 {
+        registers.0.log(format_args!(
+            "the DART stopped an access to {address:#x} ({error:#x})"
+        ));
+    }
 }

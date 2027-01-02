@@ -185,7 +185,14 @@ fn init_power(tree: &Fdt) -> Option<()> {
 
 fn init_wifi(tree: &Fdt) -> Option<()> {
     let node = tree.find_compatible(&["neoos,n1"])?;
-    unsafe { wifi::init(map_some(node, wifi::PCIE)?) };
+    // The device tree of an older build only has a part of these registers.
+    if node.reg()?.nth(wifi::PCIE)?.size? < wifi::SIZE {
+        return None;
+    }
+    // m1n1 gets it from the firmware.
+    let address = node.property("local-mac-address");
+    let address = address.and_then(|property| property.value.try_into().ok());
+    unsafe { wifi::init(map_some(node, wifi::PCIE)?, address) };
     Some(())
 }
 

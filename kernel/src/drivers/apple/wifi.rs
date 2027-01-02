@@ -1,37 +1,47 @@
-//! The N1 wireless chip. So far this only starts its PCIe port and its
-//! firmware. That happens on request, when root writes "up" to /dev/n1, so
-//! that a problem with it cannot keep the system from booting.
+//! The N1 wireless chip. It starts on request, when root writes "up" to
+//! /dev/n1, so that a problem with it cannot keep the system from booting. A
+//! task then waits for its firmware and serves the radio.
 use super::{
     delay,
+    ipc::{self, Area},
     loader::{self, Progress},
-    n1::{self, Block, BLOCKS},
+    n1::{self, Block, Host, BLOCKS},
     now, power,
+    radio::Radio,
     smc::Failure,
+    wlan::Interface,
 };
 use crate::{
-    arch::{mm, mmio, PAGE_SIZE},
+    arch::{cpu::cpu_id, interrupt::timer, mm, mmio, PAGE_SIZE},
     fs::{devfs::DEV_FS, INODE_COUNT, ROOT_INODE},
-    function, kerror, kinfo,
+    function, kerror, kinfo, kwarn,
     memory::{allocate_frame_contiguous, deallocate_frame},
-    sync::mutex::SpinLockNoInterrupt as Mutex,
+    process::{poller, scheduler::SCHEDULER},
+    random,
 };
 use alloc::sync::Arc;
 use core::{
     fmt::Arguments,
+    future::Future,
     mem, slice,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
+    time::Duration,
 };
 use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, Result, Timespec};
 use spin::Once;
 
 /// The first register range that is not part of the Mac but of the N1.
-pub const PCIE: usize = Block::Rom as usize;
+pub const PCIE: usize = Block::Chip as usize;
+/// The size of this range, which has the registers of three functions.
+pub const SIZE: usize = 3 << 16;
 
 /// cargo xtask firmware puts it there.
 const FIRMWARE: &str = "/lib/firmware/apple/centauri/j716s-ftab.bin";
 
 /// Milliseconds until the N1 must have its firmware.
 const DOWNLOAD: u64 = 20_000;
+/// Milliseconds between two looks at the rings of the radio.
+const INTERVAL: u64 = 10;
 
 static SWITCH: Once<Arc<Switch>> = Once::new();
 
@@ -74,6 +84,15 @@ impl Memory {
         // SAFETY: These pages are ours, and they are in the direct map.
         unsafe { slice::from_raw_parts_mut(start, self.pages * PAGE_SIZE / 8) }
     }
+
+    /// Give up this memory, because from now on the chip can use it.
+    fn share(self) -> &'static [AtomicU16] {
+        let start = mm::phys_to_virt(self.physical) as *const AtomicU16;
+        let count = self.pages * PAGE_SIZE / 2;
+        mem::forget(self);
+        // SAFETY: Nobody else refers to these pages, and they stay allocated.
+        unsafe { slice::from_raw_parts(start, count) }
+    }
 }
 
 impl Drop for Memory {
@@ -101,6 +120,17 @@ impl n1::Host for Registers {
         delay(microseconds);
     }
 
+    fn sleep(&self, milliseconds: u64) -> impl Future<Output = ()> + Send {
+        let end = timer::monotonic() + Duration::from_millis(milliseconds);
+        async move {
+            poller::wait(Some(end), |_| None::<()>).await;
+        }
+    }
+
+    fn sync(&self) {
+        mmio::sync();
+    }
+
     fn log(&self, text: Arguments) {
         kinfo!("n1: {text}");
     }
@@ -110,13 +140,13 @@ impl n1::Host for Registers {
 struct Switch {
     id: usize,
     port: Registers,
+    /// The MAC address.
+    address: [u8; 6],
     used: AtomicBool,
-    /// A running download, and when it must be over.
-    download: Mutex<Option<(Progress, u64)>>,
 }
 
 impl Switch {
-    fn bring_up(&self) -> core::result::Result<(), Failure> {
+    fn bring_up(&'static self) -> core::result::Result<(), Failure> {
         // The chip only gets one attempt, but the file can still change.
         let memory = Memory::load()?;
         if self.used.swap(true, Ordering::Relaxed) {
@@ -131,32 +161,55 @@ impl Switch {
         kinfo!("n1: loading {} KiB of firmware", memory.size >> 10);
         let (physical, size) = (memory.physical as u64, memory.size);
         let result = loader::start(&self.port, memory.words(), physical, size);
-        // From now on the chip can use this memory.
-        mem::forget(memory);
+        let memory = memory.share();
         result?;
-        *self.download.lock() = Some((Progress::default(), now() + DOWNLOAD));
+        let task = async move {
+            if let Err(failure) = self.run(loader::split(memory, size), physical).await {
+                kerror!("n1: {failure}");
+            }
+        };
+        SCHEDULER.spawn(task, Arc::new(AtomicUsize::new(cpu_id())), None);
         Ok(())
     }
 
-    fn poll(&self) {
-        let mut download = self.download.lock();
-        let Some((progress, end)) = &mut *download else {
-            return;
-        };
-        match progress.poll(&self.port, now() >= *end) {
-            Ok(false) => return,
-            Ok(true) => kinfo!("n1: the firmware is loaded"),
-            Err(failure) => kerror!("n1: {failure}"),
+    /// Everything after the start of the download. This only ends if something
+    /// fails.
+    async fn run(&self, memory: [Area; 3], physical: u64) -> core::result::Result<(), Failure> {
+        let (mut progress, end) = (Progress::default(), now() + DOWNLOAD);
+        while !progress.poll(&self.port, now() >= end)? {
+            self.port.sleep(INTERVAL).await;
         }
-        *download = None;
+        kinfo!("n1: the firmware is loaded, starting the link again");
+        n1::restart_link(&self.port)?;
+        loader::reconnect(&self.port, physical).await?;
+        let result = self.serve(memory).await;
+        ipc::report(&self.port);
+        result
+    }
+
+    async fn serve(&self, memory: [Area; 3]) -> core::result::Result<(), Failure> {
+        let firmware = ipc::start(&self.port, memory).await?;
+        let interface = Interface::register(self.address);
+        let mut radio = Radio::start(firmware, &self.address).await?;
+        kinfo!("n1: the radio is ready");
+        interface.set_up(true);
+        loop {
+            if let Err(failure) = radio.poll() {
+                interface.set_up(false);
+                return Err(failure);
+            }
+            self.port.sleep(INTERVAL).await;
+        }
     }
 }
 
-/// Called on every timer tick.
-pub fn poll() {
-    if let Some(switch) = SWITCH.get() {
-        switch.poll();
-    }
+/// An address that no manufacturer has assigned.
+fn random_address() -> [u8; 6] {
+    kwarn!("n1: no MAC address in the device tree, using a random one");
+    let mut address = [0; 6];
+    address.copy_from_slice(&random::next_u64().to_le_bytes()[..6]);
+    address[0] = address[0] & !1 | 2;
+    address
 }
 
 impl INode for Switch {
@@ -168,7 +221,8 @@ impl INode for Switch {
         if buf.trim_ascii() != b"up" {
             return Err(FsError::InvalidParam);
         }
-        self.bring_up().map_err(|failure| {
+        let switch = SWITCH.get().ok_or(FsError::DeviceError)?;
+        switch.bring_up().map_err(|failure| {
             kerror!("n1: {failure}");
             FsError::DeviceError
         })?;
@@ -226,13 +280,13 @@ impl INode for Switch {
 ///
 /// # Safety
 /// `port` must be the mapped blocks of the N1's PCIe port.
-pub unsafe fn init(port: [usize; BLOCKS]) {
+pub unsafe fn init(port: [usize; BLOCKS], address: Option<[u8; 6]>) {
     let switch = SWITCH.call_once(|| {
         Arc::new(Switch {
             id: INODE_COUNT.fetch_add(1, Ordering::SeqCst) as usize,
             port: Registers(port),
+            address: address.unwrap_or_else(random_address),
             used: AtomicBool::new(false),
-            download: Mutex::new(None),
         })
     });
     DEV_FS
