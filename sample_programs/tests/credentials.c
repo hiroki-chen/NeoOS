@@ -243,10 +243,33 @@ static int child(void) {
     return 1;
 }
 
+// The kernel starts its own copy with UID 0, although /sys is read-only.
+static int trusted_helper(void) {
+    char text[512] = "";
+    int out[2], status;
+    CHECK(pipe(out) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        if (setgroups(0, NULL) || setresgid(1000, 1000, 1000)) _exit(99);
+        if (setresuid(1000, 1000, 1000) || dup2(out[1], 2) != 2) _exit(99);
+        execl("/sys/neoos/sudo", "sudo", "-n", "true", NULL);
+        _exit(99);
+    }
+    close(out[1]);
+    ssize_t n, len = 0;
+    while ((n = read(out[0], text + len, sizeof text - 1 - len)) > 0) len += n;
+    CHECK(close(out[0]) == 0 && waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) != 99);
+    CHECK(!strstr(text, "trusted helper unavailable"));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "exec")) return after_exec();
     CHECK(geteuid() == 0);
     DENIED(syscall(0x7fffffffL), ENOSYS);
+    if (trusted_helper()) return 1;
     char dir[] = "/tmp/credentials-XXXXXX";
     CHECK(mkdtemp(dir) && chmod(dir, 0755) == 0 && chdir(dir) == 0);
     int saved_dir = open(".", O_RDONLY | O_DIRECTORY);

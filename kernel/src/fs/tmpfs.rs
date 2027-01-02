@@ -378,7 +378,8 @@ pub fn instance(node: &dyn Inode) -> Option<&TmpFs> {
 
 /// The driver behind a device node.
 pub fn driver(node: &dyn Inode) -> Option<&dyn Inode> {
-    node.downcast_ref::<Node>()?.driver.as_deref()
+    let node = super::mount::underlying(node).downcast_ref::<Node>()?;
+    node.driver.as_deref()
 }
 
 impl Node {

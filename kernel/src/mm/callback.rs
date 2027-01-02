@@ -309,7 +309,7 @@ impl FileArenaCallback {
         if super::shared::modified(&*self.file) {
             return None;
         }
-        self.file
+        crate::fs::mount::underlying(&*self.file)
             .downcast_ref::<crate::fs::apfs::AppleFileSystemInode>()?
             .cached_page(offset as usize)
     }

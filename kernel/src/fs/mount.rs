@@ -606,6 +606,9 @@ impl Inode for ReadOnly {
     fn list(&self) -> KResult<Vec<DirEntry>> {
         self.0.list()
     }
+    fn sync(&self) -> KResult<()> {
+        self.0.sync()
+    }
     fn fs(&self) -> Option<Arc<dyn FileSystem>> {
         self.0.fs()
     }

@@ -1018,8 +1018,9 @@ pub fn sys_execve(
 
     // Only this immutable inode can start the authentication program
     // with effective UID 0. A disk copy, name or mode bit never suffices.
+    // /sys is mounted read-only, so look below that view.
     let auth = matches!(
-        inode.downcast_ref::<crate::process::Embedded>(),
+        crate::fs::mount::underlying(&*inode).downcast_ref::<crate::process::Embedded>(),
         Some(crate::process::Embedded::Auth)
     );
     let mut caps = thread.inner.lock().caps;

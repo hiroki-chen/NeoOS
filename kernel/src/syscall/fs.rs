@@ -489,7 +489,9 @@ pub async fn sys_sync_file(thread: &Arc<Thread>, fd: u64) -> KResult<usize> {
         }
     };
     #[cfg(all(feature = "apfs", feature = "apfs_write"))]
-    if let Some(node) = inode.downcast_ref::<crate::fs::apfs::AppleFileSystemInode>() {
+    if let Some(node) =
+        mount::underlying(&*inode).downcast_ref::<crate::fs::apfs::AppleFileSystemInode>()
+    {
         if node.sync_is_complete() {
             return Ok(0);
         }
@@ -727,8 +729,7 @@ pub async fn sys_ioctl(
         FileObject::File(file) if file.path_only() => Err(Errno::EBADF),
         #[cfg(feature = "sfs")]
         FileObject::File(file)
-            if file
-                .inode
+            if mount::underlying(&*file.inode)
                 .downcast_ref::<crate::fs::sfs::INodeImpl>()
                 .is_some() =>
         {
@@ -1343,8 +1344,8 @@ pub fn sys_statx(thread: &Thread, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usiz
     let birth = inode
         .as_ref()
         .filter(|_| mask & Statx::BTIME != 0)
-        .and_then(|node| node.downcast_ref::<crate::fs::apfs::AppleFileSystemInode>())
-        .map(|node| node.creation_time());
+        .and_then(|node| mount::underlying(&**node).downcast_ref())
+        .map(|node: &crate::fs::apfs::AppleFileSystemInode| node.creation_time());
     #[cfg(not(feature = "apfs"))]
     let birth = None;
     write_user_record(thread, buf, Statx::new(status, birth, mask, mount_id))

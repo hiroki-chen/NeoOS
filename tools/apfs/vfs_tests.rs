@@ -217,6 +217,24 @@ fn remounts_keep_the_flags_of_a_more_privileged_namespace() {
     assert_eq!(mount::writable(&*node), Ok(()));
 }
 
+#[test]
+fn read_only_mounts_do_not_hide_what_an_inode_is() {
+    let boot = boot();
+    mkdir(&*boot.tree.read().point("/").unwrap(), "mnt");
+    let volume = root();
+    let file = volume
+        .create("file", Create::root(FileType::File, 0o644))
+        .unwrap();
+    attach(&boot, "/mnt", &volume, RDONLY).unwrap();
+    let (node, _) = walk(&boot.tree.read(), "/mnt/file").unwrap();
+    assert_eq!(mount::writable(&*node), Err(Errno::EROFS));
+    assert!(node.downcast_ref::<tmpfs::Node>().is_none());
+    let below = mount::underlying(&*node);
+    assert!(below.downcast_ref::<tmpfs::Node>().is_some());
+    assert_eq!(below.identity(), file.identity());
+    assert_eq!(node.sync(), Ok(()));
+}
+
 // A namespace link's display name is not a component in the parent.
 struct ObjectLink(Arc<dyn Inode>);
 impl Inode for ObjectLink {
