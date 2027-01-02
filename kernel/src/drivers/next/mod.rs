@@ -4,7 +4,7 @@ pub(crate) mod trace;
 
 use neoos_next::abi::{self as format, Entry, Request, MAX_TRANSFER, READ, START, WRITE};
 
-use crate::vfs::{self, make_dev, FileType, Inode, Metadata, Timestamp};
+use crate::vfs::{make_dev, FileType, Inode, Metadata, Timestamp};
 use crate::{
     arch::{
         interrupt::{timer::monotonic, SYSCALL_REGS_NUM},
@@ -72,7 +72,7 @@ fn install(bytes: &mut [u8]) -> KResult<usize> {
     if loaded.len() == SLOTS {
         return Err(Errno::ENOSPC);
     }
-    if (spec.character || spec.trace) && devfs::DEV_FS.has_device(spec.name) {
+    if (spec.character || spec.trace) && devfs::DEV_FS.find(spec.name).is_ok() {
         return Err(Errno::EEXIST);
     }
     loaded.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
@@ -103,7 +103,7 @@ fn install(bytes: &mut [u8]) -> KResult<usize> {
         module.call(START, 0, &mut [])?;
     }
     if spec.character || spec.trace {
-        devfs::DEV_FS.add_extension(module.name.clone(), module.clone())?;
+        devfs::register(&module.name, module.clone())?;
     }
     if let Some(probe) = &module.probe {
         probe.publish();
@@ -201,10 +201,6 @@ impl Inode for Extension {
         }
     }
 
-    fn fs(&self) -> Option<Arc<dyn vfs::FileSystem>> {
-        Some(devfs::DEV_FS.clone())
-    }
-
     fn metadata(&self) -> KResult<Metadata> {
         Ok(Metadata {
             dev: devfs::DEVICE_ID,
@@ -222,10 +218,5 @@ impl Inode for Extension {
             gid: 0,
             rdev: make_dev(240, self.minor),
         })
-    }
-
-    fn update(&self, change: crate::vfs::Change<'_>) -> KResult<()> {
-        change.resolve(self.metadata()?.permissions())?;
-        Ok(())
     }
 }

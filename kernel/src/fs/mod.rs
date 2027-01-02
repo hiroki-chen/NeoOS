@@ -8,7 +8,7 @@ use core::sync::atomic::AtomicU64;
 
 use crate::error::Errno;
 use crate::vfs::{FileSystem, FileType, Inode};
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use crate::drivers::{block::BlockDriverWrapper, BLOCK_DRIVERS};
 #[cfg(feature = "apfs")]
@@ -104,21 +104,23 @@ pub static ROOT_INODE: LazyLock<Arc<dyn Inode>> = LazyLock::new(|| {
     mount_root(apfs, "apfs", cfg!(feature = "apfs_write"))
 });
 
-// The initial namespace is fixed at boot. Older read-only images can lack
-// a mount point.
-static MOUNTS: OnceLock<mount::Tree> = OnceLock::new();
+static MOUNTS: OnceLock<mount::MountNamespace> = OnceLock::new();
 
-pub(crate) fn boot_tree() -> &'static mount::Tree {
+/// The mounts of every process that has not asked for its own.
+pub(crate) fn initial_mounts() -> &'static mount::MountNamespace {
     let _ = &*ROOT_INODE;
     MOUNTS.get().expect("boot mounts initialized with root")
 }
 
+// Older read-only images can lack a mount point.
 fn mount_root(fs: Arc<dyn FileSystem>, kind: &str, writable: bool) -> Arc<dyn Inode> {
+    use mount::{NODEV, NOSUID, RDONLY};
     let mut tree = mount::Tree::new();
+    let flags = if writable { 0 } else { RDONLY };
     let root = tree
-        .mount_boot("/", kind, writable, fs, None)
+        .mount_boot("/", kind, flags, fs, None)
         .expect("root mount");
-    let mut mount = |name: &str, kind: &str, rw: bool, fs: Arc<dyn FileSystem>| {
+    let mut mount = |name: &str, kind: &str, flags, fs: Arc<dyn FileSystem>| {
         match root.find(name) {
             Ok(_) => (),
             Err(Errno::ENOENT) if !writable => return,
@@ -128,53 +130,49 @@ fn mount_root(fs: Arc<dyn FileSystem>, kind: &str, writable: bool) -> Arc<dyn In
             }
             Err(e) => panic!("cannot find /{name}: {e:?}"),
         }
-        tree.mount_boot(&alloc::format!("/{name}"), kind, rw, fs, Some(root.clone()))
-            .expect("mount pseudo-filesystem");
+        tree.mount_boot(
+            &alloc::format!("/{name}"),
+            kind,
+            flags,
+            fs,
+            Some(root.clone()),
+        )
+        .expect("mount pseudo-filesystem");
     };
-    mount("sys", "sysfs", false, proc::SYS_FS.clone());
-    mount("dev", "devfs", true, devfs::DEV_FS.clone());
-    mount("proc", "proc", false, proc::PROC_FS.clone());
-    if let Some(dev) = tree.point("/dev") {
-        dev.find("pts").expect("devpts mount point");
-        tree.mount_boot(
-            "/dev/pts",
-            "devpts",
-            true,
-            devfs::DEV_PTS.clone(),
-            Some(dev),
-        )
-        .expect("mount devpts");
-    }
+    let dev = devfs::DEV_FS.fs().expect("devtmpfs");
+    mount("sys", "sysfs", RDONLY, proc::SYS_FS.clone());
+    mount("dev", "devtmpfs", 0, dev);
+    mount("proc", "proc", 0, proc::PROC_FS.clone());
+
+    let shm = tmpfs::mount(&tmpfs::Options::new(0o1777, 0, 0)).expect("shared memory");
+    let mut inner: Vec<(&str, &str, u64, Arc<dyn FileSystem>)> = vec![
+        ("/dev/pts", "devpts", 0, devfs::DEV_PTS.clone()),
+        (
+            "/dev/shm",
+            "tmpfs",
+            NOSUID | NODEV,
+            shm.fs().expect("tmpfs"),
+        ),
+        ("/sys/fs/cgroup", "cgroup2", 0, Arc::new(cgroup::CgroupFs)),
+    ];
     if let Some(journal) = &*proc::JOURNAL_FS {
-        let neoos = tree
-            .point("/sys")
-            .expect("sysfs")
-            .find("neoos")
-            .expect("neoos");
-        neoos
-            .find("apfs-journal")
-            .expect("APFS journal mount point");
-        tree.mount_boot(
-            "/sys/neoos/apfs-journal",
-            "apfs-journal",
-            false,
-            journal.clone(),
-            Some(neoos),
-        )
-        .expect("mount APFS journal statistics");
+        let path = "/sys/neoos/apfs-journal";
+        inner.push((path, "apfs-journal", RDONLY, journal.clone()));
     }
-    if let Some(sys) = tree.point("/sys") {
-        let parent = sys.find("fs").expect("/sys/fs");
-        parent.find("cgroup").expect("cgroup mount point");
-        tree.mount_boot(
-            "/sys/fs/cgroup",
-            "cgroup2",
-            true,
-            Arc::new(cgroup::CgroupFs),
-            Some(parent),
-        )
-        .expect("mount cgroup hierarchy");
+    for (path, kind, flags, fs) in inner {
+        let (top, rest) = path.split_at(4);
+        let Some(mut parent) = tree.point(top) else {
+            continue;
+        };
+        let (dir, name) = rest.rsplit_once('/').expect("nested mount point");
+        for name in dir.split('/').filter(|s| !s.is_empty()) {
+            parent = parent.find(name).expect("parent of a mount point");
+        }
+        parent.find(name).expect("mount point");
+        tree.mount_boot(path, kind, flags, fs, Some(parent))
+            .expect("nested boot mount");
     }
-    assert!(MOUNTS.set(tree).is_ok(), "mount tree published twice");
+    let mounts = mount::MountNamespace::initial(tree);
+    assert!(MOUNTS.set(mounts).is_ok(), "mount tree published twice");
     root
 }

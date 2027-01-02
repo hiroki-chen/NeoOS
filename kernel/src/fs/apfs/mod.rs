@@ -724,6 +724,7 @@ impl FileSystem for AppleFileSystem {
         // APFS has no fixed inode table. Use one available block per new
         // inode as a conservative estimate and report the actual live count.
         FsInfo {
+            magic: u32::from_le_bytes(*meta::APFS_MAGIC),
             bsize: BLOCK_SIZE,
             frsize: BLOCK_SIZE,
             blocks,

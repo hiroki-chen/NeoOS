@@ -198,6 +198,7 @@ pub fn sys_sysinfo(thread: &Arc<Thread>, addr: u64) -> KResult<usize> {
         loads: crate::process::usage::load_averages(),
         totalram: total as u64,
         freeram: free as u64,
+        sharedram: crate::fs::tmpfs::used() as u64,
         procs: procs.min(u16::MAX as usize) as u16,
         mem_unit: 1,
         ..SysInfo::default()

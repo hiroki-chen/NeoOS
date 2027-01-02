@@ -1,4 +1,4 @@
-use crate::rcu::RcuLock;
+use crate::{arch::cpu::CPU, rcu::RcuLock};
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
@@ -130,11 +130,17 @@ fn interrupt_read_can_finish_during_a_writer_callback() {
 
 #[test]
 fn grace_period_progresses_with_overlapping_readers() {
-    let table = RcuLock::new(1);
+    overlapping_readers(RcuLock::new(1), |_| ());
+    // The readers move on to another CPU each time.
+    overlapping_readers(RcuLock::<_, 3>::sharded(1), |round| CPU.set(round % 3));
+}
+
+fn overlapping_readers<const N: usize>(table: RcuLock<usize, N>, before: impl Fn(usize)) {
     let (started, ready) = mpsc::channel();
     let (finished, done) = mpsc::channel();
     thread::scope(|scope| {
         let mut pin = table.read();
+        let mut round = 0;
         scope.spawn(|| {
             started.send(()).unwrap();
             table.synchronize();
@@ -149,6 +155,8 @@ fn grace_period_progresses_with_overlapping_readers() {
         let deadline = Instant::now() + TIMEOUT;
         while done.try_recv().is_err() {
             // Pin the next snapshot before releasing the previous one.
+            round += 1;
+            before(round);
             let next = table.read();
             drop(pin);
             pin = next;
@@ -161,11 +169,16 @@ fn grace_period_progresses_with_overlapping_readers() {
 
 #[test]
 fn concurrent_writers_publish_consistent_snapshots_without_lost_updates() {
+    concurrent_writers(RcuLock::new);
+    concurrent_writers(RcuLock::<_, 4>::sharded);
+}
+
+fn concurrent_writers<const N: usize>(new: impl Fn(Snapshot) -> RcuLock<Snapshot, N>) {
     const WRITERS: usize = 3;
     const READERS: usize = 5;
     const STEPS: usize = 3000;
     let drops = Arc::new(AtomicUsize::new(0));
-    let table = RcuLock::new(Snapshot::new(0, &drops));
+    let table = new(Snapshot::new(0, &drops));
     let start = Barrier::new(WRITERS + READERS);
     thread::scope(|scope| {
         for _ in 0..WRITERS {
@@ -183,7 +196,8 @@ fn concurrent_writers_publish_consistent_snapshots_without_lost_updates() {
             scope.spawn(|| {
                 start.wait();
                 let mut previous = 0;
-                for _ in 0..STEPS * 2 {
+                for step in 0..STEPS * 2 {
+                    CPU.set((step / 16) % 5);
                     let snapshot = table.read();
                     assert!(snapshot.version >= previous);
                     previous = snapshot.version;

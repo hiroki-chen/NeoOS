@@ -11,11 +11,21 @@ process. Check access before following a link. A link supplies either a
 path or a pinned inode with a display name for readlink. Only paths go back
 through the component parser.
 
-The immutable boot mount tree is the template for private namespaces.
-The walker crosses mounts at canonical component boundaries and handles
-`..` in the visible tree. Boot lookups need no mount lock or wrapper per
-component. A private namespace holds a tree read lock for the walk and
-preserves read-only restrictions on the resulting handle.
+Each mount namespace publishes its tree through RCU. A walk sees one
+version from start to end and takes no lock. Changes copy the list of
+mounts, and a change that fails publishes nothing. A new namespace starts
+with a copy of its creator's tree. The walker crosses mounts at canonical
+component boundaries and handles `..` in the visible tree. Handles that end
+up in a read-only mount are wrapped once at the end of the walk.
+
+The boot namespace can mount and unmount like any other, except that its
+root stays in place, so `pivot_root` needs a new namespace. Its walks start
+at the inode of an open directory rather than at the root. That works as
+long as the directory is not hidden by a later mount or moved.
+
+A mount remembers the user namespace that made it. Flags it had when a less
+privileged namespace copied it cannot be cleared there, and such a copy can
+only be covered, not removed.
 
 Creation supplies the mode, owner and any symlink target before publication.
 Namespace edits are serialized separately from attribute changes. Each
@@ -34,6 +44,18 @@ use the same persistence barrier. Control files may acquire process locks
 while rendering at offset zero or executing commands, so those operations
 run outside the file cursor lock. Streams use their own wait queues and
 the existing pollers. Sampling readiness never waits.
+
+File data in tmpfs lives in page frames, outside the kernel heap. Shared
+mappings map the frames of the file itself, so reads, writes and mappings
+need no copies or write-back. Holes take no memory until they are written
+or mapped. A frame that is still mapped when the file shrinks is cleared
+and stays with the file. Each instance has its own limits on bytes and
+inodes, by default half of the memory. All instances together cannot use
+more than that either.
+
+devtmpfs is a single tmpfs instance with the nodes of the drivers. A device
+node in any tmpfs finds its driver by number. Every devpts instance numbers
+its terminals separately and has its own `ptmx`.
 
 Directory entries carry the name, inode number and type. The shared offset
 indexes the next entry. Seeking to the beginning replaces the snapshot for

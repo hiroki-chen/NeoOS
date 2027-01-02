@@ -12,6 +12,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{
+    convert::Infallible,
     hint::spin_loop,
     mem,
     ops::Deref,
@@ -24,11 +25,18 @@ struct Published<T> {
     retired: Vec<Arc<T>>,
 }
 
+/// Pinned readers of either generation, apart from data that others read.
+#[repr(align(64))]
+struct Readers([AtomicUsize; 2]);
+
 /// A snapshot protected by a per-lock RCU grace period.
-pub struct RcuLock<T> {
+///
+/// With more than one shard, CPUs count their readers in different cache
+/// lines. That is worth the space for a lock that all CPUs read all the time.
+pub struct RcuLock<T, const SHARDS: usize = 1> {
+    readers: [Readers; SHARDS],
     pointer: AtomicPtr<T>,
     active: AtomicUsize,
-    readers: [AtomicUsize; 2],
     // Serializes updates. Never held while waiting for readers.
     published: Mutex<Published<T>>,
     // Serializes generation flips and owns the previously closed batch.
@@ -45,11 +53,17 @@ pub struct RcuReadGuard<'a, T> {
 
 impl<T> RcuLock<T> {
     pub fn new(value: T) -> Self {
+        Self::sharded(value)
+    }
+}
+
+impl<T, const SHARDS: usize> RcuLock<T, SHARDS> {
+    pub fn sharded(value: T) -> Self {
         let current = Arc::new(value);
         Self {
             pointer: AtomicPtr::new(Arc::as_ptr(&current).cast_mut()),
             active: AtomicUsize::new(0),
-            readers: [const { AtomicUsize::new(0) }; 2],
+            readers: [const { Readers([const { AtomicUsize::new(0) }; 2]) }; SHARDS],
             published: Mutex::new(Published {
                 current,
                 retired: Vec::new(),
@@ -61,9 +75,15 @@ impl<T> RcuLock<T> {
     /// Pin the current snapshot without disabling interrupts.
     #[inline]
     pub fn read(&self) -> RcuReadGuard<'_, T> {
+        // The guard remembers the counter, so the thread can move to
+        // another CPU at any point.
+        let shard = match SHARDS {
+            1 => 0,
+            _ => super::cpu_id() % SHARDS,
+        };
         loop {
             let slot = self.active.load(SeqCst);
-            let counter = &self.readers[slot];
+            let counter = &self.readers[shard].0[slot];
             // Even a forgotten guard must never let the counter wrap.
             counter
                 .try_update(SeqCst, SeqCst, |n| n.checked_add(1))
@@ -90,16 +110,23 @@ impl<T> RcuLock<T> {
     /// latest value and runs once under the writer lock. It must not block
     /// or recursively update or synchronize this lock.
     pub fn update(&self, f: impl FnOnce(&T) -> T) {
+        let Ok(()) = self.try_update(|value| Ok::<_, Infallible>(f(value)));
+    }
+
+    /// The same for an operation that can fail. An error leaves the current
+    /// value in place.
+    pub fn try_update<E>(&self, f: impl FnOnce(&T) -> Result<T, E>) -> Result<(), E> {
         {
             let mut state = self.published.lock();
             state.retired.reserve(1);
-            let replacement = Arc::new(f(&state.current));
+            let replacement = Arc::new(f(&state.current)?);
             let old = mem::replace(&mut state.current, replacement);
             state.retired.push(old);
             self.pointer
                 .store(Arc::as_ptr(&state.current).cast_mut(), SeqCst);
         }
         self.try_collect();
+        Ok(())
     }
 
     /// Reclaim available batches without waiting for readers or either
@@ -116,12 +143,17 @@ impl<T> RcuLock<T> {
         self.collect(true);
     }
 
+    /// Whether all readers have left a closed generation. Each of them
+    /// leaves the counter it pinned, and no new one stays, so the shards can
+    /// be checked one after the other.
     fn quiescent(&self, slot: usize, wait: bool) -> bool {
-        while self.readers[slot].load(SeqCst) != 0 {
-            if !wait {
-                return false;
+        for shard in &self.readers {
+            while shard.0[slot].load(SeqCst) != 0 {
+                if !wait {
+                    return false;
+                }
+                spin_loop();
             }
-            spin_loop();
         }
         true
     }

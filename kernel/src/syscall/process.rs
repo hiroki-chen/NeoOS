@@ -973,9 +973,12 @@ pub fn sys_execve(
         let FileObject::File(file) = thread.files.pin(fd)? else {
             return Err(Errno::EACCES);
         };
+        if file.noexec {
+            return Err(Errno::EACCES);
+        }
         (file.inode(), String::from(file.path.as_ref()))
     } else {
-        proc.resolve_at(crate::fs::AT_FDCWD as _, &pathname, true, &proc.creds)?
+        proc.resolve_program(&pathname, &proc.creds)?
     };
 
     // An execute-only script or executable must not become inspectable via exec.
@@ -1003,8 +1006,7 @@ pub fn sys_execve(
         {
             return Err(Errno::ENOENT);
         }
-        (inode, executable) =
-            proc.resolve_at(crate::fs::AT_FDCWD as _, &interpreter, true, &proc.creds)?;
+        (inode, executable) = proc.resolve_program(&interpreter, &proc.creds)?;
         args.splice(
             ..1,
             core::iter::once(interpreter.clone())
@@ -1025,10 +1027,7 @@ pub fn sys_execve(
     if auth {
         if !caps.no_new_privs
             && creds.user_ns.is_none()
-            && !creds
-                .mount_ns
-                .as_ref()
-                .is_some_and(|ns| ns.tree.read().flags(&executable) & crate::fs::mount::NOSUID != 0)
+            && creds.mounts().tree.read().flags(&executable) & crate::fs::mount::NOSUID == 0
         {
             creds.uid.effective = 0;
         }
@@ -1045,7 +1044,7 @@ pub fn sys_execve(
     };
     let (stack_top, elf_entry, auxv) =
         Thread::create_memory(&inode, &executable, args, &mut vm, &creds, |path| {
-            proc.resolve_at(crate::fs::AT_FDCWD as _, path, true, &creds)
+            proc.resolve_program(path, &creds)
         })?;
     creds.uid.saved = creds.uid.effective;
     creds.gid.saved = creds.gid.effective;

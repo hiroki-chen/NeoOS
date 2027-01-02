@@ -409,15 +409,6 @@ impl FileSystem for CgroupFs {
     }
 
     fn info(&self) -> FsInfo {
-        FsInfo {
-            bsize: crate::arch::PAGE_SIZE,
-            frsize: crate::arch::PAGE_SIZE,
-            blocks: 0,
-            bfree: 0,
-            bavail: 0,
-            files: 0,
-            ffree: 0,
-            namemax: 255,
-        }
+        FsInfo::without_blocks(MAGIC)
     }
 }

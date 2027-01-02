@@ -52,9 +52,4 @@ impl Inode for NullINode {
             rdev: make_dev(1, 3),
         })
     }
-
-    fn update(&self, change: crate::vfs::Change<'_>) -> KResult<()> {
-        change.resolve(self.metadata()?.permissions())?;
-        Ok(())
-    }
 }

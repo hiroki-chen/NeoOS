@@ -19,6 +19,7 @@ pub const SYS_PTRACE: u64 = 1 << 19;
 pub const SYS_ADMIN: u64 = 1 << 21;
 pub const SYS_BOOT: u64 = 1 << 22;
 pub const SYS_RESOURCE: u64 = 1 << 24;
+pub const MKNOD: u64 = 1 << 27;
 pub const SYSLOG: u64 = 1 << 34;
 pub const LAST_CAP: u64 = 40;
 pub const ALL: u64 = (1 << (LAST_CAP + 1)) - 1;

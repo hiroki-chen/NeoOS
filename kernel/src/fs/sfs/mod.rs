@@ -107,6 +107,7 @@ impl vfs::FileSystem for SimpleFileSystem {
     fn info(&self) -> vfs::FsInfo {
         let sb = self.super_block.read();
         vfs::FsInfo {
+            magic: MAGIC,
             bsize: BLKSIZE,
             frsize: BLKSIZE,
             blocks: sb.blocks as usize,

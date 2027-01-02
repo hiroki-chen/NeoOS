@@ -227,6 +227,12 @@ impl Credentials {
         }
     }
 
+    pub(crate) fn mounts(&self) -> &MountNamespace {
+        self.mount_ns
+            .as_deref()
+            .unwrap_or_else(|| crate::fs::initial_mounts())
+    }
+
     pub(crate) fn cgroup_root(&self) -> Arc<Cgroup> {
         self.cgroup_ns
             .as_ref()
@@ -279,8 +285,8 @@ impl Credentials {
             self.mount_ns = Some(Arc::new(MountNamespace::new(
                 NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 self.user_namespace_id(),
-                self.mount_ns.as_deref(),
-            )?));
+                self.mounts(),
+            )));
         }
         Ok(())
     }

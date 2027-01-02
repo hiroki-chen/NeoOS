@@ -1,169 +1,262 @@
-//! Mount operations are confined to a private namespace owned by the
-//! caller's user namespace. The boot mount tree is never mutated.
+//! mount, umount2 and pivot_root. Changes need CAP_SYS_ADMIN in the user
+//! namespace that owns the caller's mount namespace.
 use super::{fs::read_path, SYS_MOUNT, SYS_PIVOT_ROOT, SYS_UMOUNT2};
-use crate::vfs::{FileSystem, FileType};
 use crate::{
     error::{Errno, KResult},
     fs::{
         cgroup,
-        mount::{NODEV, NOEXEC, NOSUID, RDONLY},
-        proc::PROC_FS,
-        tmpfs, AT_FDCWD,
+        devfs::{pts::Devpts, DEV_FS, DEV_PTS},
+        initial_mounts,
+        mount::{MountNamespace, New, ATTRS, NODEV, NOEXEC, NOSUID, RDONLY},
+        proc::{PROC_FS, SYS_FS},
+        tmpfs::{self, Options},
+        AT_FDCWD,
     },
-    process::{capabilities::SYS_ADMIN, thread::Thread},
+    process::{capabilities::SYS_ADMIN, thread::Thread, Process},
+    utils::split_path,
+    vfs::{FileSystem, FileType, Inode},
 };
+use alloc::{string::String, sync::Arc};
 
-const REMOUNT: u64 = 32;
-const BIND: u64 = 4096;
-const REC: u64 = 16384;
-const SILENT: u64 = 32768;
+const REMOUNT: u64 = 1 << 5;
+const BIND: u64 = 1 << 12;
+const REC: u64 = 1 << 14;
+const SILENT: u64 = 1 << 15;
 const PRIVATE: u64 = 1 << 18;
 const SLAVE: u64 = 1 << 19;
-const RELATIME: u64 = 1 << 21;
-const ATTRS: u64 = RDONLY | NOSUID | NODEV;
+// NOATIME, NODIRATIME, RELATIME, STRICTATIME and LAZYTIME. Every filesystem
+// has a single policy for access times.
+const TIMES: u64 = 1 << 10 | 1 << 11 | 1 << 21 | 1 << 24 | 1 << 25;
 
-pub fn syscall(thread: &Thread, op: u64, [a, b, c, d, e, _]: [u64; 6]) -> KResult<usize> {
-    let ns = {
+const MNT_FORCE: u64 = 1;
+const MNT_DETACH: u64 = 2;
+const UMOUNT_NOFOLLOW: u64 = 8;
+
+pub fn syscall(thread: &Thread, op: u64, args: [u64; 6]) -> KResult<usize> {
+    let private = {
         let p = thread.parent.lock();
-        let ns = p.creds.mount_ns.as_ref().ok_or(Errno::EPERM)?;
-        if ns.owner != p.creds.user_namespace_id()
-            || thread.inner.lock().caps.effective & SYS_ADMIN == 0
-        {
+        // Also a capability that only counts in the caller's user namespace.
+        let caps = thread.inner.lock().caps.effective;
+        if p.creds.mounts().owner != p.creds.user_namespace_id() || caps & SYS_ADMIN == 0 {
             return Err(Errno::EPERM);
         }
-        ns.clone()
+        p.creds.mount_ns.clone()
     };
-    let target = read_path(thread, if op == SYS_UMOUNT2 { a } else { b })?;
-    let mut flags = d & !SILENT;
-    if flags & 0xffff0000 == 0xc0ed0000 {
-        flags &= 0xffff;
-    }
-    let source = if op == SYS_PIVOT_ROOT || (op == SYS_MOUNT && flags & (BIND | REMOUNT) == BIND) {
-        Some(read_path(thread, a)?)
-    } else {
-        None
-    };
-    let fresh = op == SYS_MOUNT && flags & (REMOUNT | BIND | SLAVE | PRIVATE) == 0;
-    let kind = if fresh {
-        Some(read_path(thread, c)?)
-    } else {
-        None
-    };
-    let options = if fresh && e != 0 {
-        Some(read_path(thread, e)?)
-    } else {
-        None
-    };
-    let mut p = thread.parent.lock();
-    let (_, path, meta) = p.resolve_with_metadata(AT_FDCWD as _, &target, true)?;
-
-    let dir = meta.type_ == FileType::Dir;
-    if op == SYS_UMOUNT2 {
-        if b & !2 != 0 {
-            return Err(Errno::EINVAL);
+    let ns = private.as_deref().unwrap_or_else(|| initial_mounts());
+    match op {
+        SYS_MOUNT => mount(thread, ns, args)?,
+        SYS_UMOUNT2 => {
+            umount(thread, ns, args[0], args[1])?;
+            // The old tree still holds the filesystem. Free it now and not
+            // with the next change.
+            ns.tree.synchronize();
         }
-        ns.tree.write().detach(&path, b == 2)?;
-    } else if let Some(source) = source {
-        let (node, src, src_meta) = p.resolve_with_metadata(AT_FDCWD as _, &source, true)?;
-        if dir != (src_meta.type_ == FileType::Dir) {
-            return Err(Errno::ENOTDIR);
-        }
-        if op == SYS_PIVOT_ROOT {
-            if !dir {
-                return Err(Errno::ENOTDIR);
-            }
-            ns.tree.write().pivot(&src, &path, &mut p.cwd)?;
-            PROC_FS.refresh(&p);
-        } else {
-            if flags & !(BIND | REC) != 0 {
-                return Err(Errno::EINVAL);
-            }
-            ns.tree.write().bind(path, &src, node, flags & REC != 0)?;
-        }
-    } else if flags & !REC == PRIVATE || flags & !REC == SLAVE {
-        // There are no shared peer groups. A private mount already has
-        // neither a master nor any propagation to a parent namespace.
-        if ns.tree.read().point(&path).is_none() {
-            return Err(Errno::EINVAL);
-        }
-    } else if flags & !(ATTRS | NOEXEC) == (REMOUNT | BIND) {
-        ns.tree.write().remount(&path, flags & (ATTRS | NOEXEC))?;
-    } else if kind.as_deref() == Some("tmpfs") && flags & !ATTRS == 0 {
-        if !dir {
-            return Err(Errno::ENOTDIR);
-        }
-        let mut mode = 0o1777;
-        for opt in options
-            .as_deref()
-            .unwrap_or("")
-            .split(',')
-            .filter(|s| !s.is_empty())
-        {
-            let value = opt.strip_prefix("mode=").ok_or(Errno::EINVAL)?;
-            mode = u16::from_str_radix(value, 8).map_err(|_| Errno::EINVAL)?;
-            if mode > 0o7777 {
-                return Err(Errno::EINVAL);
-            }
-        }
-        let node = tmpfs::root(p.creds.uid.effective, p.creds.gid.effective, mode)?;
-        ns.tree
-            .write()
-            .attach(path, node, "tmpfs", flags | NODEV, None)?;
-    } else if kind.as_deref() == Some("proc") && flags & !(ATTRS | NOEXEC) == 0 {
-        if !dir {
-            return Err(Errno::ENOTDIR);
-        }
-        if !thread.pid_ns.isolated() || options.is_some() {
-            return Err(Errno::EPERM);
-        }
-        ns.tree.write().attach(
-            path,
-            PROC_FS.root_inode(),
-            "proc",
-            flags | NODEV | NOEXEC | NOSUID,
-            None,
-        )?;
-    } else if kind.as_deref() == Some("cgroup2") && flags & !(ATTRS | NOEXEC | RELATIME) == 0 {
-        if !dir {
-            return Err(Errno::ENOTDIR);
-        }
-        // The mount starts at the root of the caller's cgroup namespace,
-        // which has to belong to the caller's user namespace.
-        let owner = p.creds.cgroup_ns.as_ref().map_or(1, |ns| ns.owner);
-        if owner != p.creds.user_namespace_id() {
-            return Err(Errno::EPERM);
-        }
-        if options.is_some_and(|options| !options.is_empty()) {
-            return Err(Errno::EINVAL);
-        }
-        ns.tree.write().attach(
-            path,
-            cgroup::directory(p.creds.cgroup_root()),
-            "cgroup2",
-            flags & !RELATIME,
-            None,
-        )?;
-    } else if kind.as_deref() == Some("devpts") && flags & !(ATTRS | NOEXEC) == 0 {
-        if !dir {
-            return Err(Errno::ENOTDIR);
-        }
-        let mut private = false;
-        for opt in options.as_deref().unwrap_or("").split(',') {
-            match opt {
-                "newinstance" => private = true,
-                "ptmxmode=0666" | "mode=620" | "mode=0620" => (),
-                _ => return Err(Errno::EINVAL),
-            }
-        }
-        if !private {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let fs = crate::fs::devfs::DeviceFilesystem::private_pts();
-        ns.tree
-            .write()
-            .attach(path, fs.root_inode(), "devpts", flags, Some(fs))?;
-    } else {
-        return Err(Errno::EOPNOTSUPP);
+        SYS_PIVOT_ROOT => pivot_root(thread, ns, args[0], args[1])?,
+        _ => return Err(Errno::ENOSYS),
     }
     Ok(0)
+}
+
+fn umount(thread: &Thread, ns: &MountNamespace, target: u64, flags: u64) -> KResult<()> {
+    if flags & !(MNT_FORCE | MNT_DETACH | UMOUNT_NOFOLLOW) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let target = read_path(thread, target)?;
+    let p = thread.parent.lock();
+    let follow = flags & UMOUNT_NOFOLLOW == 0;
+    let (_, path) = p.resolve_at(AT_FDCWD as _, &target, follow, &p.creds)?;
+    ns.change(|tree| tree.detach(&path, flags & MNT_DETACH != 0))
+}
+
+fn pivot_root(thread: &Thread, ns: &MountNamespace, new: u64, old: u64) -> KResult<()> {
+    let new = read_path(thread, new)?;
+    let old = read_path(thread, old)?;
+    let mut p = thread.parent.lock();
+    let (_, old, old_meta) = p.resolve_with_metadata(AT_FDCWD as _, &old, true)?;
+    let (_, new, new_meta) = p.resolve_with_metadata(AT_FDCWD as _, &new, true)?;
+    if old_meta.type_ != FileType::Dir || new_meta.type_ != FileType::Dir {
+        return Err(Errno::ENOTDIR);
+    }
+    let mut cwd = p.cwd.clone();
+    ns.change(|tree| tree.pivot(&new, &old, &mut cwd))?;
+    p.cwd = cwd;
+    PROC_FS.refresh(&p);
+    Ok(())
+}
+
+fn mount(thread: &Thread, ns: &MountNamespace, args: [u64; 6]) -> KResult<()> {
+    let [source, target, kind, mut flags, data, _] = args;
+    // Old programs put a magic number into the upper half.
+    if flags & 0xffff_0000 == 0xc0ed_0000 {
+        flags &= 0xffff;
+    }
+    flags &= !(SILENT | TIMES);
+    let target = read_path(thread, target)?;
+    let text = |address| match address {
+        0 => Ok(String::new()),
+        _ => read_path(thread, address),
+    };
+
+    if flags & REMOUNT != 0 {
+        if flags & !(REMOUNT | BIND | ATTRS) != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        // With MS_BIND only this mount changes, not the filesystem.
+        let data = text(if flags & BIND == 0 { data } else { 0 })?;
+        let p = thread.parent.lock();
+        let (_, path) = p.resolve_at(AT_FDCWD as _, &target, true, &p.creds)?;
+        if !data.is_empty() {
+            let root = ns.tree.read().owned(&path, ns.owner)?;
+            configure(&p, &*root, &data)?;
+        }
+        return ns.change(|tree| tree.remount(&path, flags & ATTRS));
+    }
+    if flags & BIND != 0 {
+        if flags & !(BIND | REC | ATTRS) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        // As in Linux, other attributes take a second call with MS_REMOUNT.
+        let source = read_path(thread, source)?;
+        let p = thread.parent.lock();
+        let (node, source, meta) = p.resolve_with_metadata(AT_FDCWD as _, &source, true)?;
+        let (path, parent) = mount_point(&p, &target, meta.type_ == FileType::Dir)?;
+        return ns.change(|tree| tree.bind(path, &parent, &source, node, flags & REC != 0));
+    }
+    if matches!(flags & !REC, PRIVATE | SLAVE) {
+        // There are no shared peer groups. A private mount already has
+        // neither a master nor any propagation to a parent namespace.
+        let p = thread.parent.lock();
+        let (_, path) = p.resolve_at(AT_FDCWD as _, &target, true, &p.creds)?;
+        return match ns.tree.read().point(&path) {
+            Some(_) => Ok(()),
+            None => Err(Errno::EINVAL),
+        };
+    }
+    if flags & !ATTRS != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let kind = read_path(thread, kind)?;
+    let source = text(source)?;
+    let data = text(data)?;
+    let p = thread.parent.lock();
+    let (path, parent) = mount_point(&p, &target, true)?;
+    let (fs, node, mut required) = open(thread, &p, ns, &kind, &data)?;
+    if ns.owner != 1 {
+        required |= NODEV;
+    }
+    let source = if source.is_empty() { "none" } else { &source };
+    ns.change(|tree| {
+        let new = New {
+            node,
+            fs,
+            source,
+            flags,
+            required,
+            owner: ns.owner,
+        };
+        tree.attach(path, &parent, new)
+    })
+}
+
+/// The name of a mount point and the directory that it is in.
+fn mount_point(p: &Process, target: &str, dir: bool) -> KResult<(String, Arc<dyn Inode>)> {
+    let (_, path, meta) = p.resolve_with_metadata(AT_FDCWD as _, target, true)?;
+    if dir != (meta.type_ == FileType::Dir) {
+        return Err(Errno::ENOTDIR);
+    }
+    let (parent, _) = split_path(&path)?;
+    let (parent, _) = p.resolve_at(AT_FDCWD as _, parent, true, &p.creds)?;
+    Ok((path, parent))
+}
+
+/// Translate an ID from the mount options.
+fn owner(p: &Process, id: u32, group: bool) -> KResult<u32> {
+    match &p.creds.user_ns {
+        Some(ns) => ns.translate(id, group),
+        None => Ok(id),
+    }
+}
+
+/// Find or create a filesystem. Returns its type, its root directory and the
+/// flags that its mounts always have.
+fn open(
+    thread: &Thread,
+    p: &Process,
+    ns: &MountNamespace,
+    kind: &str,
+    data: &str,
+) -> KResult<(&'static str, Arc<dyn Inode>, u64)> {
+    // The namespace of the boot process. Its administrator is the one of the
+    // machine and may see every device and process.
+    let initial = ns.owner == 1;
+    let check = |allowed: bool| match allowed {
+        true => Ok(()),
+        false => Err(Errno::EPERM),
+    };
+    if matches!(kind, "proc" | "sysfs" | "cgroup2" | "devtmpfs" | "devfs") && !data.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    Ok(match kind {
+        "tmpfs" => {
+            let (uid, gid) = (p.creds.uid.effective, p.creds.gid.effective);
+            let mut options = Options::new(0o1777, uid, gid);
+            options.parse(data, |id, group| owner(p, id, group))?;
+            ("tmpfs", tmpfs::mount(&options)?, 0)
+        }
+        // There are no POSIX message queues. Runtimes still expect the place
+        // where they would appear. It has no room for other inodes.
+        "mqueue" => {
+            let (uid, gid) = (p.creds.uid.effective, p.creds.gid.effective);
+            let options = Options {
+                inodes: Some(1),
+                ..Options::new(0o1777, uid, gid)
+            };
+            ("mqueue", tmpfs::mount(&options)?, 0)
+        }
+        "devtmpfs" | "devfs" => {
+            check(initial)?;
+            ("devtmpfs", DEV_FS.clone(), 0)
+        }
+        "devpts" => {
+            // Without this option the administrator gets the terminals that
+            // belong to /dev/ptmx.
+            let fs = if initial && !data.split(',').any(|option| option == "newinstance") {
+                DEV_PTS.clone()
+            } else {
+                Devpts::private()
+            };
+            configure(p, &*fs, data)?;
+            ("devpts", fs, 0)
+        }
+        "proc" => {
+            check(initial || thread.pid_ns.isolated())?;
+            ("proc", PROC_FS.root_inode(), NOSUID | NODEV | NOEXEC)
+        }
+        "sysfs" => {
+            check(p.creds.net_ns.owner() == ns.owner)?;
+            ("sysfs", SYS_FS.root_inode(), RDONLY)
+        }
+        // The mount starts at the root of the caller's cgroup namespace.
+        "cgroup2" => {
+            let owner = p.creds.cgroup_ns.as_ref().map_or(1, |ns| ns.owner);
+            check(owner == ns.owner)?;
+            ("cgroup2", cgroup::directory(p.creds.cgroup_root()), 0)
+        }
+        _ => return Err(Errno::ENODEV),
+    })
+}
+
+/// Change the settings of a mounted filesystem.
+fn configure(p: &Process, root: &dyn Inode, data: &str) -> KResult<()> {
+    let id = |id, group| owner(p, id, group);
+    if let Some(fs) = tmpfs::instance(root) {
+        fs.configure(data, id)
+    } else if let Some(fs) = root.downcast_ref::<Devpts>() {
+        let mut settings = fs.settings();
+        settings.parse(data, id)?;
+        fs.configure(settings);
+        Ok(())
+    } else {
+        Err(Errno::EINVAL)
+    }
 }

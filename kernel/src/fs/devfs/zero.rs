@@ -53,9 +53,4 @@ impl Inode for ZeroINode {
             rdev: make_dev(1, if self.full { 7 } else { 5 }),
         })
     }
-
-    fn update(&self, change: crate::vfs::Change<'_>) -> KResult<()> {
-        change.resolve(self.metadata()?.permissions())?;
-        Ok(())
-    }
 }

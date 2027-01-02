@@ -1037,7 +1037,9 @@ pub fn init_process(first_proc: &str, args: &str) {
     let inode: Arc<dyn Inode> = if first_proc == "/init" {
         Arc::new(super::Embedded::Init)
     } else {
-        crate::fs::boot_tree()
+        crate::fs::initial_mounts()
+            .tree
+            .read()
             .walk(
                 ROOT_INODE.clone(),
                 "",

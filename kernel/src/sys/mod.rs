@@ -695,7 +695,7 @@ impl Statx {
             out.btime.nsec = t.nsec;
         }
         if requested & Self::MNT_ID != 0 {
-            if let Some(id) = mount_id.or_else(|| crate::fs::proc::mount_id(stat.st_dev as usize)) {
+            if let Some(id) = mount_id {
                 out.mask |= Self::MNT_ID;
                 out.mnt_id = id;
             }

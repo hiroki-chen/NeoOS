@@ -123,18 +123,11 @@ pub(super) fn filesystems() -> String {
     #[cfg(feature = "mount_sfs")]
     out.push_str("\tsfs\n");
     out.push_str(
-        "nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevfs\nnodev\tdevpts\nnodev\tcgroup2\n",
+        "nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevtmpfs\nnodev\tdevpts\n\
+         nodev\tmqueue\nnodev\tcgroup2\n",
     );
     if JOURNAL_FS.is_some() {
         out.push_str("nodev\tapfs-journal\n");
     }
     out
-}
-
-pub(crate) fn mount_id(dev: usize) -> Option<u64> {
-    crate::fs::boot_tree().device_id(dev)
-}
-
-pub(super) fn mountinfo() -> String {
-    crate::fs::boot_tree().render(true)
 }

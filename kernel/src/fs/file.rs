@@ -159,6 +159,8 @@ pub struct File {
     /// allocate and copy the path on every read or write.
     pub path: Arc<str>,
     pub mount_id: Option<u64>,
+    /// Whether the mount forbids executing it.
+    pub noexec: bool,
     path_only: bool,
     pub fd_cloexec: bool,
     pub file_option: Arc<RwLock<FileOption>>,
@@ -193,6 +195,7 @@ impl File {
     ) -> Self {
         Self {
             mount_id: None,
+            noexec: false,
             path_only: !open_option.intersects(FileOpenOption::READ | FileOpenOption::WRITE),
             path: path.into(),
             fd_cloexec,
@@ -270,6 +273,9 @@ impl File {
         {
             return Err(Errno::EACCES);
         }
+        if self.noexec && prot.contains(crate::sys::Prot::PROT_EXEC) {
+            return Err(Errno::EPERM);
+        }
 
         let mode = if flags & crate::sys::MAP_SHARED == 0 {
             FileMapMode::Private
@@ -286,6 +292,7 @@ impl File {
             },
             file: self.inode.clone(),
             mode,
+            noexec: self.noexec,
             mem_start: 0,
             file_start: offset,
             file_end: offset.checked_add(length).ok_or(Errno::EOVERFLOW)?,

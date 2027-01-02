@@ -5,40 +5,15 @@ use super::{
     callback::{Backing, FileArenaCallback, SharedAnon},
     check_permission,
     shared::Pinned,
-    AccessType, ArenaFlags, PageTableBehaviors,
+    AccessType, ArenaFlags, Frame, PageTableBehaviors,
 };
 use crate::{
     arch::PAGE_SIZE,
-    memory::{allocate_frame, deallocate_frame, page_frame_number, phys_to_virt},
+    memory::{allocate_frame, page_frame_number, phys_to_virt},
     process::thread::AddressSpace,
 };
 use alloc::sync::Arc;
 use x86_64::{PhysAddr, VirtAddr};
-
-/// A frame without a live translation. Fork snapshots hold it by Arc.
-/// A failed read or a racing fault releases the unpublished frame.
-pub(super) struct Frame(pub(super) PhysAddr);
-
-impl Frame {
-    pub(super) fn zeroed() -> Option<Self> {
-        let frame = Self(allocate_frame().ok()?);
-        // No PTE refers to this frame until ownership is transferred.
-        unsafe { (phys_to_virt(frame.0.as_u64()) as *mut u8).write_bytes(0, PAGE_SIZE) };
-        Some(frame)
-    }
-
-    fn publish(self) -> PhysAddr {
-        let addr = self.0;
-        core::mem::forget(self);
-        addr
-    }
-}
-
-impl Drop for Frame {
-    fn drop(&mut self) {
-        deallocate_frame(self.0.as_u64()).unwrap();
-    }
-}
 
 enum Source {
     Anonymous(Option<Arc<SharedAnon>>),
@@ -93,13 +68,7 @@ impl Source {
                 }
                 let frame = Frame::zeroed()?;
                 // Exclusive, initialized memory, still invisible to users.
-                let dst = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        phys_to_virt(frame.0.as_u64()) as *mut u8,
-                        PAGE_SIZE,
-                    )
-                };
-                file.fill_data(page, dst).ok()?;
+                file.fill_data(page, unsafe { frame.bytes() }).ok()?;
                 Some(Prepared::Private(frame))
             }
         }

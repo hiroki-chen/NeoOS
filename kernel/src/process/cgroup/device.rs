@@ -21,6 +21,7 @@ static PROGRAMS: Mutex<BTreeMap<u32, Weak<Program>>> = Mutex::new(BTreeMap::new(
 
 const BLOCK: u16 = 1;
 const CHAR: u16 = 2;
+const MKNOD: u16 = 1;
 const READ: u16 = 2;
 const WRITE: u16 = 4;
 pub(crate) const MAX_INSTRUCTIONS: usize = 4096;
@@ -42,12 +43,18 @@ impl Access {
         if want & credentials::WRITE != 0 {
             access |= WRITE;
         }
-        let block = meta.type_ == FileType::BlockDevice;
+        Self {
+            access,
+            ..Self::mknod(meta.type_ == FileType::BlockDevice, meta.rdev)
+        }
+    }
+
+    pub fn mknod(block: bool, number: usize) -> Self {
         Self {
             kind: if block { BLOCK } else { CHAR },
-            access,
-            major: vfs::major(meta.rdev),
-            minor: vfs::minor(meta.rdev),
+            access: MKNOD,
+            major: vfs::major(number),
+            minor: vfs::minor(number),
         }
     }
 }

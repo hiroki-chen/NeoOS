@@ -11,6 +11,8 @@ pub trait FileSystem: Send + Sync {
 
 #[derive(Debug, Default)]
 pub struct FsInfo {
+    /// The value of f_type in statfs.
+    pub magic: u32,
     pub bsize: usize,
     pub frsize: usize,
     pub blocks: usize,
@@ -19,6 +21,19 @@ pub struct FsInfo {
     pub files: usize,
     pub ffree: usize,
     pub namemax: usize,
+}
+
+impl FsInfo {
+    /// For filesystems that do not store any files.
+    pub fn without_blocks(magic: u32) -> Self {
+        Self {
+            magic,
+            bsize: 4096,
+            frsize: 4096,
+            namemax: 255,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +196,8 @@ pub struct Create<'a> {
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
+    /// The device number of a device node.
+    pub rdev: usize,
     pub target: Option<&'a str>,
     pub time: Option<Timestamp>,
 }
@@ -192,6 +209,7 @@ impl<'a> Create<'a> {
             mode,
             uid: 0,
             gid: 0,
+            rdev: 0,
             target: None,
             time: None,
         }
@@ -199,12 +217,10 @@ impl<'a> Create<'a> {
 
     pub fn symlink(target: &'a str, uid: u32, gid: u32) -> Self {
         Self {
-            kind: FileType::SymLink,
-            mode: 0o777,
             uid,
             gid,
             target: Some(target),
-            time: None,
+            ..Self::root(FileType::SymLink, 0o777)
         }
     }
 

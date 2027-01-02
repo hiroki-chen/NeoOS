@@ -42,10 +42,6 @@ fn journal_info() -> Option<FsInfo> {
     None
 }
 
-fn mounts() -> String {
-    super::boot_tree().render(false)
-}
-
 fn hostname() -> String {
     let name = current().map_or_else(
         |_| *crate::sys::NODENAME.read(),
@@ -88,7 +84,6 @@ fn net_dev() -> String {
 mod meminfo;
 mod net;
 mod system;
-pub(crate) use system::mount_id;
 mod task;
 
 // Only the mount's presence is fixed at boot. statfs reads live counters.
@@ -152,10 +147,10 @@ impl ProcFileSystem {
     pub fn new() -> Arc<Self> {
         let fs = Self::empty(PROC_ID);
         fs.mount_point.generated_file("mounts", || {
-            let ns = current()
-                .ok()
-                .and_then(|t| t.parent.lock().creds.mount_ns.clone());
-            ns.map_or_else(mounts, |ns| ns.tree.read().render(false))
+            current().map_or_else(
+                |_| String::new(),
+                |t| t.parent.lock().creds.mounts().tree.read().render(false),
+            )
         });
         fs.mount_point.generated_file("meminfo", meminfo::render);
         fs.mount_point
@@ -280,20 +275,15 @@ impl FileSystem for ProcFileSystem {
     }
 
     fn info(&self) -> FsInfo {
-        if self.dev == JOURNAL_ID {
-            if let Some(info) = journal_info() {
-                return info;
-            }
-        }
+        let magic = match self.dev {
+            JOURNAL_ID => u32::from_le_bytes(*b"NLOG"),
+            SYS_ID => 0x6265_6572,
+            _ => 0x9fa0,
+        };
+        let journal = (self.dev == JOURNAL_ID).then(journal_info).flatten();
         FsInfo {
-            bsize: crate::arch::PAGE_SIZE,
-            frsize: crate::arch::PAGE_SIZE,
-            blocks: 0,
-            bfree: 0,
-            bavail: 0,
-            files: 0,
-            ffree: 0,
-            namemax: 255,
+            magic,
+            ..journal.unwrap_or_else(|| FsInfo::without_blocks(magic))
         }
     }
 }

@@ -150,10 +150,16 @@ impl Membership {
 
     /// `want` uses the permission bits of the credentials module.
     pub fn allows_device(&self, meta: &Metadata, want: u16) -> bool {
-        let Some(group) = &self.group else {
-            return ROOT.allows_device(Access::new(meta, want));
-        };
-        group.allows_device(Access::new(meta, want))
+        self.allows(Access::new(meta, want))
+    }
+
+    pub fn allows_mknod(&self, block: bool, number: usize) -> bool {
+        self.allows(Access::mknod(block, number))
+    }
+
+    fn allows(&self, access: Access) -> bool {
+        let group = self.group.as_ref().unwrap_or(&ROOT);
+        group.allows_device(access)
     }
 
     /// A zombie no longer populates its group, but counts as one task until

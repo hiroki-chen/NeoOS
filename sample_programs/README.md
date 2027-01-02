@@ -73,6 +73,9 @@ The following [sandbox checks](../doc/sandbox.md) start as root in a disposable 
   bind mounts and both forms of `pivot_root` used by bubblewrap. It also
   checks `openat` on a procfs directory descriptor across a root change
   and after the last visible procfs mount is detached.
+* `/bin/mounts_test` checks mounts in the boot namespace and in new ones,
+  tmpfs limits and memory use, shared mappings, devtmpfs, devpts instances,
+  device nodes, `noexec` and lookups during concurrent mounts.
 * `/bin/cgroup_test` checks the cgroup hierarchy, limits on processes, freezing
   of running, queued and sleeping processes, killing a group that forks,
   CPU time, delegation, cgroup namespaces and device filters.

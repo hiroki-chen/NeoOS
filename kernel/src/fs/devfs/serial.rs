@@ -13,6 +13,7 @@ use crate::{
 
 pub struct SerialINode {
     id: u64,
+    index: usize,
     serial_driver: Arc<dyn SerialDriver>,
 }
 
@@ -27,6 +28,7 @@ impl SerialINode {
                 // Need an explicit type annotation.
                 let inode: Arc<dyn Inode> = Arc::new(Self {
                     id: INODE_COUNT.fetch_add(1, Ordering::SeqCst),
+                    index: idx,
                     serial_driver: driver,
                 });
 
@@ -67,12 +69,7 @@ impl Inode for SerialINode {
             nlinks: 1,
             uid: 0,
             gid: 0,
-            rdev: make_dev(4, self.id as _),
+            rdev: make_dev(4, 64 + self.index),
         })
-    }
-
-    fn update(&self, change: crate::vfs::Change<'_>) -> KResult<()> {
-        change.resolve(self.metadata()?.permissions())?;
-        Ok(())
     }
 }

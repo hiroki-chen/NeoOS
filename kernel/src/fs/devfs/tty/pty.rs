@@ -3,14 +3,15 @@
 use super::*;
 use crate::{
     fs::{
-        devfs::{DeviceFilesystem, DEVPTS_ID},
+        devfs::{pts::Devpts, DEV_FS},
         epoll::EdgeSource,
         file::{File, FileObject, OpenContext, OpenFile},
     },
     process::thread::Thread,
     syscall::Oflags,
+    vfs::FileSystem,
 };
-use alloc::{string::ToString, sync::Weak};
+use alloc::sync::Weak;
 
 const TIOCSCTTY: u32 = 0x540e;
 const TIOCNOTTY: u32 = 0x5422;
@@ -26,7 +27,6 @@ const TIOCPKT: u32 = 0x5420;
 const TIOCGPKT: u32 = 0x80045438;
 const TIOCSETD: u32 = 0x5423;
 const TIOCGETD: u32 = 0x5424;
-const LIMIT: usize = 1024;
 
 // Private scalar ioctls shared with neoos-libc/tty.rs. Only a privileged
 // process on its own controlling terminal can inspect or set a timestamp.
@@ -64,7 +64,7 @@ impl Session {
         let Some(tty) = self.tty() else {
             return (0, -1);
         };
-        let dev = match tty.number {
+        let dev = match tty.number() {
             Some(n) => make_dev(136 + n / 256, n % 256),
             None => make_dev(5, 0),
         };
@@ -131,12 +131,12 @@ pub(super) fn service_hangups() {
 pub enum TerminalNode {
     Console,
     Controlling,
-    Multiplexer(Weak<DeviceFilesystem>),
+    Multiplexer(Weak<Devpts>),
     Node(Arc<Tty>),
 }
 
 pub enum Pty {
-    Master(Arc<Tty>, Arc<DeviceFilesystem>),
+    Master(Arc<Tty>),
     Slave(Arc<Tty>),
 }
 
@@ -146,22 +146,20 @@ impl Inode for TerminalNode {
             Self::Console => return Ok(OpenFile::Console(TTY.clone())),
             Self::Multiplexer(fs) => {
                 let pts = fs.upgrade().ok_or(Errno::ENODEV)?;
-                let mut nodes = pts.mount_point.children.write();
-                let n = (0..LIMIT)
-                    .find(|n| !nodes.contains_key(&n.to_string()))
-                    .ok_or(Errno::ENOSPC)?;
-                let tty = Arc::new(Tty {
-                    number: Some(n),
-                    input: Line::new(Input {
-                        locked: true,
-                        uid: ctx.creds.uid.effective,
-                        gid: ctx.creds.gid.effective,
-                        mode: 0o620,
-                        ..Input::default()
-                    }),
-                });
-                nodes.insert(n.to_string(), Arc::new(Self::Node(tty.clone())));
-                return Ok(OpenFile::Pty(Arc::new(Pty::Master(tty, pts.clone()))));
+                let settings = pts.settings();
+                let tty = pts.allocate(|number| {
+                    Arc::new(Tty {
+                        pts: Some((pts.clone(), number)),
+                        input: Line::new(Input {
+                            locked: true,
+                            uid: ctx.creds.uid.effective,
+                            gid: settings.gid.unwrap_or(ctx.creds.gid.effective),
+                            mode: settings.mode,
+                            ..Input::default()
+                        }),
+                    })
+                })?;
+                return Ok(OpenFile::Pty(Arc::new(Pty::Master(tty))));
             }
             Self::Node(tty) => tty.clone(),
             Self::Controlling => {
@@ -172,7 +170,7 @@ impl Inode for TerminalNode {
                 process.session.tty().ok_or(Errno::ENXIO)?
             }
         };
-        if tty.number.is_none() {
+        if tty.pts.is_none() {
             ctx.node = Arc::new(Self::Console);
             return Ok(OpenFile::Console(tty));
         }
@@ -195,6 +193,12 @@ impl Inode for TerminalNode {
         }
         Ok(OpenFile::Pty(end))
     }
+    fn fs(&self) -> Option<Arc<dyn FileSystem>> {
+        match self {
+            Self::Node(tty) => Some(tty.pts.as_ref()?.0.clone()),
+            _ => DEV_FS.fs(),
+        }
+    }
     fn metadata(&self) -> KResult<Metadata> {
         let mut meta = TTY.metadata()?;
         match self {
@@ -210,8 +214,8 @@ impl Inode for TerminalNode {
                 meta.rdev = make_dev(5, 2);
             }
             Self::Node(tty) => {
-                let n = tty.number.unwrap();
-                meta.dev = DEVPTS_ID;
+                let (pts, n) = tty.pts.as_ref().unwrap();
+                meta.dev = pts.dev;
                 meta.inode = 2 + n;
                 meta.rdev = make_dev(136 + n / 256, n % 256);
                 let state = tty.input.lock();
@@ -244,11 +248,9 @@ impl Inode for TerminalNode {
 impl Drop for Pty {
     fn drop(&mut self) {
         match self {
-            Pty::Master(tty, pts) => {
-                pts.mount_point
-                    .children
-                    .write()
-                    .remove(&tty.number.unwrap().to_string());
+            Pty::Master(tty) => {
+                let (pts, number) = tty.pts.as_ref().unwrap();
+                pts.release(*number);
                 let mut state = tty.input.lock();
                 state.hung_up = true;
                 state.flush();
@@ -268,6 +270,10 @@ impl Drop for Pty {
 }
 
 impl Tty {
+    fn number(&self) -> Option<usize> {
+        self.pts.as_ref().map(|(_, number)| *number)
+    }
+
     fn open_slave(self: &Arc<Self>) -> KResult<Arc<Pty>> {
         let mut state = self.input.lock();
         if state.locked || state.hung_up {
@@ -346,7 +352,7 @@ impl Tty {
                     .map(|elapsed| elapsed.as_secs() as usize)
                     .ok_or(Errno::ENOENT);
             }
-            TIOCGPTN if master => return put_int(self.number.unwrap() as i32),
+            TIOCGPTN if master => return put_int(self.number().unwrap() as i32),
             TIOCSPTLCK if master => {
                 let lock = get_int()?;
                 self.input.lock().locked = lock != 0;
@@ -360,7 +366,7 @@ impl Tty {
                 let flags = Oflags::from_bits_truncate(arg);
                 let file = File::new(
                     Arc::new(TerminalNode::Node(self.clone())),
-                    &alloc::format!("/dev/pts/{}", self.number.unwrap()),
+                    &alloc::format!("/dev/pts/{}", self.number().unwrap()),
                     flags.contains(Oflags::CLOEXEC),
                     flags.to_open_options(),
                     OpenFile::Pty(self.open_slave()?),
@@ -464,7 +470,7 @@ impl Tty {
                             state.master_input(byte);
                             drop(state);
                             self.deliver();
-                        } else if self.number.is_some() {
+                        } else if self.pts.is_some() {
                             if state.output.len() >= MAX_INPUT {
                                 return Err(Errno::EAGAIN);
                             }
@@ -555,7 +561,7 @@ impl Tty {
         }
         self.validate_ioctl(cmd, arg)?;
         let result = self.io_control(cmd, arg as usize);
-        if self.number.is_some() {
+        if self.pts.is_some() {
             self.deliver();
         }
         result
@@ -565,7 +571,7 @@ impl Tty {
 impl Pty {
     pub fn endpoint(&self) -> (&Arc<Tty>, bool) {
         match self {
-            Self::Master(tty, _) => (tty, true),
+            Self::Master(tty) => (tty, true),
             Self::Slave(tty) => (tty, false),
         }
     }

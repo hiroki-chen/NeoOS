@@ -389,6 +389,7 @@ impl Journal {
             - self.cache.reserved)
             / SECTOR;
         FsInfo {
+            magic: 0,
             bsize: SECTOR,
             frsize: SECTOR,
             blocks: (JOURNAL_SIZE - START) / SECTOR,

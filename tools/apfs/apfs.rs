@@ -73,7 +73,7 @@ mod image {
         apfs.load_nx_object_map().unwrap();
         apfs.mount_volumns_all().unwrap();
         crate::mount::Tree::new()
-            .mount_boot("/", "apfs", cfg!(feature = "apfs_write"), apfs, None)
+            .mount_boot("/", "apfs", 0, apfs, None)
             .unwrap()
     }
 
@@ -172,7 +172,7 @@ mod image {
             fs.mount_volumns_all().unwrap();
             fs.recover(end).unwrap();
             crate::mount::Tree::new()
-                .mount_boot("/", "apfs", true, fs, None)
+                .mount_boot("/", "apfs", 0, fs, None)
                 .unwrap()
         };
         {
@@ -223,11 +223,58 @@ mod checkpoint;
 mod mount;
 #[path = "../../kernel/src/fs/tmpfs.rs"]
 mod tmpfs;
+mod tmpfs_tests;
 mod vfs_tests;
 
-static INODE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn boot_tree() -> &'static mount::Tree {
-    static TREE: std::sync::OnceLock<mount::Tree> = std::sync::OnceLock::new();
-    TREE.get_or_init(vfs_tests::boot)
+// What tmpfs and the mount tree need from the rest of the kernel.
+#[path = "../../kernel/src/sync/rcu.rs"]
+mod rcu;
+fn cpu_id() -> usize {
+    thread_local!(static ID: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    ID.with(|id| *id)
 }
+mod sync {
+    pub use crate::rcu::RcuLock;
+    pub use std::sync::OnceLock;
+}
+mod memory {
+    pub fn physical_memory_bytes() -> (usize, usize) {
+        (1 << 30, 1 << 29)
+    }
+}
+mod devfs {
+    use crate::vfs::Inode;
+    use std::sync::Arc;
+
+    pub fn driver(_: usize) -> Option<Arc<dyn Inode>> {
+        None
+    }
+}
+mod mm {
+    use std::{ops::Range, sync::Mutex};
+
+    pub struct Frame(Mutex<Box<[u8; 4096]>>);
+
+    impl Frame {
+        pub fn filled(at: usize, data: &[u8]) -> Option<Self> {
+            // Catch reads of bytes that nobody wrote.
+            let frame = Self(Mutex::new(Box::new([0xaa; 4096])));
+            frame.clear(0..at);
+            frame.write(at, data);
+            frame.clear(at + data.len()..4096);
+            Some(frame)
+        }
+        pub fn read(&self, at: usize, buf: &mut [u8]) {
+            buf.copy_from_slice(&self.0.lock().unwrap()[at..at + buf.len()]);
+        }
+        pub fn write(&self, at: usize, data: &[u8]) {
+            self.0.lock().unwrap()[at..at + data.len()].copy_from_slice(data);
+        }
+        pub fn clear(&self, range: Range<usize>) {
+            self.0.lock().unwrap()[range].fill(0);
+        }
+    }
+}
+
+static INODE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

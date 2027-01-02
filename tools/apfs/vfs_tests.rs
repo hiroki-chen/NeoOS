@@ -1,23 +1,23 @@
 //! Exercise the same walker and inode locks as the kernel.
 use crate::{
     error::{Errno, KResult},
-    mount::{self, MountNamespace, Tree, RDONLY},
+    mount::{self, MountNamespace, New, Tree, RDONLY},
     tmpfs,
     vfs::*,
 };
 use std::sync::{Arc, Barrier};
 
-fn root() -> Arc<dyn Inode> {
-    tmpfs::root(10, 20, 0o755).unwrap()
+pub(super) fn root() -> Arc<dyn Inode> {
+    tmpfs::mount(&tmpfs::Options::new(0o755, 10, 20)).unwrap()
 }
 
-fn mkdir(parent: &dyn Inode, name: &str) -> Arc<dyn Inode> {
+pub(super) fn mkdir(parent: &dyn Inode, name: &str) -> Arc<dyn Inode> {
     parent
         .create(name, Create::root(FileType::Dir, 0o755))
         .unwrap()
 }
 
-pub(super) fn boot() -> Tree {
+fn boot() -> MountNamespace {
     let mut tree = Tree::new();
     let base = root();
     let dev = root();
@@ -30,13 +30,30 @@ pub(super) fn boot() -> Tree {
     dev.create("relative", Create::symlink("../absolute", 1, 2))
         .unwrap();
     dev.create("loop", Create::symlink("loop", 1, 2)).unwrap();
-    tree.mount_boot("/", "tmpfs", true, base.fs().unwrap(), None)
+    tree.mount_boot("/", "tmpfs", 0, base.fs().unwrap(), None)
         .unwrap();
-    tree.mount_boot("/dev", "devfs", true, dev.fs().unwrap(), Some(base))
+    tree.mount_boot("/dev", "devfs", 0, dev.fs().unwrap(), Some(base))
         .unwrap();
-    tree.mount_boot("/dev/pts", "devpts", true, pts.fs().unwrap(), Some(dev))
+    tree.mount_boot("/dev/pts", "devpts", 0, pts.fs().unwrap(), Some(dev))
         .unwrap();
-    tree
+    MountNamespace::initial(tree)
+}
+
+fn new(node: &Arc<dyn Inode>, fs: &'static str, flags: u64) -> New<'static> {
+    New {
+        node: node.clone(),
+        fs,
+        source: "none",
+        flags,
+        required: 0,
+        owner: 1,
+    }
+}
+
+fn attach(ns: &MountNamespace, path: &str, node: &Arc<dyn Inode>, flags: u64) -> KResult<()> {
+    let parent = path.rsplit_once('/').unwrap().0;
+    let parent = walk(&ns.tree.read(), &format!("{parent}/"))?.0;
+    ns.change(|tree| tree.attach(path.into(), &parent, new(node, "tmpfs", flags)))
 }
 
 fn walk(tree: &Tree, path: &str) -> KResult<(Arc<dyn Inode>, String)> {
@@ -53,8 +70,9 @@ fn walk(tree: &Tree, path: &str) -> KResult<(Arc<dyn Inode>, String)> {
 
 #[test]
 fn mount_roots_and_dotdot_use_visible_parents() {
-    let private = MountNamespace::new(1, 1, None).unwrap();
-    for tree in [crate::boot_tree(), &*private.tree.read()] {
+    let boot = boot();
+    let private = MountNamespace::new(3, 1, &boot);
+    for tree in [&*boot.tree.read(), &*private.tree.read()] {
         let pts = tree.point("/dev/pts").unwrap();
         for path in [
             "/dev/pts",
@@ -82,17 +100,121 @@ fn mount_roots_and_dotdot_use_visible_parents() {
 
 #[test]
 fn overmount_hides_children_until_detach() {
-    let mut tree = boot().private_copy();
-    let original = tree.point("/dev/pts").unwrap();
-    let cover = root();
-    let visible = mkdir(&*cover, "pts");
-    tree.attach("/dev".into(), cover, "tmpfs", RDONLY, None)
+    let boot = boot();
+    let private = MountNamespace::new(3, 1, &boot);
+    for ns in [&boot, &private] {
+        let original = ns.tree.read().point("/dev/pts").unwrap();
+        let cover = root();
+        let visible = mkdir(&*cover, "pts");
+        attach(ns, "/dev", &cover, RDONLY).unwrap();
+        let (node, _) = walk(&ns.tree.read(), "/dev/pts").unwrap();
+        assert_eq!(node.identity(), visible.identity());
+        assert_eq!(mount::writable(&*node), Err(Errno::EROFS));
+        // The way out leads to the directory below both layers.
+        let (up, name) = walk(&ns.tree.read(), "/dev/pts/../..").unwrap();
+        assert_eq!(name, "/");
+        assert!(Arc::ptr_eq(&up, &ns.tree.read().point("/").unwrap()));
+        ns.change(|tree| tree.detach("/dev", false)).unwrap();
+        let node = walk(&ns.tree.read(), "/dev/pts").unwrap().0;
+        assert!(Arc::ptr_eq(&node, &original));
+    }
+}
+
+#[test]
+fn boot_mounts_are_private_to_the_boot_namespace() {
+    let boot = boot();
+    let early = MountNamespace::new(3, 1, &boot);
+    let base = boot.tree.read().point("/").unwrap();
+    mkdir(&*base, "mnt");
+    let volume = root();
+    let sub = mkdir(&*volume, "sub");
+    mkdir(&*sub, "leaf");
+    attach(&boot, "/mnt", &volume, 0).unwrap();
+    attach(&boot, "/mnt/sub", &root(), 0).unwrap();
+    assert!(early.tree.read().point("/mnt").is_none());
+
+    // Names below an open directory cross mounts, and so does "..".
+    let tree = boot.tree.read();
+    let from = |node: &Arc<dyn Inode>, base: &str, path: &str| {
+        tree.walk(node.clone(), base, path, true, |_| Ok(()), |_| Ok(()))
+            .map(|(node, name, _)| (node, name))
+    };
+    let (node, name) = from(&base, "/", "mnt/sub").unwrap();
+    assert!(Arc::ptr_eq(&node, &tree.point("/mnt/sub").unwrap()));
+    assert_eq!(name, "/mnt/sub");
+    let (node, name) = from(&node, "/mnt/sub", "..").unwrap();
+    assert_eq!((node.identity(), &*name), (volume.identity(), "/mnt"));
+    let (node, name) = from(&node, "/mnt", "..").unwrap();
+    assert_eq!((node.identity(), &*name), (base.identity(), "/"));
+    assert_eq!(tree.check_change("/", "mnt"), Err(Errno::EBUSY));
+    drop(tree);
+
+    // A later namespace starts with these mounts and can drop them.
+    let late = MountNamespace::new(4, 1, &boot);
+    late.change(|tree| tree.detach("/mnt", true)).unwrap();
+    assert!(walk(&late.tree.read(), "/mnt/sub").is_err());
+    assert!(walk(&boot.tree.read(), "/mnt/sub").is_ok());
+    // One with less privileges cannot.
+    let user = MountNamespace::new(5, 9, &boot);
+    let detach = |ns: &MountNamespace| ns.change(|tree| tree.detach("/mnt", true));
+    assert_eq!(detach(&user), Err(Errno::EBUSY));
+
+    // A failed change leaves no trace.
+    let text = boot.tree.read().render(true);
+    let result = boot.change(|tree| {
+        tree.detach("/mnt/sub", false)?;
+        tree.detach("/mnt/sub", false)
+    });
+    assert_eq!(result, Err(Errno::EINVAL));
+    assert_eq!(boot.tree.read().render(true), text);
+    assert_eq!(
+        boot.change(|tree| tree.pivot("/mnt", "/mnt/sub", &mut String::new())),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        boot.change(|tree| tree.detach("/dev", true)),
+        Err(Errno::EBUSY)
+    );
+}
+
+#[test]
+fn recursive_binds_work_in_the_boot_namespace() {
+    let boot = boot();
+    let base = boot.tree.read().point("/").unwrap();
+    mkdir(&*base, "copy");
+    let dev = boot.tree.read().point("/dev").unwrap();
+    boot.change(|tree| tree.bind("/copy".into(), &base, "/dev", dev.clone(), true))
         .unwrap();
-    let (node, _) = walk(&tree, "/dev/pts").unwrap();
-    assert_eq!(node.identity(), visible.identity());
-    assert_eq!(mount::writable(&*node), Err(Errno::EROFS));
-    tree.detach("/dev", false).unwrap();
-    assert!(Arc::ptr_eq(&walk(&tree, "/dev/pts").unwrap().0, &original));
+    let tree = boot.tree.read();
+    let (pts, _) = walk(&tree, "/copy/pts").unwrap();
+    assert!(Arc::ptr_eq(&pts, &tree.point("/dev/pts").unwrap()));
+    let (node, name) = walk(&tree, "/copy/pts/..").unwrap();
+    assert_eq!((node.identity(), &*name), (dev.identity(), "/copy"));
+    let (node, name) = walk(&tree, "/copy/pts/../..").unwrap();
+    assert_eq!((node.identity(), &*name), (base.identity(), "/"));
+}
+
+#[test]
+fn remounts_keep_the_flags_of_a_more_privileged_namespace() {
+    let boot = boot();
+    let base = boot.tree.read().point("/").unwrap();
+    mkdir(&*base, "mnt");
+    attach(&boot, "/mnt", &root(), RDONLY).unwrap();
+    let user = MountNamespace::new(3, 9, &boot);
+    let remount = |ns: &MountNamespace, flags| ns.change(|tree| tree.remount("/mnt", flags));
+    assert_eq!(remount(&user, 0), Err(Errno::EPERM));
+    remount(&user, RDONLY | mount::NOEXEC).unwrap();
+    remount(&user, RDONLY).unwrap();
+    let root = user.tree.read().owned("/mnt", 9);
+    assert_eq!(root.err(), Some(Errno::EPERM));
+    // A bind of the mount is as restricted as the original.
+    let (node, _) = walk(&user.tree.read(), "/mnt").unwrap();
+    user.change(|tree| tree.bind("/mnt".into(), &base, "/mnt", node, false))
+        .unwrap();
+    assert_eq!(remount(&user, 0), Err(Errno::EPERM));
+    remount(&boot, 0).unwrap();
+    let (node, _) = walk(&boot.tree.read(), "/mnt").unwrap();
+    assert_eq!(mount::writable(&*node), Ok(()));
 }
 
 // A namespace link's display name is not a component in the parent.
@@ -114,11 +236,12 @@ impl Inode for ObjectLink {
 
 #[test]
 fn object_link_checks_access_before_follow_and_supports_nofollow() {
-    let mut tree = boot().private_copy();
+    let boot = boot();
+    let private = MountNamespace::new(3, 1, &boot);
     let target = root();
     let object: Arc<dyn Inode> = Arc::new(ObjectLink(target.clone()));
-    tree.attach("/absolute".into(), object.clone(), "proc", 0, None)
-        .unwrap();
+    attach(&private, "/absolute", &object, 0).unwrap();
+    let tree = private.tree.read();
     let resolve = |follow| {
         tree.walk(
             tree.point("/").unwrap(),
@@ -224,6 +347,7 @@ fn checked_edits_see_current_owner_and_clear_setid() {
     let attrs = Create {
         uid: 11,
         gid: 12,
+        time: Some(Timestamp::default()),
         ..Create::root(FileType::File, 0o6755)
     };
     let file = dir.create("owned", attrs).unwrap();
@@ -253,9 +377,11 @@ fn checked_edits_see_current_owner_and_clear_setid() {
 fn concurrent_chmod_chown_and_timestamps_preserve_independent_fields() {
     const COUNT: u32 = 4000;
     let dir = root();
-    let file = dir
-        .create("shared", Create::root(FileType::File, 0o6755))
-        .unwrap();
+    let attrs = Create {
+        time: Some(Timestamp::default()),
+        ..Create::root(FileType::File, 0o6755)
+    };
+    let file = dir.create("shared", attrs).unwrap();
     let start = Barrier::new(3);
     std::thread::scope(|threads| {
         for role in 0..3 {

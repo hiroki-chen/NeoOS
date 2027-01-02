@@ -59,7 +59,7 @@ It did not exercise online sign-in or a remote model.
 | Capabilities | Per-thread `capget` and `capset` with Linux ABI versions 1–3. `prctl` handles bounding and ambient sets, securebits and no-new-privileges. |
 | User namespaces | One UID and one GID map for the creator, with `setgroups` control. The kernel retains the underlying IDs for access checks. |
 | Procfs | [Process metadata](procfs.md), ID maps, namespace links, file descriptors, mount information and capability and seccomp status. |
-| Mounts | Private mount trees, bind and recursive bind, read-only remount, proc, devpts, tmpfs, `pivot_root` and `umount2`. Private tmpfs instances share a 16 MiB budget. Mount tracking uses canonical paths and has limited support for concurrent changes. |
+| Mounts | [Mounts](#mounts) in the boot namespace and in private ones, bind and recursive bind, remount, `pivot_root` and `umount2`. Mount tracking uses canonical paths. There is no propagation between namespaces. |
 | Supervision | `signalfd`, `eventfd`, poll and epoll, parent death signals, child subreapers and `wait4`. |
 | PID and UTS | A PID namespace created by `clone` has its own PID 1. Nested PID namespaces and `unshare(CLONE_NEWPID)` are unsupported. Hostnames are scoped to the UTS namespace. |
 | Network and IPC | A new network namespace has a private loopback stack and abstract Unix socket names. IPC namespaces track identity only. System V IPC and POSIX message queues are unavailable. |
@@ -74,6 +74,31 @@ the sandbox.
 ```sh
 bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev -- /busybox id
 ```
+
+## Mounts
+
+```sh
+mount -t tmpfs -o size=64m,mode=1777 none /mnt
+mount -o remount,size=128m /mnt
+umount /mnt
+```
+
+| Type | Behavior |
+| --- | --- |
+| `tmpfs` | Files in memory. Options are `size`, `nr_blocks`, `nr_inodes`, `mode`, `uid` and `gid`. Sizes take a suffix `k`, `m`, `g`, `t` or `%`, and 0 means no limit of its own. All instances together can use half of the memory. |
+| `devtmpfs`, `devfs` | The tree of `/dev`. All mounts show the same files. Only for the initial user namespace. |
+| `devpts` | The terminals of `/dev/ptmx`, or a private instance with `newinstance` or in a user namespace. Options are `gid`, `mode` and `ptmxmode=0666`. |
+| `proc`, `sysfs`, `cgroup2` | The view of the caller's PID, network or cgroup namespace. `sysfs` is always read-only. |
+| `mqueue` | An empty directory, since message queues are unavailable |
+
+The flags `ro`, `nosuid`, `nodev` and `noexec` are enforced, and access time
+flags are ignored. `noexec` applies to programs, script interpreters and
+executable mappings. In a user namespace, all new mounts are `nodev`.
+
+`mknod` creates device nodes in tmpfs for callers with global `CAP_MKNOD`.
+Opening one works if the kernel has a driver with that number.
+
+`/bin/mounts_test` exercises all of this as root in a disposable guest.
 
 ## Control groups
 

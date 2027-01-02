@@ -88,15 +88,8 @@ fn bind_unix(thread: &Thread, local: &UnixSocket, addr: Vec<u8>) -> KResult<()> 
     let process = thread.parent.lock();
     let parent = process.read_inode_at(crate::fs::AT_FDCWD as _, dir, true)?;
     local.bind_name(addr.clone(), || {
-        let inode = super::fs::create_entry(
-            &process,
-            &parent,
-            name,
-            crate::vfs::FileType::Socket,
-            0o777,
-            None,
-        )
-        .map_err(|e| {
+        let attrs = crate::vfs::Create::root(crate::vfs::FileType::Socket, 0o777);
+        let inode = super::fs::create_entry(&process, &parent, name, attrs).map_err(|e| {
             if e == Errno::EEXIST {
                 Errno::EADDRINUSE
             } else {

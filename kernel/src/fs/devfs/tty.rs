@@ -579,7 +579,8 @@ struct ReadTimer {
 
 pub struct Tty {
     input: Line,
-    number: Option<usize>,
+    /// The directory and number of a pseudo terminal.
+    pts: Option<(Arc<super::pts::Devpts>, usize)>,
 }
 
 impl crate::fs::epoll::EdgeSource for Tty {
@@ -607,7 +608,7 @@ impl Tty {
     pub fn new() -> Self {
         Self {
             input: Line::console(),
-            number: None,
+            pts: None,
         }
     }
 

@@ -109,7 +109,7 @@ impl Task {
     pub fn refresh(&self, p: &Process) {
         let mut id = self.identity.write();
         id.user_ns = p.creds.user_ns.clone();
-        id.mount_id = p.creds.mount_ns.as_ref().map_or(2, |ns| ns.id);
+        id.mount_id = p.creds.mounts().id;
         id.pid_id = p.creds.pid_ns.id();
         id.net_id = p.creds.net_ns.id();
         id.ipc_id = p.creds.ipc_ns.max(4);
@@ -195,13 +195,7 @@ impl Task {
         let p = proc.lock();
         match file {
             TaskFile::Mounts(info) => {
-                let ns = p.creds.mount_ns.clone();
-                drop(p);
-                return Ok(match ns {
-                    Some(ns) => ns.tree.read().render(info),
-                    None if info => super::system::mountinfo(),
-                    None => super::mounts(),
-                });
+                return Ok(p.creds.mounts().tree.read().render(info));
             }
             TaskFile::Cgroup => {
                 let root = reader.as_ref().unwrap_or(&p.creds).cgroup_root();

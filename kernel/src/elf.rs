@@ -202,6 +202,7 @@ impl ElfFile {
                     backing: Backing::File(Box::new(FileArenaCallback {
                         file: self.inode.clone(),
                         mode: FileMapMode::Private,
+                        noexec: false,
                         shared: None,
                         mem_start: start,
                         file_start: ph.p_offset,

@@ -120,6 +120,7 @@ fn write_page(space: &AddressSpace, file: &FileArenaCallback, page: VirtAddr) ->
     // The caller has quiesced peers sharing the page table. This syscall never
     // yields. Only hold the VM lock to inspect a PTE or copy a resident page,
     // never across inode operations, which can block or trigger a checkpoint.
+    // For a file in memory, only the time of the change is missing.
     let mut buffer = vec![0; PAGE_SIZE];
     buffer.copy_from_slice(space.lock().page_table().get_page_slice_mut(page)?);
     // Only the portion below EOF belongs to the file. The tail
@@ -128,7 +129,7 @@ fn write_page(space: &AddressSpace, file: &FileArenaCallback, page: VirtAddr) ->
     let size = file.file.metadata()?.size;
     let len = size.saturating_sub(offset).min(PAGE_SIZE);
     let mut written = 0;
-    while written < len {
+    while written < len && !shared::in_memory(&*file.file) {
         let n = file
             .file
             .write_at(offset + written, &buffer[written..len])?;

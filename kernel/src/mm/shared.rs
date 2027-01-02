@@ -5,13 +5,17 @@
 //! frames equal to the contents of the inode, except for stores through a
 //! mapping that have not been written back. A frame lives as long as some
 //! page table maps it.
-use super::fault::Frame;
+//!
+//! A file in memory provides its own frames. They are always up to date and
+//! need none of the copies.
+use super::Frame;
+use crate::arch::PAGE_SIZE;
 use crate::{
-    arch::PAGE_SIZE,
-    memory::phys_to_virt,
+    error::KResult,
+    fs::{mount, tmpfs},
     sync::mutex::{SpinLock, SpinLockNoInterrupt as Mutex},
+    vfs::Inode,
 };
-use crate::{error::KResult, vfs::Inode};
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -27,6 +31,7 @@ pub struct SharedFile {
     key: usize,
     // This also keeps the key from being reused.
     inode: Arc<dyn Inode>,
+    in_memory: bool,
     writable: AtomicBool,
     pages: Mutex<Pages>,
 }
@@ -40,7 +45,7 @@ struct Pages {
 }
 
 struct Page {
-    frame: Frame,
+    frame: Arc<Frame>,
     maps: usize,
 }
 
@@ -66,10 +71,8 @@ impl Drop for Pinned<'_> {
     }
 }
 
-/// The caller holds the lock of the pages that own the frame, or a frame
-/// that is not published yet.
-unsafe fn bytes<'a>(frame: PhysAddr) -> &'a mut [u8] {
-    core::slice::from_raw_parts_mut(phys_to_virt(frame.as_u64()) as *mut u8, PAGE_SIZE)
+fn memory(inode: &dyn Inode) -> Option<&tmpfs::Node> {
+    mount::underlying(inode).downcast_ref()
 }
 
 /// The part of a byte range within one page.
@@ -89,6 +92,7 @@ impl SharedFile {
             let file = Arc::new(Self {
                 key,
                 inode: inode.clone(),
+                in_memory: memory(&**inode).is_some(),
                 writable: AtomicBool::new(false),
                 pages: Mutex::new(Pages::default()),
             });
@@ -127,19 +131,29 @@ impl SharedFile {
                 }
                 pages.version
             };
-            let frame = Frame::zeroed()?;
-            let offset = index.checked_mul(PAGE_SIZE)?;
-            // The part beyond the end of the file stays zero.
-            self.inode.read_at(offset, unsafe { bytes(frame.0) }).ok()?;
+            let frame = match memory(&*self.inode) {
+                Some(file) => file.page(index).ok()?,
+                None => self.load(index)?,
+            };
             let mut pages = self.pages.lock();
             if let Some(page) = pin(&mut pages) {
                 return Some(page);
             }
-            if pages.version == version {
+            if pages.version == version || self.in_memory {
                 pages.resident.insert(index, Page { frame, maps: 0 });
                 return pin(&mut pages);
             }
         }
+    }
+
+    fn load(&self, index: usize) -> Option<Arc<Frame>> {
+        let frame = Frame::zeroed()?;
+        let offset = index.checked_mul(PAGE_SIZE)?;
+        // The part beyond the end of the file stays zero.
+        // SAFETY: nobody else has a handle to the frame yet.
+        let bytes = unsafe { frame.bytes() };
+        self.inode.read_at(offset, bytes).ok()?;
+        Some(Arc::new(frame))
     }
 
     /// Remove one translation. The caller has already flushed it.
@@ -168,9 +182,9 @@ impl SharedFile {
         })
     }
 
-    fn with_page(&self, index: usize, f: impl FnOnce(&mut [u8])) {
+    fn with_page(&self, index: usize, f: impl FnOnce(&Frame)) {
         if let Some(page) = self.pages.lock().resident.get(&index) {
-            f(unsafe { bytes(page.frame.0) });
+            f(&page.frame);
         }
     }
 
@@ -186,9 +200,7 @@ impl SharedFile {
             let Ok(n) = self.inode.read_at(offset, &mut buffer[..part.len()]) else {
                 continue;
             };
-            self.with_page(index, |page| {
-                page[part.start..part.start + n].copy_from_slice(&buffer[..n])
-            });
+            self.with_page(index, |page| page.write(part.start, &buffer[..n]));
         }
     }
 
@@ -197,7 +209,7 @@ impl SharedFile {
     fn clear(&self, range: Range<usize>) {
         self.pages.lock().version += 1;
         for index in self.resident(&range) {
-            self.with_page(index, |page| page[clip(index, &range)].fill(0));
+            self.with_page(index, |page| page.clear(clip(index, &range)));
         }
     }
 
@@ -210,7 +222,7 @@ impl SharedFile {
             let part = clip(index, &range);
             let mut found = false;
             self.with_page(index, |page| {
-                buffer.copy_from_slice(page);
+                page.read(0, &mut buffer);
                 found = true;
             });
             if found {
@@ -261,11 +273,13 @@ fn shard(key: usize) -> &'static Shard {
 }
 
 impl Shard {
+    /// The frames that have to follow changes of the inode.
     fn find(&self, key: usize) -> Option<Arc<SharedFile>> {
         if self.len.load(Ordering::SeqCst) == 0 {
             return None;
         }
-        self.files.lock().get(&key)?.upgrade()
+        let file = self.files.lock().get(&key)?.upgrade()?;
+        (!file.in_memory).then_some(file)
     }
 }
 
@@ -334,6 +348,11 @@ pub(crate) fn resize(inode: &dyn Inode, size: usize) -> KResult<()> {
         file.clear(end.min(size)..usize::MAX);
     }
     Ok(())
+}
+
+/// Whether stores through a mapping go straight to the file.
+pub(super) fn in_memory(inode: &dyn Inode) -> bool {
+    memory(inode).is_some()
 }
 
 /// Exclude writes while copying a mapped page back to the inode.

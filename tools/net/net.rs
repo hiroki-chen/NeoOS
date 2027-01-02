@@ -17,6 +17,7 @@ pub mod mutex;
 mod pipe;
 #[path = "../../kernel/src/vfs.rs"]
 mod vfs;
+use arch::cpu::cpu_id;
 use fs::epoll;
 #[path = "../../kernel/src/process/fd.rs"]
 mod fd;

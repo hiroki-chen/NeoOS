@@ -35,7 +35,7 @@ impl Backing {
                 _ => false,
             },
             (Self::File(a), Self::File(b)) => {
-                if a.mode != b.mode || !Arc::ptr_eq(&a.file, &b.file) {
+                if (a.mode, a.noexec) != (b.mode, b.noexec) || !Arc::ptr_eq(&a.file, &b.file) {
                     return false;
                 }
                 let offset = a.offset(at);
@@ -125,6 +125,8 @@ pub enum FileMapMode {
 pub struct FileArenaCallback {
     pub file: Arc<dyn Inode>,
     pub mode: FileMapMode,
+    /// The file is on a mount that forbids executing it.
+    pub noexec: bool,
     /// The frames of a shared mapping. Without it each page table owns its
     /// frames, as in a private mapping.
     pub shared: Option<Arc<SharedFile>>,

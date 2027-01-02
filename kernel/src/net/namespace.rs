@@ -48,6 +48,10 @@ impl NetNamespace {
     pub fn id(&self) -> u64 {
         self.0.as_ref().map_or(3, |s| s.id)
     }
+    /// The user namespace whose administrator can configure it.
+    pub fn owner(&self) -> u64 {
+        self.0.as_ref().map_or(1, |s| s.owner)
+    }
     pub fn isolated(&self) -> bool {
         self.0.is_some()
     }

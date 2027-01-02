@@ -309,6 +309,19 @@ impl Process {
             .map(|(node, path, _)| (node, path))
     }
 
+    /// Look up a program or interpreter that is about to start.
+    pub(crate) fn resolve_program(
+        &self,
+        path: &str,
+        creds: &credentials::Credentials,
+    ) -> KResult<(Arc<dyn Inode>, String)> {
+        let (inode, path) = self.resolve_at(AT_FDCWD as _, path, true, creds)?;
+        if creds.mounts().tree.read().flags(&path) & crate::fs::mount::NOEXEC != 0 {
+            return Err(Errno::EACCES);
+        }
+        Ok((inode, path))
+    }
+
     /// Reuse metadata obtained during this walk only. A subsequent syscall
     /// must observe changes to permissions, directory entries and file size.
     pub(crate) fn resolve_with_metadata(
@@ -411,17 +424,14 @@ fn walk(
     follow: bool,
     creds: &credentials::Credentials,
 ) -> KResult<(Arc<dyn Inode>, String, Option<Metadata>)> {
-    let tree = creds.mount_ns.as_ref().map(|ns| ns.tree.read());
-    tree.as_deref()
-        .unwrap_or_else(|| crate::fs::boot_tree())
-        .walk(
-            node,
-            base,
-            path,
-            follow,
-            |meta| creds.check(meta, credentials::EXEC),
-            |link| crate::fs::proc::check_access(link, creds),
-        )
+    creds.mounts().tree.read().walk(
+        node,
+        base,
+        path,
+        follow,
+        |meta| creds.check(meta, credentials::EXEC),
+        |link| crate::fs::proc::check_access(link, creds),
+    )
 }
 
 pub const INIT_PID: u64 = 1;

@@ -49,9 +49,4 @@ impl Inode for Random {
             rdev: make_dev(1, self.minor),
         })
     }
-
-    fn update(&self, change: crate::vfs::Change<'_>) -> KResult<()> {
-        change.resolve(self.metadata()?.permissions())?;
-        Ok(())
-    }
 }

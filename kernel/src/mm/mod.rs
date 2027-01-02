@@ -8,6 +8,7 @@
 mod areas;
 pub mod callback;
 pub(crate) mod fault;
+mod frame;
 pub(crate) mod shared;
 pub mod space;
 pub(crate) mod writeback;
@@ -39,6 +40,7 @@ use crate::{
 
 use areas::Areas;
 use callback::{Backing, DummyArenaCallback};
+pub(crate) use frame::Frame;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ArenaFlags {
@@ -322,7 +324,7 @@ where
 {
     arena: Areas,
     // Private pages held without a live translation until first access.
-    inherited: BTreeMap<u64, Arc<fault::Frame>>,
+    inherited: BTreeMap<u64, Arc<Frame>>,
     page_table: P,
     /// The heap ending point.
     heap_end: Option<u64>,
@@ -517,6 +519,10 @@ where
                     .callback()
                     .shared_file()
                     .is_some_and(|file| file.mode == callback::FileMapMode::SharedReadOnly)
+            {
+                return Err(Errno::EACCES);
+            }
+            if !flags.non_executable && matches!(&area.backing, Backing::File(file) if file.noexec)
             {
                 return Err(Errno::EACCES);
             }
@@ -752,9 +758,7 @@ where
                     }
                     let frame = entry.target();
                     src.unmap(addr);
-                    let old = self
-                        .inherited
-                        .insert(addr.as_u64(), Arc::new(fault::Frame(frame)));
+                    let old = self.inherited.insert(addr.as_u64(), Arc::new(Frame(frame)));
                     debug_assert!(old.is_none());
                 });
                 continue;
