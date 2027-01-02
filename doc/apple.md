@@ -159,6 +159,9 @@ the Mac off.
   The last line should be `found 106b:1900, the N1 waits for firmware`. Any
   other line that starts with `n1:` names the last step or the failure, with the
   register value in parentheses. Nothing touches the chip without this command.
+  This has only run in a simulation so far. The keyboard does not react while
+  the command runs, which takes about a second, or some more if it fails. Turn
+  the Mac off after a failure, because a restart can leave the port as it is.
 - A panic names the exception registers. Photograph it before turning off.
 
 iBoot counts starts that never reach macOS. After several of them it can claim
@@ -192,9 +195,10 @@ system starts macOS again.
 - Wi-Fi and Bluetooth are in the N1, behind port 0 of the first PCIe
   controller. The [driver](../kernel/src/drivers/apple/n1.rs) repeats what macOS
   does to start that port. It resets the chip through the SMC, the coprocessor
-  that controls power lines, so that the boot ROM of the chip answers. The PHY
-  parameters that the port shares with the SSD stay untouched. There is no
-  driver for the DART and no firmware yet, so there is no network either.
+  that controls power lines, so that the boot ROM of the chip answers. Like
+  macOS it does not write the parameters of the PHY, on the assumption that
+  iBoot has done so. There is no driver for the DART and no firmware yet, so
+  there is no network either.
 - The kernel leaves the first 512 MiB of RAM alone, because coprocessors keep
   writing there, and uses at most 1 GiB behind that.
 - The console supports the 32-bit `x8r8g8b8` and `x2r10g10b10` formats and

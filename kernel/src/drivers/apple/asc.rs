@@ -41,6 +41,8 @@ impl Mailbox for Asc {
     }
 
     fn send(&self, message: u64, endpoint: u8) {
+        // The coprocessor may read its memory as soon as it has the message.
+        mmio::sync();
         // The second word sends the message.
         unsafe {
             mmio::write64(self.mailbox + Self::SEND, message);
@@ -54,10 +56,10 @@ impl Mailbox for Asc {
                 return None;
             }
             let message = mmio::read64(self.mailbox + Self::RECEIVE);
-            Some((
-                message,
-                mmio::read64(self.mailbox + Self::RECEIVE + 8) as u8,
-            ))
+            let endpoint = mmio::read64(self.mailbox + Self::RECEIVE + 8) as u8;
+            // The caller may now read what the message announces.
+            mmio::sync();
+            Some((message, endpoint))
         }
     }
 }

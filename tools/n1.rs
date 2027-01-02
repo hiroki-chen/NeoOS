@@ -1,7 +1,6 @@
 //! Host tests for the start of the N1 through the SMC and PCIe. Run with
 //! rustc --edition=2021 --test tools/n1.rs -o n1-test && ./n1-test
 
-#[allow(dead_code)]
 #[path = "../kernel/src/drivers/apple/n1.rs"]
 mod n1;
 #[path = "../kernel/src/drivers/apple/rtkit.rs"]
@@ -15,11 +14,17 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     fmt::Arguments,
+    ops::Range,
     rc::Rc,
 };
 
-const MEMORY: u64 = 0x2_8de3_4000;
+/// The memory of the SMC, and the part of it that it shares.
+const MEMORY: Range<u64> = 0x2_8de0_0000..0x2_8df4_0000;
+const SHARED: u64 = 0x2_8de9_0000;
 const KEY: u64 = 0x6750_3133; // gP13
+const HELLO: u64 = 1 << 52 | 12 << 16 | 11;
+/// How long the machine needs for anything, in microseconds.
+const LATENCY: u64 = 300;
 
 /// What goes wrong in a test.
 #[derive(Clone, Copy, PartialEq)]
@@ -29,14 +34,30 @@ enum Fault {
     Stuck(Block, usize),
     /// Another value than after a cold start.
     Value(Block, usize, u32),
+    /// The register has this value and ignores writes.
+    Fixed(Block, usize, u32),
+    /// These bits flip once the driver has looked for the device.
+    Lost(Block, usize, u32),
     /// The ID that the device on the link reports.
     Device(u32),
     SmcStopped,
     SmcSilent,
+    /// It has started before, and does so only once.
+    SmcGreeted,
+    /// Its list of endpoints.
+    SmcEndpoints(u64),
+    /// It sends nothing but this message, from the start or after the
+    /// handshake.
+    SmcFlood(bool, u64, u8),
+    /// It takes only so many messages.
+    SmcFull(usize),
     SmcRefuses,
-    SmcMemory,
+    /// Where it expects the values of keys.
+    SmcMemory(u64),
     /// The SMC does not answer after the handshake.
     SmcDeaf,
+    SmcCrashes,
+    SmcStaysOpen,
 }
 
 /// The machine behind the registers. It only reacts to the right order.
@@ -45,6 +66,8 @@ struct Machine {
     /// Microseconds.
     now: Cell<u64>,
     registers: RefCell<BTreeMap<(usize, usize), u32>>,
+    /// Bits that the hardware will clear and set, and when.
+    changes: RefCell<Vec<(u64, (usize, usize), u32, u32)>>,
     mailbox: RefCell<VecDeque<(u64, u8)>>,
     /// The key value in the memory of the SMC.
     memory: Cell<u32>,
@@ -54,7 +77,19 @@ struct Machine {
     linked: Cell<Option<u64>>,
     writes: RefCell<Vec<(Block, usize, u32)>>,
     sent: RefCell<Vec<(u64, u8)>>,
+    /// Until then the mailbox of the SMC is full.
+    busy: Cell<u64>,
+    /// Messages of the SMC that must come back before it goes on with these.
+    held: RefCell<VecDeque<((u64, u8), (u64, u8))>>,
+    session: Cell<Session>,
     log: RefCell<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Session {
+    Closed,
+    Starting,
+    Open,
 }
 
 #[derive(Clone)]
@@ -74,10 +109,13 @@ impl Fake {
             (Block::Gpio, 0x140, 0x7_6a02),
             (Block::Root, 0, 0x100c_106b),
             (Block::Root, 0x70, 0x42_0010),
-            (Block::Root, 0x78, 0x10_2810),
+            (Block::Root, 0x18, 0),
+            // With errors in the status.
+            (Block::Root, 0x78, 0x19_2810),
             (Block::Root, 0x7c, 0x73_7825),
             (Block::Root, 0x80, 0x1011_0000),
-            (Block::Root, 0xa0, 0x45),
+            (Block::Root, 0xa0, 0x20_0045),
+            (Block::Root, 0x194, 0),
             (Block::Root, 0x710, 0x3_0120),
             (Block::Root, 0x80c, 0x3013_02ff),
             (Block::Root, 0x890, 0x2000),
@@ -87,20 +125,30 @@ impl Fake {
             (Block::Root, 0xb88, 0x1d20_3220),
             (Block::Phy, 0, 0xf7c0_30d0),
             (Block::Phy, 4, 0x20),
+            (Block::Phy, 8, 0),
+            (Block::Clock, 0, 0),
+            (Block::Common, 0x50, 0),
+            (Block::Common, 0x58, 0),
+            (Block::Port, 0x80, 0),
+            (Block::Port, 0xa8, 0),
             (Block::Port, 0x208, 0xc300_220c),
+            (Block::Port, 0x804, 0),
+            (Block::Port, 0x8a8, 0),
+            (Block::Port, 0x8ac, 0),
         ]
         .map(|(block, offset, value)| ((block as usize, offset), value))
         .into();
         for lane in 0..4 {
             registers.insert((Block::Lanes as usize, lane * 0x4000), 0x3300_0070);
         }
-        if let Fault::Value(block, offset, value) = fault {
+        if let Fault::Value(block, offset, value) | Fault::Fixed(block, offset, value) = fault {
             registers.insert((block as usize, offset), value);
         }
         Self(Rc::new(Machine {
             fault,
             now: Cell::new(0),
             registers: RefCell::new(registers),
+            changes: RefCell::default(),
             mailbox: RefCell::default(),
             memory: Cell::new(0),
             powered: Cell::new(None),
@@ -108,34 +156,50 @@ impl Fake {
             linked: Cell::new(None),
             writes: RefCell::default(),
             sent: RefCell::default(),
+            busy: Cell::new(0),
+            held: RefCell::default(),
+            session: Cell::new(Session::Closed),
             log: RefCell::default(),
         }))
     }
 
     fn get(&self, block: Block, offset: usize) -> u32 {
-        let registers = self.0.registers.borrow();
-        *registers.get(&(block as usize, offset)).unwrap_or(&0)
+        let mut registers = self.0.registers.borrow_mut();
+        self.0
+            .changes
+            .borrow_mut()
+            .retain(|&(time, place, clear, set)| {
+                let due = time <= self.0.now.get();
+                if due {
+                    let value = registers.get_mut(&place).unwrap();
+                    *value = *value & !clear | set;
+                }
+                !due
+            });
+        match registers.get(&(block as usize, offset)) {
+            Some(value) => *value,
+            None => panic!("unknown register {block:?} {offset:#x}"),
+        }
     }
 
     /// What the hardware does by itself.
-    fn react(&self, block: Block, offset: usize, set: u32) {
-        if self.0.fault != Fault::Stuck(block, offset) {
-            let value = self.get(block, offset);
-            self.0
-                .registers
-                .borrow_mut()
-                .insert((block as usize, offset), value | set);
+    fn change(&self, block: Block, offset: usize, clear: u32, set: u32) {
+        match self.0.fault {
+            Fault::Stuck(b, o) | Fault::Fixed(b, o, _) if (b, o) == (block, offset) => (),
+            _ => {
+                let time = self.0.now.get() + LATENCY;
+                let change = (time, (block as usize, offset), clear, set);
+                self.0.changes.borrow_mut().push(change);
+            }
         }
     }
 
+    fn react(&self, block: Block, offset: usize, set: u32) {
+        self.change(block, offset, 0, set);
+    }
+
     fn clear(&self, block: Block, offset: usize, clear: u32) {
-        if self.0.fault != Fault::Stuck(block, offset) {
-            let value = self.get(block, offset);
-            self.0
-                .registers
-                .borrow_mut()
-                .insert((block as usize, offset), value & !clear);
-        }
+        self.change(block, offset, clear, 0);
     }
 
     fn active(&self) -> bool {
@@ -159,9 +223,14 @@ impl Fake {
         self.0.mailbox.borrow_mut().push_back((message, endpoint));
     }
 
+    /// Send a message that the driver has to send back before the next.
+    fn demand(&self, message: (u64, u8), next: (u64, u8)) {
+        self.answer(message.0, message.1);
+        self.0.held.borrow_mut().push_back((message, next));
+    }
+
     fn run(&self) -> Result<(), Failure> {
-        let mut smc = Smc::open(self.clone())?;
-        n1::bring_up(self, |on| smc.write(b"gP13", 0x80_0000 | on as u32))
+        n1::bring_up(self, Smc::open(self.clone())?)
     }
 
     fn written(&self, block: Block) -> Vec<(usize, u32)> {
@@ -178,9 +247,16 @@ impl n1::Host for Fake {
             (Block::Clock, 0) if self.active() => 0x8030_0000 | self.get(block, offset),
             (Block::Endpoint, 0) => {
                 // Without a link this stalls the machine.
-                assert!(self.get(Block::Port, 0x208) & 1 != 0);
+                assert_eq!(self.get(Block::Port, 0x804) & 1, 1);
+                assert_eq!(self.get(Block::Port, 0x208) & 5, 1);
+                assert_ne!(self.get(Block::Root, 0x80) & 1 << 29, 0);
                 assert!(self.since(&self.0.linked) >= 100_000);
                 assert_eq!(self.get(Block::Root, 0x18) & 0xff_ffff, 0x1_0100);
+                if let Fault::Lost(block, offset, bits) = self.0.fault {
+                    let value = self.get(block, offset);
+                    let place = (block as usize, offset);
+                    self.0.registers.borrow_mut().insert(place, value ^ bits);
+                }
                 match self.0.fault {
                     Fault::Device(id) => id,
                     _ if self.since(&self.0.linked) < 300_000 => u32::MAX,
@@ -199,23 +275,29 @@ impl n1::Host for Fake {
     fn write(&self, block: Block, offset: usize, value: u32) {
         assert_eq!(offset % 4, 0);
         self.0.writes.borrow_mut().push((block, offset, value));
-        // The upper half of the link control is the status, which stays.
+        if let Fault::Fixed(b, o, _) = self.0.fault {
+            if (b, o) == (block, offset) {
+                return;
+            }
+        }
+        let place = (block as usize, offset);
+        let known = self.0.registers.borrow().contains_key(&place);
+        let old = if known { self.get(block, offset) } else { 0 };
         let value = match (block, offset) {
-            (Block::Root, 0x80) => value & 0xffff | self.get(block, offset) & 0xffff_0000,
+            // Writing ones clears bits of the status in the upper half.
+            (Block::Root, 0x78 | 0x80 | 0xa0) => value & 0xffff | old & !value & 0xffff_0000,
+            // The hardware sets the actual state.
+            (Block::Power, _) => value & !0xf0 | old & 0xf0,
             _ => value,
         };
-        let old = self
-            .0
-            .registers
-            .borrow_mut()
-            .insert((block as usize, offset), value)
-            .unwrap_or(0);
+        self.0.registers.borrow_mut().insert(place, value);
         let rises = |bit: u32| value & !old & bit != 0;
         self.check_power(block);
         match (block, offset) {
             (Block::Power, _) => {
                 self.react(block, offset, (value & 15) << 4);
-                if self.active() {
+                let on = |&o: &usize| self.get(Block::Power, o) & 0x1000_000f == 0xf;
+                if [0x148, 0x1b0, 0x280].iter().all(on) {
                     self.clear(Block::Supply, 0x494, 2);
                 }
             }
@@ -225,6 +307,13 @@ impl n1::Host for Fake {
                 assert_eq!(self.get(Block::Phy, 8), 0x11);
                 assert_ne!(self.get(Block::Clock, 0) & 1, 0);
                 self.react(block, 0x58, 1);
+            }
+            (Block::Port, 0x3000..=0x3bff) => {
+                assert!(!self
+                    .0
+                    .registers
+                    .borrow()
+                    .contains_key(&(block as usize, 0x130)));
             }
             (Block::Port, 0x82c) if value == 0x1_0001 => self.react(block, 0xa8, 1),
             (Block::Port, 0x82c) if value == 1 => {
@@ -245,6 +334,9 @@ impl n1::Host for Fake {
                 // The reset signal is off and the chip has started.
                 assert_eq!(self.get(Block::Gpio, 0x140), 0x7_6a03);
                 assert!(self.since(&self.0.powered) >= 100_000);
+                if self.0.fault != Fault::SmcStaysOpen {
+                    assert_eq!(self.0.session.get(), Session::Closed);
+                }
                 assert_eq!(self.get(Block::Root, 0x7c) & 0x3f0, 0x10);
                 self.0.linked.set(Some(self.0.now.get()));
                 self.react(block, 0x208, 1);
@@ -274,42 +366,113 @@ impl rtkit::Mailbox for Fake {
     }
 
     fn writable(&self) -> bool {
-        true
+        match self.0.fault {
+            Fault::SmcFull(limit) => self.0.sent.borrow().len() < limit,
+            // It only takes one message at a time.
+            _ => self.0.now.get() >= self.0.busy.get(),
+        }
     }
 
     fn send(&self, message: u64, endpoint: u8) {
+        assert!(self.writable(), "{message:#x} gets lost");
+        self.0.busy.set(self.0.now.get() + LATENCY);
         self.0.sent.borrow_mut().push((message, endpoint));
-        if self.0.fault == Fault::SmcSilent {
+        if matches!(self.0.fault, Fault::SmcSilent | Fault::SmcFlood(true, ..)) {
             return;
         }
-        match (endpoint, message >> 52) {
-            (0, 6) => self.answer(1 << 52 | 12 << 16 | 11, 0),
-            (0, 2) => self.answer(8 << 52 | 1 << 51 | 1 << 32 | 1, 0),
-            (0, 8) => self.answer(7 << 52 | 0x220, 0),
-            (0, 0xb) => self.answer(0xb << 52 | 0x20, 0),
-            (0, 5) => assert_eq!(message, 0x0050_0020_0000_0002),
-            (0x20, _) => self.request(message),
+        let held = self.0.held.borrow_mut().pop_front();
+        if let Some((expected, (next, from))) = held {
+            assert_eq!((message, endpoint), expected);
+            return self.answer(next, from);
+        }
+        let list = match self.0.fault {
+            Fault::SmcEndpoints(list) => list,
+            _ => 0x1_0000_0117,
+        };
+        let session = self.0.session.get();
+        match (endpoint, message >> 52, message & 0xffff_ffff) {
+            (0, 6, 0x220) => {
+                self.0.session.set(Session::Starting);
+                if self.0.fault != Fault::SmcGreeted {
+                    self.answer(HELLO, 0);
+                }
+            }
+            (0, 2, 0xc_000c) => self.answer(8 << 52 | list & 0xffff_ffff, 0),
+            // The endpoints come in two messages.
+            (0, 8, 1) => self.answer(8 << 52 | 1 << 51 | 1 << 32 | list >> 32, 0),
+            (0, 8, 0) => assert_eq!(message, 0x0088_0001_0000_0000),
+            (0, 5, 2) if session == Session::Starting => self.start_system(message),
+            (0, 5, 2) => assert_eq!(message, 0x0050_0020_0000_0002),
+            (0, 0xb, 0x20) => {
+                self.0.session.set(Session::Open);
+                self.answer(0xb << 52 | 0x220, 0);
+            }
+            (0, 0xb, 0x10) if self.0.fault != Fault::SmcStaysOpen => {
+                self.answer(0xb << 52 | 0x210, 0);
+            }
+            (0, 0xb, 0x10) => (),
+            (0, 6, 0x10) => {
+                self.0.session.set(Session::Closed);
+                self.answer(7 << 52 | 0x10, 0);
+            }
+            (0x20, ..) => self.request(message),
+            (2, 5, _) if matches!(self.0.fault, Fault::SmcFlood(..)) => (),
             _ => panic!("unexpected message {message:#x}"),
         }
     }
 
     fn receive(&self) -> Option<(u64, u8)> {
-        self.0.mailbox.borrow_mut().pop_front()
+        // Each access takes time.
+        self.0.now.set(self.0.now.get() + 1);
+        let message = self.0.mailbox.borrow_mut().pop_front();
+        match self.0.fault {
+            Fault::SmcFlood(early, text, from)
+                if early || self.0.session.get() == Session::Open =>
+            {
+                message.or(Some((text, from)))
+            }
+            _ => message,
+        }
     }
 }
 
 impl Fake {
-    fn request(&self, message: u64) {
-        if self.0.fault == Fault::SmcDeaf {
-            return;
+    /// The endpoints of RTKit, in the order of the trace.
+    fn start_system(&self, message: u64) {
+        match message >> 32 & 0xff {
+            1 => self.answer(1 << 52 | 4 << 44 | 0x2_8de8_8000, 1),
+            2 => {
+                self.answer(8 << 52 | 96 << 24 | 32, 2);
+                self.answer(1 << 52 | 1 << 44 | 0x2_8de8_c000, 2);
+            }
+            4 => self.answer(1 << 52 | 1 << 44 | 0x2_8de8_e000, 4),
+            8 => {
+                self.answer(1 << 56 | 0x2_8de8_d000, 8);
+                // It only powers up when it gets its report back.
+                self.demand((8 << 52, 4), (0xc << 52 | 7, 4));
+                self.0
+                    .held
+                    .borrow_mut()
+                    .push_back(((0xc << 52 | 7, 4), (7 << 52 | 0x220, 0)));
+            }
+            _ => panic!("unexpected endpoint {message:#x}"),
         }
-        if message & 0xff == 0x17 {
-            return self.answer(MEMORY, 0x20);
+    }
+
+    fn request(&self, message: u64) {
+        assert_eq!(self.0.session.get(), Session::Open);
+        match self.0.fault {
+            Fault::SmcDeaf | Fault::SmcFlood(..) => return,
+            _ if message & 0xff != 0x17 => (),
+            Fault::SmcMemory(address) => return self.answer(address, 0x20),
+            _ => return self.answer(SHARED, 0x20),
         }
         assert_eq!((message >> 32, message & 0xff_0fff), (KEY, 0x4_0011));
         let sequence = message & 0xf000;
-        if self.0.fault == Fault::SmcRefuses {
-            return self.answer(sequence | 0x84, 0x20);
+        match self.0.fault {
+            Fault::SmcRefuses => return self.answer(sequence | 0x84, 0x20),
+            Fault::SmcCrashes => return self.answer(1 << 52 | 4 << 44 | 0x2_8de8_8000, 1),
+            _ => (),
         }
         let value = self.0.memory.get();
         // The chip must be in PCIe reset and have been off for long enough.
@@ -322,10 +485,10 @@ impl Fake {
             }
             _ => panic!("unexpected value {value:#x}"),
         }
-        // A notification and a stale answer come first.
+        // A notification and a stale answer come first, then a line of the log.
         self.answer(0x7203_0000_0000_0018, 0x20);
         self.answer((sequence + 0x1000) & 0xf000 | 0x84, 0x20);
-        self.answer(4 << 16 | sequence, 0x20);
+        self.demand((5 << 52 | 3, 2), (4 << 16 | sequence, 0x20));
     }
 }
 
@@ -344,18 +507,23 @@ impl smc::Host for Fake {
         n1::Host::delay(self, microseconds);
     }
 
-    fn store(&self, address: u64, value: u32) -> bool {
-        assert_eq!(address, MEMORY);
+    fn memory(&self) -> Range<u64> {
+        MEMORY
+    }
+
+    fn store(&self, address: u64, value: u32) {
+        assert_eq!(address, SHARED);
         self.0.memory.set(value);
-        self.0.fault != Fault::SmcMemory
     }
 }
 
 #[test]
 fn cold_start() {
     let fake = Fake::new(Fault::None);
-    // A message that the boot loader did not read.
+    // Messages that the boot loader did not read.
     fake.answer(0x84, 0x20);
+    fake.answer(5 << 52, 2);
+    fake.answer(1 << 52 | 4 << 44 | 0x2_8de8_8000, 1);
     assert_eq!(fake.run(), Ok(()));
     assert_eq!(
         *fake.0.log.borrow(),
@@ -378,9 +546,9 @@ fn cold_start() {
         (Block::Port, 0x8a8, 1),
         (Block::Port, 0x8ac, 1),
         (Block::Port, 0x82c, 1),
-        (Block::Root, 0x78, 0x10_0810),
+        (Block::Root, 0x78, 0x19_0810),
         (Block::Root, 0x7c, 0x73_7815),
-        (Block::Root, 0xa0, 0x43),
+        (Block::Root, 0xa0, 0x20_0043),
         (Block::Root, 0x154, 0x7575_7575),
         (Block::Root, 0x194, 3),
         (Block::Root, 0x710, 0x1_0120),
@@ -395,6 +563,7 @@ fn cold_start() {
     // The chip has no permission to use the bus yet.
     assert!(fake.written(Block::Endpoint).is_empty());
     assert!(fake.written(Block::Power).iter().all(|(_, v)| v >> 28 == 0));
+    assert_eq!(fake.0.session.get(), Session::Closed);
     // Less than the two seconds that anyone would wait for.
     assert!(fake.0.now.get() < 2_000_000);
 }
@@ -407,29 +576,43 @@ fn failure(fault: Fault) -> (String, Fake) {
 
 #[test]
 fn a_port_in_use_stays_as_it_is() {
-    for (fault, text) in [
+    for (block, offset, value, text) in [
+        (Block::Common, 0x58, 1, "the PCIe port is in use (0x1)"),
         (
-            Fault::Value(Block::Common, 0x58, 1),
-            "the PCIe port is already in use (0xc300220c)",
+            Block::Port,
+            0x208,
+            0x9b00_1001,
+            "the PCIe port is in use (0x9b001001)",
         ),
-        (
-            Fault::Value(Block::Port, 0x208, 0x9b00_1001),
-            "the PCIe port is already in use (0x9b001001)",
-        ),
-        (
-            Fault::Value(Block::Gpio, 0x140, 0x27_6a02),
-            "the PCIe reset pad is locked (0x276a02)",
-        ),
+        (Block::Port, 0x80, 1, "the PCIe port is in use (0x1)"),
+        (Block::Phy, 8, 0x10, "the PCIe PHY already runs (0x10)"),
     ] {
-        let (found, fake) = failure(fault);
+        let (found, fake) = failure(Fault::Value(block, offset, value));
         assert_eq!(found, text);
         let writes = fake.0.writes.borrow();
         assert!(writes.iter().all(|write| write.0 == Block::Power));
         assert!(fake.0.off.get().is_none());
+        // The SMC is not left waiting either.
+        assert_eq!(fake.0.session.get(), Session::Closed);
     }
-    let (found, fake) = failure(Fault::Value(Block::Power, 0x138, 0xf00_030f));
-    assert_eq!(found, "a shared power domain is off (0xf00030f)");
-    assert!(fake.written(Block::Power).is_empty());
+    for (block, offset, value, text) in [
+        (
+            Block::Gpio,
+            0x140,
+            0x27_6a02,
+            "the PCIe reset pad is locked (0x276a02)",
+        ),
+        (
+            Block::Power,
+            0x138,
+            0xf00_030f,
+            "a shared power domain is off (0xf00030f)",
+        ),
+    ] {
+        let (found, fake) = failure(Fault::Value(block, offset, value));
+        assert_eq!(found, text);
+        assert!(fake.0.writes.borrow().is_empty());
+    }
 }
 
 #[test]
@@ -458,13 +641,65 @@ fn every_step_has_a_limit() {
 }
 
 #[test]
+fn registers_must_take_their_values() {
+    for (block, offset, value, text) in [
+        // Active, but still allowed to idle.
+        (
+            Block::Power,
+            0x148,
+            0x1f00_03ff,
+            "a power domain stays off (0x1f0003ff)",
+        ),
+        // The answer to a reset that is not ours.
+        (
+            Block::Port,
+            0xa8,
+            0x1_0001,
+            "the last port reset does not end (0x10001)",
+        ),
+        (
+            Block::Root,
+            0x18,
+            0x2_0200,
+            "the bus numbers are refused (0x20200)",
+        ),
+    ] {
+        let (found, fake) = failure(Fault::Fixed(block, offset, value));
+        assert_eq!(found, text);
+        assert!(offset != 0xa8 || fake.get(Block::Port, 0x82c) == 0x1_0000);
+    }
+    let (found, _) = failure(Fault::Stuck(Block::Root, 0x80));
+    assert_eq!(found, "the link carries no data (0x10110400)");
+}
+
+#[test]
 fn other_devices_are_refused() {
     for (id, text) in [
         (u32::MAX, "no device on the link (0xffffffff)"),
+        // The device asks for more time.
+        (0xffff_0001, "no device on the link (0xffff0001)"),
         (0x1901_106b, "the N1 still runs its old firmware"),
         (0x1234_106b, "the device is not an N1 (0x1234106b)"),
     ] {
         assert_eq!(failure(Fault::Device(id)).0, text);
+    }
+}
+
+#[test]
+fn the_link_is_checked_before_every_access() {
+    for (block, offset, bits, text) in [
+        (Block::Port, 0x804, 1, "the port stopped (0x4)"),
+        (Block::Port, 0x208, 1, "the link went down (0xc3002208)"),
+        (Block::Port, 0x208, 4, "the link went down (0xc300220d)"),
+        (
+            Block::Root,
+            0x80,
+            1 << 29,
+            "the link carries no data (0x10110400)",
+        ),
+    ] {
+        // The simulated machine does not allow another access after this.
+        assert_eq!(failure(Fault::Lost(block, offset, bits)).0, text);
     }
 }
 
@@ -474,14 +709,70 @@ fn smc_failures() {
         (Fault::SmcStopped, "the SMC does not run"),
         (Fault::SmcSilent, "the coprocessor does not start"),
         (Fault::SmcDeaf, "no answer from the SMC"),
-        (Fault::SmcRefuses, "the SMC refused a value (0x84)"),
+        (Fault::SmcEndpoints(0x117), "the SMC offers no keys (0x117)"),
+        (Fault::SmcFull(0), "the SMC does not take messages"),
+        (Fault::SmcFull(5), "the SMC does not take messages"),
+        // Outside of its memory, across the end of it and not aligned.
         (
-            Fault::SmcMemory,
-            "the SMC shares unknown memory (0x8de34000)",
+            Fault::SmcMemory(MEMORY.start - 4),
+            "the SMC shares unknown memory (0x28ddffffc)",
         ),
+        (
+            Fault::SmcMemory(MEMORY.end),
+            "the SMC shares unknown memory (0x28df40000)",
+        ),
+        (
+            Fault::SmcMemory(MEMORY.end - 2),
+            "the SMC shares unknown memory (0x28df3fffe)",
+        ),
+        (
+            Fault::SmcMemory(u64::MAX - 3),
+            "the SMC shares unknown memory (0xfffffffffffffffc)",
+        ),
+    ] {
+        let (found, fake) = failure(fault);
+        assert_eq!(found, text);
+        // Nothing else has changed at this point.
+        assert!(fake.0.writes.borrow().is_empty());
+        assert_ne!(fake.0.session.get(), Session::Open);
+        assert!(fake.0.now.get() < 5_000_000);
+    }
+    for (fault, text) in [
+        (Fault::SmcRefuses, "the SMC refused a value (0x84)"),
+        (Fault::SmcCrashes, "the SMC has crashed"),
     ] {
         let (found, fake) = failure(fault);
         assert_eq!(found, text);
         assert!(fake.written(Block::Port).is_empty());
     }
+}
+
+#[test]
+fn messages_do_not_extend_the_limits() {
+    for (early, message, endpoint, text) in [
+        // Notifications, answers to something else, a log and an unknown
+        // request.
+        (false, 0x18, 0x20, "no answer from the SMC"),
+        (false, 5 << 52, 2, "the SMC does not take messages"),
+        (false, 0x10 << 52, 0, "no answer from the SMC"),
+        (true, 0x9084, 0x20, "the coprocessor does not start"),
+        (true, 0x10 << 52, 0, "the coprocessor does not start"),
+    ] {
+        let fake = Fake::new(Fault::SmcFlood(early, message, endpoint));
+        let found = Smc::open(fake.clone()).err().unwrap().to_string();
+        assert_eq!(found, text, "{message:#x}");
+        assert!(fake.0.now.get() < 5_000_000);
+    }
+}
+
+#[test]
+fn earlier_and_later_sessions() {
+    // The SMC has started before and only says so once.
+    let fake = Fake::new(Fault::SmcGreeted);
+    fake.answer(HELLO, 0);
+    assert_eq!(fake.run(), Ok(()));
+    // The chip is on by then, so this is only a remark.
+    let fake = Fake::new(Fault::SmcStaysOpen);
+    assert!(matches!(fake.run(), Ok(())));
+    assert_eq!(fake.0.log.borrow()[2], "the SMC does not end the session");
 }

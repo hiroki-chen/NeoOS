@@ -20,5 +20,4 @@ fn now() -> u64 {
 /// interrupts.
 pub fn poll() {
     keyboard::poll();
-    wifi::poll();
 }

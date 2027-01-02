@@ -26,6 +26,16 @@ const AP_POWER: u64 = 0xb;
 const LAST_ENDPOINTS: u64 = 1 << 51;
 const POWER_ON: u64 = 0x20;
 const POWER_INIT: u64 = 0x220;
+const POWER_QUIET: u64 = 0x10;
+
+/// The requests that end a session, and the answer to each.
+pub const SHUTDOWN: [(u64, u64); 2] = [
+    (AP_POWER << 52 | POWER_QUIET, AP_POWER << 52 | POWER_QUIET),
+    (
+        IOP_POWER << 52 | POWER_QUIET,
+        IOP_POWER_ACK << 52 | POWER_QUIET,
+    ),
+];
 
 const TIMEOUT: u64 = 2000;
 
@@ -33,7 +43,14 @@ fn manage(mailbox: &impl Mailbox, kind: u64, body: u64) {
     mailbox.send(kind << 52 | body, 0);
 }
 
-/// Open an endpoint of the firmware. The handshake must be complete.
+/// Compare the type and the power state. The latter has flags in its upper
+/// byte.
+pub fn confirms(message: u64, answer: u64) -> bool {
+    (message ^ answer) & (0xff << 52 | 0xff) == 0
+}
+
+/// Open an endpoint of the firmware. Those below 32 belong to RTKit itself. The
+/// others need a complete handshake.
 pub fn start_endpoint(mailbox: &impl Mailbox, endpoint: u8) {
     manage(mailbox, START_ENDPOINT, (endpoint as u64) << 32 | 2);
 }
@@ -50,6 +67,8 @@ enum State {
 pub struct Handshake {
     state: State,
     due: u64,
+    /// A bit for each of the first 64 endpoints that the firmware has.
+    endpoints: u64,
 }
 
 impl Handshake {
@@ -62,7 +81,14 @@ impl Handshake {
         Self {
             state: State::Hello,
             due: now + TIMEOUT,
+            endpoints: 0,
         }
+    }
+
+    /// The endpoints of the firmware, once the list is complete.
+    pub fn endpoints(&self) -> Option<u64> {
+        let complete = !matches!(self.state, State::Hello | State::Endpoints);
+        complete.then_some(self.endpoints)
     }
 
     /// Handle a message to endpoint 0, which may need an answer. Returns true
@@ -81,11 +107,14 @@ impl Handshake {
                 self.state = State::Endpoints;
             }
             (State::Endpoints, ENDPOINTS) => {
-                // Acknowledge the list. The system endpoints in it only offer
-                // diagnostics, and nothing needs them to be started.
+                // Each message covers 32 endpoints.
+                let page = message >> 32 & 7;
+                if page < 2 {
+                    self.endpoints |= (message & 0xffff_ffff) << (32 * page);
+                }
                 let last = message & LAST_ENDPOINTS;
                 let more = if last == 0 { 1 } else { 0 };
-                manage(mailbox, ENDPOINTS, message & 7 << 32 | last | more);
+                manage(mailbox, ENDPOINTS, page << 32 | last | more);
                 if last != 0 {
                     self.state = State::IopPower;
                 }

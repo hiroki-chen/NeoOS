@@ -11,7 +11,6 @@ use crate::{
     arch::{interrupt::timer, mm, mmio},
     fs::{devfs::DEV_FS, INODE_COUNT},
     function, kerror, kinfo,
-    sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 use alloc::sync::Arc;
 use core::{
@@ -21,16 +20,10 @@ use core::{
     time::Duration,
 };
 use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, Result, Timespec};
-use spin::Once;
-
-/// Stays open once it was needed.
-static SMC: Once<Mutex<Smc<Controller>>> = Once::new();
-
-/// The power line of the N1. The SMC takes its level in bit 0.
-const POWER_KEY: &[u8; 4] = b"gP13";
-const POWER_OFF: u32 = 0x80_0000;
 
 fn delay(microseconds: u64) {
+    // The time starts when the last write has arrived.
+    mmio::sync();
     let end = timer::monotonic() + Duration::from_micros(microseconds);
     while timer::monotonic() < end {
         core::hint::spin_loop();
@@ -58,14 +51,13 @@ impl smc::Host for Controller {
         delay(microseconds);
     }
 
-    fn store(&self, address: u64, value: u32) -> bool {
-        let address = address as usize;
-        if address % 4 != 0 || address < self.memory.start || address >= self.memory.end {
-            return false;
-        }
-        // SAFETY: init() requires that this range is mapped.
-        unsafe { mmio::write(mm::phys_to_virt(address), value) };
-        true
+    fn memory(&self) -> Range<u64> {
+        self.memory.start as u64..self.memory.end as u64
+    }
+
+    fn store(&self, address: u64, value: u32) {
+        // SAFETY: init() requires that the range above is mapped.
+        unsafe { mmio::write(mm::phys_to_virt(address as usize), value) };
     }
 }
 
@@ -113,11 +105,7 @@ impl Switch {
             asc: unsafe { Asc::new(cpu, mailbox) },
             memory: self.memory.clone(),
         };
-        let smc = Smc::open(controller)?;
-        let smc = SMC.call_once(|| Mutex::new(smc));
-        n1::bring_up(&self.port, |on| {
-            smc.lock().write(POWER_KEY, POWER_OFF | on as u32)
-        })
+        n1::bring_up(&self.port, Smc::open(controller)?)
     }
 }
 
@@ -173,6 +161,15 @@ impl INode for Switch {
     fn set_metadata(&self, _metadata: &Metadata) -> Result<()> {
         Ok(())
     }
+
+    // A file that is open with O_SYNC needs these.
+    fn sync_all(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn sync_data(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Create /dev/n1.
@@ -192,11 +189,4 @@ pub unsafe fn init(smc: [usize; 2], memory: Range<usize>, port: [usize; BLOCKS])
     DEV_FS
         .add_extension("n1".into(), Arc::new(switch))
         .expect("/dev/n1 exists");
-}
-
-/// Nobody waits for messages from the SMC between requests.
-pub(super) fn poll() {
-    if let Some(smc) = SMC.get() {
-        smc.lock().idle();
-    }
 }

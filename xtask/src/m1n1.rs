@@ -1,6 +1,6 @@
 //! The boot object for a Mac: our m1n1 with NeoOS attached.
 use super::{Options, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 
@@ -62,10 +62,17 @@ impl Options {
         let path = self.work.join("m1n1");
         let mut git = Command::new("git");
         if path.exists() {
+            let branch = current_branch(&path)?;
+            if branch != BRANCH {
+                return Err(format!(
+                    "{} is on the branch {branch:?} instead of {BRANCH}. Use --m1n1 to build it, or move it away",
+                    path.display()
+                )
+                .into());
+            }
             // This fails rather than discard changes to the clone.
-            git.arg("-C")
-                .arg(&path)
-                .args(["pull", "--ff-only", "origin", BRANCH]);
+            git = git_in(&path);
+            git.args(["pull", "--ff-only", REPOSITORY, BRANCH]);
         } else {
             git.args(["clone", "--single-branch", "--branch", BRANCH, REPOSITORY])
                 .arg(&path);
@@ -75,10 +82,31 @@ impl Options {
     }
 }
 
+/// Git for the repository at this path. Without --git-dir it would fall back
+/// to one around it, which is NeoOS itself.
+fn git_in(path: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(path).arg("--git-dir=.git");
+    git
+}
+
+fn current_branch(path: &Path) -> Result<String> {
+    let output = git_in(path)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{} is not a clone of m1n1: {error}", path.display()).into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Platform;
+    use std::{fs, process};
 
     fn options(args: &[&str]) -> Result<Options> {
         Options::parse("m1n1", args.iter().map(|arg| arg.to_string()))
@@ -97,5 +125,33 @@ mod tests {
         let other = options(&["--platform", "aarch64"]).unwrap();
         assert!(other.execute("m1n1").is_err());
         assert!(Options::parse("build", ["--m1n1".into(), "x".into()].into_iter()).is_err());
+    }
+
+    /// Only the clone that this made may be pulled into.
+    #[test]
+    fn other_directories_are_not_updated() {
+        // Inside of the NeoOS repository, like the real one.
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!("xtask m1n1 {}", process::id()));
+        let path = dir.join("m1n1");
+        fs::create_dir_all(&path).unwrap();
+        let mut opts = options(&["--dry-run"]).unwrap();
+        opts.work = dir.clone();
+        opts.m1n1 = None;
+        let source = || opts.m1n1_source().map_err(|e| e.to_string());
+        let plain = source();
+        let git = |args: &[&str]| {
+            let status = Command::new("git").arg("-C").arg(&path).args(args).status();
+            assert!(status.unwrap().success());
+        };
+        git(&["init", "--quiet", "--initial-branch", "main"]);
+        let other = source();
+        git(&["symbolic-ref", "HEAD", &format!("refs/heads/{BRANCH}")]);
+        let ours = source();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(plain.unwrap_err().contains("is not a clone of m1n1"));
+        assert!(other.unwrap_err().contains("is on the branch \"main\""));
+        assert_eq!(ours.unwrap(), path);
     }
 }

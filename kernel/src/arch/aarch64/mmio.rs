@@ -32,3 +32,10 @@ pub unsafe fn read64(addr: usize) -> u64 {
 pub unsafe fn write64(addr: usize, value: u64) {
     asm!("str {}, [{}]", in(reg) value, in(reg) addr, options(nostack));
 }
+
+/// Wait until all earlier accesses have reached their devices. The processor
+/// only keeps the order of accesses to the same device.
+#[cfg(feature = "apple")]
+pub fn sync() {
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
