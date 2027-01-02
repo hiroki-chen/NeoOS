@@ -10,6 +10,7 @@ use core::{ffi::CStr, ptr};
 use neoos_libc as sys;
 
 mod accounts;
+mod arena;
 mod login;
 mod password;
 #[cfg(not(test))]

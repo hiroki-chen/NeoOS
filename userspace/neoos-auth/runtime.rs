@@ -1,10 +1,6 @@
 use alloc::vec::Vec;
-use buddy_system_allocator::LockedHeap;
-use core::{arch::naked_asm, ffi::CStr, ptr};
+use core::{arch::naked_asm, ffi::CStr};
 use neoos_libc as sys;
-
-#[global_allocator]
-static HEAP: LockedHeap<32> = LockedHeap::empty();
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -19,11 +15,6 @@ unsafe extern "C" fn _start() -> ! {
 }
 
 unsafe extern "C" fn enter(stack: *const usize) -> ! {
-    // Only one thread enters a freshly loaded ELF. The demand-paged heap
-    // stays in its own BSS and is discarded on exec or exit.
-    const SIZE: usize = 2 * 1024 * 1024;
-    static mut STORAGE: [u8; SIZE] = [0; SIZE];
-    HEAP.lock().init(ptr::addr_of_mut!(STORAGE) as usize, SIZE);
     // NeoOS writes a null-terminated UTF-8 string for each argv entry.
     let args = sys::argv(stack)
         .iter()
