@@ -1,13 +1,17 @@
 //! Syscall interfaces for process and thread.
 
-use crate::vfs::Inode;
-use alloc::{string::String, sync::Arc, vec::Vec};
+use crate::vfs::{FileType, Inode};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use neoos_next::trace as point;
 
 use crate::{
     arch::interrupt::{Context, SYSCALL_REGS_NUM},
     error::{Errno, KResult},
-    fs::file::FileObject,
+    fs::{
+        file::FileObject,
+        mount::{underlying, NOEXEC, NOSUID},
+        AT_FDCWD,
+    },
     process::{
         event::{wait_for_event, Event},
         exit_process,
@@ -17,7 +21,7 @@ use crate::{
         thread::{spawn, Thread, ThreadContext, THREAD_TABLE},
     },
     signal::{SigAction, SIG_IGN},
-    sys::PollEvents,
+    sys::{PollEvents, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW},
     utils::{ptr::Ptr, split_path},
 };
 
@@ -942,15 +946,17 @@ fn shebang(inode: &dyn Inode) -> KResult<Option<(String, Option<String>)>> {
 ///
 /// This causes the program that is currently being run by the calling process to be replaced with a new program, with newly
 /// initialized stack, heap, and (initialized and uninitialized) data segments.
-pub fn sys_execve(
+///
+/// execveat() can take a path relative to a directory, or the program itself as an open file.
+pub fn sys_execveat(
     thread: &Arc<Thread>,
     ctx: &mut ThreadContext,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
 ) -> KResult<usize> {
-    let pathname = syscall_registers[0];
-    let argv = syscall_registers[1];
-    let envp = syscall_registers[2];
-
+    let [dirfd, pathname, argv, envp, flags, _] = syscall_registers;
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+        return Err(Errno::EINVAL);
+    }
     let pathname = super::fs::read_path(thread, pathname)?;
     let mut remaining = ARG_MAX;
     let mut args = Ptr::new(argv).read_c_string_array(&mut remaining, MAX_ARG_STRLEN)?;
@@ -963,23 +969,29 @@ pub fn sys_execve(
     thread.execution.quiesce();
     crate::mm::writeback::before_exit(thread);
     let mut proc = thread.parent.lock();
-    // musl implements fexecve through procfs. Execute the original open
-    // inode even if another file has since replaced it at the same path.
-    let exec_fd = pathname
-        .strip_prefix("/proc/self/fd/")
-        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<u64>().ok());
-    let (mut inode, mut executable) = if let Some(fd) = exec_fd {
-        let FileObject::File(file) = thread.files.pin(fd)? else {
-            return Err(Errno::EACCES);
-        };
-        if file.noexec {
-            return Err(Errno::EACCES);
-        }
-        (file.inode(), String::from(file.path.as_ref()))
-    } else {
-        proc.resolve_program(&pathname, &proc.creds)?
+    // Scripts get a name for the file that leads through the descriptor.
+    let by_fd = !pathname.starts_with('/') && dirfd as i32 != AT_FDCWD as i32;
+    let filename = match (by_fd, &*pathname) {
+        (true, "") => format!("/dev/fd/{}", dirfd as u32),
+        (true, path) => format!("/dev/fd/{}/{path}", dirfd as u32),
+        _ => pathname.clone(),
     };
+    let mut program = if pathname.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        match thread.files.pin(dirfd)? {
+            FileObject::File(file) => file.opened(),
+            _ => return Err(Errno::EACCES),
+        }
+    } else {
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let place = proc.resolve_at(dirfd, &pathname, follow, &proc.creds)?;
+        if place.metadata()?.type_ == FileType::SymLink {
+            return Err(Errno::ELOOP);
+        }
+        place.into()
+    };
+    if program.flag(NOEXEC) {
+        return Err(Errno::EACCES);
+    }
 
     // An execute-only script or executable must not become inspectable via exec.
     let mut readable = true;
@@ -987,31 +999,29 @@ pub fn sys_execve(
     // In particular, BusyBox selects the sh applet from argv[0].
     let mut script = None;
     for depth in 0..=5 {
-        let meta = inode.metadata()?;
+        let meta = program.node.metadata()?;
         proc.creds.check_exec(&meta)?;
         readable &= proc
             .creds
             .check(&meta, crate::process::credentials::READ)
             .is_ok();
-        let Some((interpreter, option)) = shebang(&*inode)? else {
+        let Some((interpreter, option)) = shebang(&*program.node)? else {
             break;
         };
         if depth == 5 {
             return Err(Errno::ELOOP);
         }
-        if depth == 0
-            && exec_fd.is_some_and(
-                |fd| matches!(thread.files.pin(fd), Ok(FileObject::File(f)) if f.fd_cloexec),
-            )
-        {
+        // The interpreter could not open the script.
+        let closed = |file| matches!(file, FileObject::File(file) if file.fd_cloexec);
+        if by_fd && depth == 0 && thread.files.pin(dirfd).is_ok_and(closed) {
             return Err(Errno::ENOENT);
         }
-        (inode, executable) = proc.resolve_program(&interpreter, &proc.creds)?;
+        program = proc.interpreter(&interpreter, &proc.creds)?;
         args.splice(
             ..1,
             core::iter::once(interpreter.clone())
                 .chain(option)
-                .chain(core::iter::once(script.unwrap_or_else(|| pathname.clone()))),
+                .chain(core::iter::once(script.unwrap_or_else(|| filename.clone()))),
         );
         script = Some(interpreter);
     }
@@ -1020,7 +1030,7 @@ pub fn sys_execve(
     // with effective UID 0. A disk copy, name or mode bit never suffices.
     // /sys is mounted read-only, so look below that view.
     let auth = matches!(
-        crate::fs::mount::underlying(&*inode).downcast_ref::<crate::process::Embedded>(),
+        underlying(&*program.node).downcast_ref::<crate::process::Embedded>(),
         Some(crate::process::Embedded::Auth)
     );
     let mut caps = thread.inner.lock().caps;
@@ -1028,7 +1038,8 @@ pub fn sys_execve(
     if auth {
         if !caps.no_new_privs
             && creds.user_ns.is_none()
-            && creds.mounts().tree.read().flags(&executable) & crate::fs::mount::NOSUID == 0
+            && program.mount.is_some()
+            && !program.flag(NOSUID)
         {
             creds.uid.effective = 0;
         }
@@ -1036,17 +1047,21 @@ pub fn sys_execve(
     }
     let space = thread.exec_space(&proc);
     let mut vm = space.lock();
-    let name = split_path(&executable)?.1;
+    let name = split_path(&program.path)?.1.into();
     let cmdline = crate::process::Process::arguments(&args);
     let args = ExecArgs {
-        filename: pathname,
+        filename,
         argv: args,
         envp,
     };
-    let (stack_top, elf_entry, auxv) =
-        Thread::create_memory(&inode, &executable, args, &mut vm, &creds, |path| {
-            proc.resolve_program(path, &creds)
-        })?;
+    let (stack_top, elf_entry, auxv) = Thread::create_memory(
+        &program.node,
+        &program.path,
+        args,
+        &mut vm,
+        &creds,
+        |path| proc.interpreter(path, &creds),
+    )?;
     creds.uid.saved = creds.uid.effective;
     creds.gid.saved = creds.gid.effective;
     caps.exec(creds.local_ids(creds.uid, false), auth);
@@ -1082,8 +1097,8 @@ pub fn sys_execve(
     proc.execed = true;
     proc.cmdline = cmdline;
     proc.auxv = auxv;
-    proc.name = name.into();
-    proc.exec_path = executable;
+    proc.name = name;
+    proc.exe = Some(Arc::new(program));
     crate::fs::proc::PROC_FS.refresh(&proc);
     let should_close = proc
         .files

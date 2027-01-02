@@ -8,8 +8,16 @@ fork share that description, including its offset and directory snapshot.
 Path lookup runs with the caller's process locked. Lookup, directory
 iteration, link targets, metadata and namespace changes must never lock a
 process. Check access before following a link. A link supplies either a
-path or a pinned inode with a display name for readlink. Only paths go back
-through the component parser.
+path or an open object: its inode, the name it was opened by and the mount
+it was reached through. Only paths go back through the component parser.
+
+Following such a link leads to the object itself, so deleted files and files
+without a name can be opened again. The result is a new open description
+with its own offset and access mode, and the permissions of the inode are
+checked as in any other open. The mount contributes its present flags if the
+caller's namespace still has it, and otherwise those from the first open. In
+a private tree a directory is looked up by its name once more, because that
+decides which mounts lie below it, and the result must be the same inode.
 
 Each mount namespace publishes its tree through RCU. A walk sees one
 version from start to end and takes no lock. Changes copy the list of
@@ -47,7 +55,11 @@ the existing pollers. Sampling readiness never waits.
 
 File data in tmpfs lives in page frames, outside the kernel heap. Shared
 mappings map the frames of the file itself, so reads, writes and mappings
-need no copies or write-back. Holes take no memory until they are written
+need no copies or write-back. `memfd_create` makes such a file in an instance
+without a root directory. Seals are kept with the contents and checked under
+the same lock as writes and size changes. The file counts the shared mappings
+that are or can become writable, and the write seal is refused while there
+are any. Holes take no memory until they are written
 or mapped. A frame that is still mapped when the file shrinks is cleared
 and stays with the file. Each instance has its own limits on bytes and
 inodes, by default half of the memory. All instances together cannot use

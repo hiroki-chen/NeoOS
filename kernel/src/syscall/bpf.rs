@@ -6,7 +6,7 @@ use crate::{
     fs::{
         cgroup,
         eventfd::anonymous_metadata,
-        file::{File, FileObject, FileOpenOption, OpenFile},
+        file::{File, FileObject, FileOpenOption, OpenContext, OpenFile},
     },
     process::{
         capabilities::SYS_ADMIN,
@@ -79,6 +79,10 @@ impl Inode for ProgramFd {
 
     fn metadata(&self) -> KResult<Metadata> {
         Ok(anonymous_metadata(self.inode))
+    }
+
+    fn open(&self, _: &mut OpenContext) -> KResult<OpenFile> {
+        Err(Errno::ENXIO)
     }
 }
 

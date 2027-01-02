@@ -7,12 +7,13 @@
 //! its frame for as long as anybody else holds a handle to it. Files can have
 //! holes, which read as zeros.
 //!
-//! /dev is an instance with the device nodes of the kernel in it.
+//! /dev is an instance with the device nodes of the kernel in it. Another one
+//! has the files of memfd_create, which have no name.
 use crate::{
     error::{Errno, KResult},
     memory::physical_memory_bytes,
     mm::Frame,
-    sync::OnceLock,
+    sync::{LazyLock, OnceLock},
     vfs::{
         Change, Create, DirEntry, FileSystem, FileType, FsInfo, Inode, Link, Metadata, Timestamp,
     },
@@ -34,6 +35,20 @@ use spin::RwLock;
 const PAGE: usize = 4096;
 const NAME_MAX: usize = 255;
 pub const MAGIC: u32 = 0x0102_1994;
+/// Changes that are no longer possible. The values are those of fcntl.
+pub mod seal {
+    /// Nobody can add more seals.
+    pub const SEAL: u32 = 1;
+    pub const SHRINK: u32 = 2;
+    pub const GROW: u32 = 4;
+    pub const WRITE: u32 = 8;
+    /// As WRITE, but present writable mappings stay as they are.
+    pub const FUTURE_WRITE: u32 = 0x10;
+    /// The mode keeps its execute bits.
+    pub const EXEC: u32 = 0x20;
+    pub const ALL: u32 = 0x3f;
+}
+
 /// An estimate of the heap memory for an inode and its name.
 const NODE_COST: usize = 1024;
 
@@ -159,14 +174,7 @@ pub fn mount(options: &Options) -> KResult<Arc<dyn Inode>> {
 
 /// The same, with a fixed device number.
 pub fn mount_at(dev: usize, options: &Options) -> KResult<Arc<Node>> {
-    let fs = Arc::new(TmpFs {
-        dev,
-        root: OnceLock::new(),
-        max_bytes: AtomicUsize::new(limit(options.size)),
-        max_nodes: AtomicUsize::new(limit(options.inodes)),
-        bytes: AtomicUsize::new(0),
-        nodes: AtomicUsize::new(0),
-    });
+    let fs = TmpFs::new(dev, options);
     let attrs = Create {
         uid: options.uid,
         gid: options.gid,
@@ -177,7 +185,33 @@ pub fn mount_at(dev: usize, options: &Options) -> KResult<Arc<Node>> {
     Ok(root)
 }
 
+/// Create a file without a name. It lasts until the last reference is gone.
+pub fn anonymous(attrs: Create<'_>, seals: u32) -> KResult<Arc<Node>> {
+    static FILES: LazyLock<Arc<TmpFs>> = LazyLock::new(|| {
+        let options = Options::new(0, 0, 0);
+        TmpFs::new(super::mount::anonymous_device(), &options)
+    });
+    let node = Node::new(&FILES, None, attrs, None)?;
+    {
+        let mut inner = node.inner.write();
+        inner.meta.nlinks = 0;
+        inner.seals = seals;
+    }
+    Ok(node)
+}
+
 impl TmpFs {
+    fn new(dev: usize, options: &Options) -> Arc<Self> {
+        Arc::new(Self {
+            dev,
+            root: OnceLock::new(),
+            max_bytes: AtomicUsize::new(limit(options.size)),
+            max_nodes: AtomicUsize::new(limit(options.inodes)),
+            bytes: AtomicUsize::new(0),
+            nodes: AtomicUsize::new(0),
+        })
+    }
+
     /// Change the limits of a mounted instance. The owner and mode of the
     /// root directory only apply to a new one.
     pub fn configure(&self, text: &str, id: impl Fn(u32, bool) -> KResult<u32>) -> KResult<()> {
@@ -285,6 +319,7 @@ struct Contents {
     parent: Weak<Node>,
     entries: BTreeMap<String, Arc<Node>>,
     pages: BTreeMap<usize, Arc<Frame>>,
+    seals: u32,
 }
 
 impl Contents {
@@ -418,6 +453,7 @@ impl Node {
                 parent: parent.unwrap_or_else(|| this.clone()),
                 entries: BTreeMap::new(),
                 pages: BTreeMap::new(),
+                seals: seal::SEAL,
             }),
         }))
     }
@@ -474,6 +510,30 @@ impl Node {
             Some(frame) => Ok(frame),
             None => self.install(index, 0, &[]),
         }
+    }
+
+    pub(crate) fn seals(&self) -> KResult<u32> {
+        match self.kind {
+            FileType::File => Ok(self.inner.read().seals),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    /// The caller excludes writers and mappings.
+    pub(crate) fn seal(&self, mut seals: u32, mapped: bool) -> KResult<()> {
+        let mut inner = self.inner.write();
+        if inner.seals & seal::SEAL != 0 {
+            return Err(Errno::EPERM);
+        }
+        // What can be executed stays as it is.
+        if seals & seal::EXEC != 0 && inner.meta.mode & 0o111 != 0 {
+            seals |= seal::SHRINK | seal::GROW | seal::WRITE | seal::FUTURE_WRITE;
+        }
+        if mapped && seals & !inner.seals & seal::WRITE != 0 {
+            return Err(Errno::EBUSY);
+        }
+        inner.seals |= seals;
+        Ok(())
     }
 
     fn frame(&self, index: usize) -> Option<Arc<Frame>> {
@@ -560,8 +620,17 @@ impl Inode for Node {
             FileType::Dir => return Err(Errno::EISDIR),
             _ => return Err(Errno::EINVAL),
         }
-        offset.checked_add(buf.len()).ok_or(Errno::EFBIG)?;
-        if offset > self.inner.read().meta.size {
+        let end = offset.checked_add(buf.len()).ok_or(Errno::EFBIG)?;
+        let (size, seals) = {
+            let inner = self.inner.read();
+            (inner.meta.size, inner.seals)
+        };
+        if seals & (seal::WRITE | seal::FUTURE_WRITE) != 0
+            || (seals & seal::GROW != 0 && end > size)
+        {
+            return Err(Errno::EPERM);
+        }
+        if offset > size {
             self.resize(offset)?;
         }
         let mut written = 0;
@@ -590,7 +659,13 @@ impl Inode for Node {
         }
         let unused = {
             let mut inner = self.inner.write();
-            let old = mem::replace(&mut inner.meta.size, size);
+            let old = inner.meta.size;
+            if (size < old && inner.seals & seal::SHRINK != 0)
+                || (size > old && inner.seals & seal::GROW != 0)
+            {
+                return Err(Errno::EPERM);
+            }
+            inner.meta.size = size;
             // A mapping can have left bytes behind the old end.
             inner.cut(old.min(size))
         };
@@ -601,7 +676,7 @@ impl Inode for Node {
     fn metadata(&self) -> KResult<Metadata> {
         let inner = self.inner.read();
         let mut meta = inner.meta.clone();
-        meta.blocks = inner.pages.len() * (PAGE / 512);
+        meta.blocks = inner.pages.len();
         if self.kind == FileType::Dir {
             meta.size = inner.entries.len();
         }
@@ -629,8 +704,18 @@ impl Inode for Node {
             }
             return Ok(());
         }
-        let meta = &mut self.inner.write().meta;
-        change.resolve(meta.permissions())?.apply(meta);
+        let inner = &mut *self.inner.write();
+        let meta = &mut inner.meta;
+        let patch = change.resolve(meta.permissions())?;
+        let executable = |mode| mode & 0o111;
+        if inner.seals & seal::EXEC != 0
+            && patch
+                .mode
+                .is_some_and(|mode| executable(mode) != executable(meta.mode))
+        {
+            return Err(Errno::EPERM);
+        }
+        patch.apply(meta);
         Ok(())
     }
 

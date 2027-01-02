@@ -1,7 +1,8 @@
 //! Per-process files. Directory metadata and symlink traversal must never
 //! acquire the process lock because path lookup already holds the caller's.
 use super::{
-    Arc, Content, Errno, KResult, MapFile, Mutex, Process, RwLock, String, UserNamespace, Weak,
+    Arc, Content, Errno, KResult, MapFile, Mutex, Opened, Process, RwLock, String, UserNamespace,
+    Weak,
 };
 use crate::{
     arch::{cpu::CPU_NUM, PAGE_SIZE},
@@ -73,7 +74,7 @@ struct Identity {
     dumpable: bool,
     cmdline: Arc<str>,
     auxv: Arc<[u8]>,
-    exe: String,
+    exe: Option<Arc<Opened>>,
     cwd: String,
 }
 
@@ -120,7 +121,7 @@ impl Task {
         id.dumpable = p.dumpable;
         id.cmdline = p.cmdline.clone();
         id.auxv = p.auxv.clone();
-        id.exe.clone_from(&p.exec_path);
+        id.exe.clone_from(&p.exe);
         id.cwd.clone_from(&p.cwd);
     }
 
@@ -167,7 +168,7 @@ impl Task {
                 reader: uniform(id.uid),
             },
             TaskFile::Exe => Content::Exe {
-                path: id.exe.clone(),
+                file: id.exe.clone(),
                 reader,
             },
             TaskFile::Auxv => Content::Auxv {

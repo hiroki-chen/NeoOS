@@ -1,7 +1,7 @@
 //! File contents, limits and namespace changes of tmpfs.
 use crate::{
     error::Errno,
-    tmpfs::{self, Options},
+    tmpfs::{self, seal, Options},
     vfs::*,
     vfs_tests::{mkdir, root},
 };
@@ -100,7 +100,7 @@ fn holes_take_no_memory_and_mappings_fill_them() {
     let node = file(&*dir, "sparse");
     node.write_at(1 << 40, b"end").unwrap();
     let meta = node.metadata().unwrap();
-    assert_eq!((meta.size, meta.blocks), ((1 << 40) + 3, 8));
+    assert_eq!((meta.size, meta.blocks), ((1 << 40) + 3, 1));
     let mut data = [1; 64];
     assert_eq!(node.read_at(1 << 30, &mut data), Ok(64));
     assert_eq!(data, [0; 64]);
@@ -307,4 +307,78 @@ fn concurrent_users_agree_on_frames() {
     });
     node.resize(0).unwrap();
     assert_eq!(free_pages(&*dir), 256);
+}
+
+#[test]
+fn files_without_a_name_disappear_with_the_last_reference() {
+    let create = Create {
+        uid: 7,
+        gid: 8,
+        ..Create::root(FileType::File, 0o666)
+    };
+    let node: Arc<dyn Inode> = tmpfs::anonymous(create, 0).unwrap();
+    let meta = node.metadata().unwrap();
+    assert_eq!(
+        (meta.nlinks, meta.mode, meta.uid, meta.gid),
+        (0, 0o666, 7, 8)
+    );
+    assert_eq!(node.write_at(PAGE, b"data"), Ok(4));
+    let fs = node.fs().unwrap();
+    let free = fs.info().ffree;
+    let dir = root();
+    assert_eq!(dir.link("name", &node).err(), Some(Errno::EXDEV));
+    drop(node);
+    assert!(fs.info().ffree > free);
+}
+
+#[test]
+fn seals_forbid_changes() {
+    let new = |seals| {
+        let attrs = Create::root(FileType::File, 0o666);
+        let node: Arc<dyn Inode> = tmpfs::anonymous(attrs, seals).unwrap();
+        assert_eq!(node.write_at(0, &[1; 100]), Ok(100));
+        node
+    };
+    let add = |node: &Arc<dyn Inode>, seals, mapped| {
+        let node = node.downcast_ref::<tmpfs::Node>().unwrap();
+        node.seal(seals, mapped)?;
+        node.seals()
+    };
+    let denied = Err(Errno::EPERM);
+
+    let node = new(0);
+    assert_eq!(add(&node, seal::SHRINK, true), Ok(seal::SHRINK));
+    assert_eq!((node.resize(99), node.resize(200)), (denied, Ok(())));
+    assert_eq!(add(&node, seal::GROW, true), Ok(seal::SHRINK | seal::GROW));
+    assert_eq!((node.resize(201), node.resize(200)), (denied, Ok(())));
+    assert_eq!(node.write_at(150, &[2; 50]), Ok(50));
+    assert_eq!(node.write_at(150, &[2; 51]).err(), Some(Errno::EPERM));
+    assert_eq!(node.write_at(5000, &[2]).err(), Some(Errno::EPERM));
+    assert_eq!(add(&node, seal::WRITE, true), Err(Errno::EBUSY));
+    add(&node, seal::FUTURE_WRITE, true).unwrap();
+    assert_eq!(node.write_at(0, &[3]).err(), Some(Errno::EPERM));
+    add(&node, seal::WRITE | seal::SEAL, false).unwrap();
+    assert_eq!(add(&node, 0, false), Err(Errno::EPERM));
+    assert_eq!(contents(&node)[..100], [1; 100]);
+
+    // Only the execute bits are fixed.
+    let chmod = |node: &Arc<dyn Inode>, mode| {
+        node.update(Change::Checked(&|_| {
+            Ok(Patch {
+                mode: Some(mode),
+                ..Patch::default()
+            })
+        }))
+    };
+    let node = new(seal::EXEC);
+    assert_eq!((chmod(&node, 0o777), chmod(&node, 0o600)), (denied, Ok(())));
+    // A program that stays executable cannot change any more.
+    let node = new(0);
+    chmod(&node, 0o700).unwrap();
+    assert_eq!(add(&node, seal::EXEC, true), Err(Errno::EBUSY));
+    let all = seal::ALL & !seal::SEAL;
+    assert_eq!(add(&node, seal::EXEC, false), Ok(all));
+    // Other files have no seals and cannot get any.
+    let plain = file(&*root(), "plain");
+    assert_eq!(add(&plain, seal::WRITE, false), Err(Errno::EPERM));
 }

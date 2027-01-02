@@ -23,8 +23,8 @@ df -h
 | `auxv` | Binary ELF auxiliary vector from the last exec, including the terminating `AT_NULL` pair |
 | `io` | `read_bytes` and `write_bytes` completed by the block driver while this process was running |
 | `maps` | Page-aligned ranges, permissions, offsets, devices, inode numbers and mapping names |
-| `cwd`, `exe`, `root` | Links to the working directory, executable path and filesystem root |
-| `fd/` | Links to open file descriptors, including terminals, pipes and sockets |
+| `cwd`, `exe`, `root` | Links to the working directory, the executable and filesystem root |
+| `fd/` | Links to open file descriptors, including terminals, pipes and sockets. The mode of a link shows how the descriptor was opened. |
 | `mounts`, `mountinfo` | Filesystems visible in the target's mount namespace |
 | `ns/{user,mnt,pid,net,ipc,uts,cgroup}` | Namespace links. `stat` follows them to an inode whose number identifies the namespace. |
 | `cgroup` | The [control group](sandbox.md#control-groups) as `0::/PATH`, relative to the reader's cgroup namespace |
@@ -52,6 +52,15 @@ rules apply to both parent and sibling processes.
 Reading a namespace link returns a name such as `mnt:[2]`. Following the
 link opens the namespace object directly. Its inode number identifies
 the namespace.
+
+The links in `fd` and the `exe` link also lead to the file itself and not to
+whatever has its name now. The text of a link ends in ` (deleted)` when the
+file has no name any more. Opening the link makes a new file description
+with its own offset. It needs the permissions of the file for the requested
+access, so a descriptor for reading does not provide one for writing. A pipe
+opens at either end without waiting. Sockets, event counters, epoll and
+similar descriptors fail with `ENXIO`. `/dev/fd`, `/dev/stdin`, `/dev/stdout`
+and `/dev/stderr` use the same links.
 
 Use `prctl(PR_GET_DUMPABLE)` and `prctl(PR_SET_DUMPABLE, 0L)` or
 `prctl(PR_SET_DUMPABLE, 1L)` to query or change the inspection flag.

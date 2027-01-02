@@ -76,6 +76,10 @@ The following [sandbox checks](../doc/sandbox.md) start as root in a disposable 
 * `/bin/mounts_test` checks mounts in the boot namespace and in new ones,
   tmpfs limits and memory use, shared mappings, devtmpfs, devpts instances,
   device nodes, `noexec` and lookups during concurrent mounts.
+* `/bin/memfd_test` checks `memfd_create`, every seal and sealing during
+  concurrent writes. It opens deleted files, directories, pipes and terminals
+  again through `/proc/PID/fd`, runs programs and scripts from descriptors,
+  and checks that the restrictions of mounts and other users still hold.
 * `/bin/cgroup_test` checks the cgroup hierarchy, limits on processes, freezing
   of running, queued and sleeping processes, killing a group that forks,
   CPU time, delegation, cgroup namespaces and device filters.

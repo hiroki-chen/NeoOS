@@ -745,7 +745,13 @@ async fn do_handle_syscall(
         SYS_GETTID => sys_gettid(thread, ctx, syscall_registers),
         SYS_GETCPU => sys_getcpu(thread, syscall_registers),
         SYS_GETPID => sys_getpid(thread, ctx, syscall_registers),
-        SYS_EXECVE => sys_execve(thread, ctx, syscall_registers),
+        SYS_EXECVE => {
+            let [path, argv, envp, ..] = syscall_registers;
+            let cwd = crate::fs::AT_FDCWD as u64;
+            sys_execveat(thread, ctx, [cwd, path, argv, envp, 0, 0])
+        }
+        SYS_EXECVEAT => sys_execveat(thread, ctx, syscall_registers),
+        SYS_MEMFD_CREATE => sys_memfd_create(thread, syscall_registers[0], syscall_registers[1]),
         SYS_SET_TID_ADDRESS => sys_set_tid_address(thread, ctx, syscall_registers),
         SYS_EXIT => sys_exit(thread, ctx, syscall_registers),
         SYS_CLONE => sys_clone(thread, ctx, syscall_registers).await,

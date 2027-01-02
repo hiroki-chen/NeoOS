@@ -6,7 +6,9 @@ use crate::process::{
     poller::{wait, Poller},
     Process,
 };
-use crate::vfs::{Change, Create, Cursor, FileType as Kind, FsInfo, Inode, Patch, Seek, Timestamp};
+use crate::vfs::{
+    Change, Create, Cursor, FileType as Kind, FsInfo, Inode, Opened, Patch, Seek, Timestamp,
+};
 use crate::{
     arch::interrupt::timer::monotonic, process::scheduler::wait_for_interrupt, sys::FcntlCommand,
 };
@@ -22,7 +24,9 @@ use crate::{
         eventfd,
         file::{do_dup, File, FileObject, FileOpenOption, OpenContext, OpenFile},
         mount::{self, writable},
-        pipe, tmpfs, AT_FDCWD,
+        pipe,
+        tmpfs::{self, seal},
+        AT_FDCWD,
     },
     process::thread::{Thread, ThreadContext},
     sys::{
@@ -301,7 +305,7 @@ pub(super) fn create_entry(
 fn prepare_open(
     thread: &Arc<Thread>,
     syscall_registers: [u64; SYSCALL_REGS_NUM],
-) -> KResult<(Arc<dyn Inode>, String, Oflags, Kind, Credentials)> {
+) -> KResult<(Opened, Oflags, Kind, Credentials)> {
     // Get the syscall arguments.
     let dir_fd = syscall_registers[0];
     let path = syscall_registers[1];
@@ -327,23 +331,19 @@ fn prepare_open(
     let create = oflags.contains(Oflags::O_CREATE);
     let exclusive = create && oflags.contains(Oflags::EXCLUSIVE);
     let follow = !exclusive && !oflags.contains(Oflags::NOFOLLOW);
-    let (inode, canonical, kind) = match proc.resolve_with_metadata(dir_fd, &path, follow) {
-        Ok((inode, canonical, meta)) => {
+    let (file, kind) = match proc.resolve_at(dir_fd, &path, follow, &proc.creds) {
+        Ok(place) => {
             if exclusive {
                 return Err(Errno::EEXIST);
             }
+            let meta = place.metadata()?;
+            let file = Opened::from(place);
             if oflags.contains(Oflags::PATH) {
                 if oflags.contains(Oflags::DIRECTORY) && meta.type_ != Kind::Dir {
                     return Err(Errno::ENOTDIR);
                 }
-                crate::fs::proc::check_access(&*inode, &proc.creds)?;
-                return Ok((
-                    inode,
-                    canonical,
-                    oflags,
-                    meta.type_,
-                    proc.creds.for_opener(thread),
-                ));
+                crate::fs::proc::check_access(&*file.node, &proc.creds)?;
+                return Ok((file, oflags, meta.type_, proc.creds.for_opener(thread)));
             }
             if meta.type_ == Kind::Socket {
                 return Err(Errno::ENXIO);
@@ -355,10 +355,9 @@ fn prepare_open(
                 return Err(Errno::ENOTDIR);
             }
             if options.contains(FileOpenOption::WRITE) || oflags.contains(Oflags::TRUNCATE) {
-                writable(&*inode)?;
+                writable(&*file.node)?;
             }
-            if matches!(meta.type_, Kind::CharDevice | Kind::BlockDevice)
-                && proc.creds.mounts().tree.read().flags(&canonical) & mount::NODEV != 0
+            if matches!(meta.type_, Kind::CharDevice | Kind::BlockDevice) && file.flag(mount::NODEV)
             {
                 return Err(Errno::EACCES);
             }
@@ -373,49 +372,43 @@ fn prepare_open(
                 want |= WRITE;
             }
             proc.creds.check(&meta, want)?;
-            crate::fs::proc::check_access(&*inode, &proc.creds)?;
+            crate::fs::proc::check_access(&*file.node, &proc.creds)?;
             if matches!(meta.type_, Kind::CharDevice | Kind::BlockDevice)
                 && !proc.cgroup.allows_device(&meta, want)
             {
                 return Err(Errno::EPERM);
             }
-            (inode, canonical, meta.type_)
+            (file, meta.type_)
         }
         Err(Errno::ENOENT)
             if create && !path.ends_with('/') && !oflags.contains(Oflags::DIRECTORY) =>
         {
             let (dir, name) = split_path(&path)?;
-            let (parent, base) = proc.resolve_at(dir_fd, dir, true, &proc.creds)?;
+            let parent = proc.resolve_at(dir_fd, dir, true, &proc.creds)?;
             let attrs = Create::root(Kind::File, mode as u16);
-            let inode = create_entry(&proc, &parent, name, attrs)?;
-            (
-                inode,
-                alloc::format!("{}/{}", base.trim_end_matches('/'), name),
-                Kind::File,
-            )
+            let file = Opened {
+                node: create_entry(&proc, &parent.node, name, attrs)?,
+                path: alloc::format!("{}/{name}", parent.path.trim_end_matches('/')).into(),
+                mount: parent.mount,
+            };
+            (file, Kind::File)
         }
         Err(err) => return Err(err),
     };
 
-    Ok((
-        inode,
-        canonical,
-        oflags,
-        kind,
-        proc.creds.for_opener(thread),
-    ))
+    Ok((file, oflags, kind, proc.creds.for_opener(thread)))
 }
 
 pub async fn sys_openat(thread: &Arc<Thread>, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<usize> {
     // A FIFO may wait for an opener in another thread of the same process.
     // Release the process lock before the rendezvous.
-    let (inode, canonical, oflags, kind, creds) = prepare_open(thread, regs)?;
+    let (opened, oflags, kind, creds) = prepare_open(thread, regs)?;
     let options = oflags.to_open_options();
     let mut ctx = OpenContext {
         thread,
         creds: &creds,
         flags: oflags,
-        node: inode,
+        node: opened.node,
     };
     let io = OpenFile::open(&mut ctx, kind).await?;
     let cursor = if kind == Kind::Dir && options.contains(FileOpenOption::READ) {
@@ -423,14 +416,15 @@ pub async fn sys_openat(thread: &Arc<Thread>, regs: [u64; SYSCALL_REGS_NUM]) -> 
     } else {
         Cursor::default()
     };
-    let mut file = File::opened(
+    let mut file = File::with_cursor(
         ctx.node,
-        canonical,
+        opened.path,
         cursor,
         ctx.flags.contains(Oflags::CLOEXEC),
         options,
         io,
     );
+    file.mount = opened.mount;
     if ctx.flags.contains(Oflags::TRUNCATE)
         && options.contains(FileOpenOption::WRITE)
         && !matches!(file.io, OpenFile::Control { .. })
@@ -442,11 +436,7 @@ pub async fn sys_openat(thread: &Arc<Thread>, regs: [u64; SYSCALL_REGS_NUM]) -> 
         }
     }
 
-    let mut p = thread.parent.lock();
-    let (id, flags) = p.creds.mounts().tree.read().id_and_flags(&file.path);
-    file.mount_id = Some(id);
-    file.noexec = flags & mount::NOEXEC != 0;
-    let fd = p.add_file(FileObject::File(file))?;
+    let fd = thread.parent.lock().add_file(FileObject::File(file))?;
     Ok(fd as _)
 }
 
@@ -455,16 +445,17 @@ pub fn sys_truncate(thread: &Thread, regs: [u64; SYSCALL_REGS_NUM]) -> KResult<u
     let path = read_path(thread, regs[0])?;
     let inode = {
         let proc = thread.parent.lock();
-        let (inode, _, meta) = proc.resolve_with_metadata(AT_FDCWD as _, &path, true)?;
+        let place = proc.resolve_at(AT_FDCWD as _, &path, true, &proc.creds)?;
+        let meta = place.metadata()?;
         match meta.type_ {
             Kind::Dir => return Err(Errno::EISDIR),
             Kind::File => {}
             _ => return Err(Errno::EINVAL),
         }
-        writable(&*inode)?;
+        writable(&*place.node)?;
         proc.creds.check(&meta, WRITE)?;
-        crate::fs::proc::check_access(&*inode, &proc.creds)?;
-        inode
+        crate::fs::proc::check_access(&*place.node, &proc.creds)?;
+        place.node
     };
     crate::mm::shared::resize(&*inode, size)?;
     modified(&*inode);
@@ -642,10 +633,10 @@ pub fn sys_pipe(thread: &Thread, addr: u64, flags: u64) -> KResult<usize> {
     let mut proc = thread.parent.lock();
     let [read_fd, write_fd] = pair_fds(&proc, thread, addr)?;
     let id = crate::fs::INODE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let (reader, writer) = pipe::PipeEnd::pair();
     let path = alloc::format!("pipe:[{id}]");
     let (uid, gid) = (proc.creds.uid.effective, proc.creds.gid.effective);
-    let inode = Arc::new(pipe::Node::new(id as usize, uid, gid));
+    let (reader, writer) = pipe::PipeEnd::pair();
+    let inode = Arc::new(pipe::Node::new(id as usize, uid, gid, &reader));
     for (fd, end, mut mode) in [
         (read_fd, reader, FileOpenOption::READ),
         (write_fd, writer, FileOpenOption::WRITE),
@@ -664,6 +655,49 @@ pub fn sys_pipe(thread: &Thread, addr: u64, flags: u64) -> KResult<usize> {
         proc.install_fd(fd, FileObject::File(file));
     }
     Ok(0)
+}
+
+/// A file in memory that has no name.
+pub fn sys_memfd_create(thread: &Thread, name: u64, flags: u64) -> KResult<usize> {
+    const CLOEXEC: u64 = 1;
+    const ALLOW_SEALING: u64 = 2;
+    const NOEXEC_SEAL: u64 = 8;
+    const EXEC: u64 = 0x10;
+    // Linux adds "memfd:" to the name and then limits it to NAME_MAX.
+    const MAX_NAME: usize = 249;
+
+    let flags = flags as u32 as u64;
+    if flags & !(CLOEXEC | ALLOW_SEALING | NOEXEC_SEAL | EXEC) != 0
+        || flags & (NOEXEC_SEAL | EXEC) == NOEXEC_SEAL | EXEC
+    {
+        return Err(Errno::EINVAL);
+    }
+    let name = match read_path(thread, name) {
+        Ok(name) if name.len() <= MAX_NAME => name,
+        Ok(_) | Err(Errno::ENAMETOOLONG) => return Err(Errno::EINVAL),
+        Err(error) => return Err(error),
+    };
+    let (mode, seals) = if flags & NOEXEC_SEAL != 0 {
+        (0o666, seal::EXEC)
+    } else if flags & ALLOW_SEALING != 0 {
+        (0o777, 0)
+    } else {
+        (0o777, seal::SEAL)
+    };
+    let mut proc = thread.parent.lock();
+    let attrs = Create {
+        uid: proc.creds.uid.effective,
+        gid: proc.creds.gid.effective,
+        ..Create::root(Kind::File, mode)
+    };
+    let file = File::new(
+        tmpfs::anonymous(attrs, seals)?,
+        &alloc::format!("/memfd:{name}"),
+        flags & CLOEXEC != 0,
+        FileOpenOption::READ | FileOpenOption::WRITE,
+        OpenFile::regular(true, true),
+    );
+    Ok(proc.add_file(FileObject::File(file))? as usize)
 }
 
 pub async fn sys_ioctl(
@@ -1056,13 +1090,13 @@ pub fn sys_chdir(
 ) -> KResult<usize> {
     let pathname = read_path(thread, syscall_registers[0])?;
     let mut proc = thread.parent.lock();
-    let (inode, realpath) = proc.resolve_at(AT_FDCWD as _, &pathname, true, &proc.creds)?;
-    let metadata = inode.metadata()?;
+    let place = proc.resolve_at(AT_FDCWD as _, &pathname, true, &proc.creds)?;
+    let metadata = place.metadata()?;
     if metadata.type_ != Kind::Dir {
         return Err(Errno::ENOTDIR);
     }
     proc.creds.check(&metadata, EXEC)?;
-    proc.cwd = realpath;
+    proc.cwd = place.path;
     crate::fs::proc::PROC_FS.refresh(&proc);
     Ok(0)
 }
@@ -1247,18 +1281,17 @@ pub fn sys_statfs(thread: &Thread, by_fd: bool, regs: [u64; SYSCALL_REGS_NUM]) -
         };
         let p = thread.parent.lock();
         let tree = p.creds.mounts().tree.read();
-        // An unmounted filesystem has no flags.
-        let flags = file.mount_id.and_then(|id| tree.flags_of(id));
-        (file.inode(), flags.unwrap_or(0))
+        let flags = file.mount.map_or(0, |mount| tree.flags_of(mount));
+        (file.inode(), flags)
     } else {
         let path = read_path(thread, regs[0])?;
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
         let p = thread.parent.lock();
-        let (inode, path) = p.resolve_at(AT_FDCWD as _, &path, true, &p.creds)?;
-        let flags = p.creds.mounts().tree.read().flags(&path);
-        (inode, flags)
+        let place = p.resolve_at(AT_FDCWD as _, &path, true, &p.creds)?;
+        let flags = place.flags();
+        (place.node, flags)
     };
     let dev = inode.metadata()?.dev;
     let info = match dev {
@@ -1378,7 +1411,7 @@ pub fn sys_accessat(
         }
     } else {
         proc.resolve_at(dirfd, &path, flags & AT_SYMLINK_NOFOLLOW == 0, &creds)?
-            .0
+            .node
     };
     if mode & WRITE as u64 != 0 {
         writable(&*inode)?;
@@ -1569,8 +1602,10 @@ pub fn sys_unlinkat(thread: &Thread, dirfd: u64, path: u64, flags: u64) -> KResu
         return Err(Errno::EBUSY);
     }
     let proc = thread.parent.lock();
-    let (parent, base) = proc.resolve_at(dirfd, dir, true, &proc.creds)?;
-    proc.creds.mounts().tree.read().check_change(&base, name)?;
+    let place = proc.resolve_at(dirfd, dir, true, &proc.creds)?;
+    let tree = &proc.creds.mounts().tree;
+    tree.read().check_change(&place.path, name)?;
+    let parent = place.node;
     writable(&*parent)?;
     let _guard = NAMESPACE_CHANGES.lock();
     if matches!(name, "." | "..") {
@@ -1617,16 +1652,17 @@ pub fn sys_renameat(
         return Err(Errno::EBUSY);
     }
     let proc = thread.parent.lock();
-    let (parent, base) = proc.resolve_at(from_fd, dir, true, &proc.creds)?;
-    let (other, target_dir) = proc.resolve_at(to_fd, dest, true, &proc.creds)?;
+    let from = proc.resolve_at(from_fd, dir, true, &proc.creds)?;
+    let to = proc.resolve_at(to_fd, dest, true, &proc.creds)?;
     {
         let tree = proc.creds.mounts().tree.read();
-        tree.check_change(&base, old)?;
-        tree.check_change(&target_dir, new)?;
-        if tree.mount_id(&base) != tree.mount_id(&target_dir) {
-            return Err(Errno::EXDEV);
-        }
+        tree.check_change(&from.path, old)?;
+        tree.check_change(&to.path, new)?;
     }
+    if !from.same_mount(to.mount) {
+        return Err(Errno::EXDEV);
+    }
+    let (parent, other) = (from.node, to.node);
     writable(&*parent)?;
     writable(&*other)?;
     let _guard = NAMESPACE_CHANGES.lock();
@@ -1685,22 +1721,21 @@ pub fn sys_linkat(
     if flags & AT_EMPTY_PATH != 0 && !thread.capable(cap::DAC_READ_SEARCH) {
         return Err(Errno::ENOENT);
     }
-    let mounts = &proc.creds.mounts().tree;
     let (inode, src_mount) = if !source.is_empty() || from_fd as i32 == AT_FDCWD as i32 {
         let src = if source.is_empty() { "." } else { &source };
-        let (inode, path) =
-            proc.resolve_at(from_fd, src, flags & AT_SYMLINK_FOLLOW != 0, &proc.creds)?;
-        (inode, Some(mounts.read().mount_id(&path)))
+        let place = proc.resolve_at(from_fd, src, flags & AT_SYMLINK_FOLLOW != 0, &proc.creds)?;
+        (place.node, place.mount)
     } else {
         match thread.files.pin(from_fd)? {
-            FileObject::File(file) => (file.inode(), file.mount_id),
+            FileObject::File(file) => (file.inode(), file.mount),
             _ => return Err(Errno::EBADF),
         }
     };
-    let (parent, base) = proc.resolve_at(to_fd, dir, true, &proc.creds)?;
-    if src_mount != Some(mounts.read().mount_id(&base)) {
+    let to = proc.resolve_at(to_fd, dir, true, &proc.creds)?;
+    if !to.same_mount(src_mount) {
         return Err(Errno::EXDEV);
     }
+    let parent = to.node;
     writable(&*parent)?;
     writable(&*inode)?;
     let _guard = NAMESPACE_CHANGES.lock();
@@ -1846,14 +1881,14 @@ fn stat_fd(thread: &Thread, fd: u64) -> KResult<(Stat, Option<Arc<dyn Inode>>, O
         FileObject::File(file) => Ok((
             visible_stat(file.metadata()?, ns.as_deref()),
             Some(file.inode),
-            file.mount_id,
+            file.mount.map(|mount| mount.id),
         )),
         FileObject::Socket(socket) => {
             let local = socket
                 .as_any_ref()
                 .downcast_ref::<crate::net::unix::UnixSocket>()
                 .ok_or(Errno::EBADF)?;
-            Ok((Stat::socket(local.inode()), None, None))
+            Ok((Stat::from(crate::sys::socket(local.inode())), None, None))
         }
         _ => Err(Errno::EBADF),
     }
@@ -2169,6 +2204,21 @@ pub fn sys_fnctl(
             options.write().write_hint = hint;
             Ok(0)
         }
+        op @ (FcntlCommand::FAddSeals | FcntlCommand::FGetSeals) => {
+            let FileObject::File(file) = thread.files.pin(fd)? else {
+                return Err(Errno::EINVAL);
+            };
+            if file.path_only() {
+                return Err(Errno::EBADF);
+            }
+            if op == FcntlCommand::FGetSeals {
+                return Ok(crate::mm::shared::seals(&*file.inode)? as usize);
+            }
+            if file.access() & WRITE == 0 {
+                return Err(Errno::EPERM);
+            }
+            crate::mm::shared::seal(&*file.inode, arg as u32).map(|()| 0)
+        }
         _ => thread
             .files
             .update(fd, |file| file.fcntl(thread, fd, cmd, arg)),
@@ -2222,12 +2272,11 @@ fn stat_at(
     };
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let proc = thread.parent.lock();
-    let (node, canonical, metadata) = proc.resolve_with_metadata(dirfd, path, follow)?;
-    let mount_id = Some(proc.creds.mounts().tree.read().mount_id(&canonical));
+    let place = proc.resolve_at(dirfd, path, follow, &proc.creds)?;
     Ok((
-        visible_stat(metadata, proc.creds.user_ns.as_deref()),
-        Some(node),
-        mount_id,
+        visible_stat(place.metadata()?, proc.creds.user_ns.as_deref()),
+        Some(place.node),
+        place.mount.map(|mount| mount.id),
     ))
 }
 
@@ -2322,7 +2371,8 @@ fn do_readlink(
     crate::fs::proc::check_access(&*inode, &proc.creds)?;
     drop(proc);
     let target = inode.read_link()?;
-    let bytes = target.text().as_bytes();
+    let text = target.text();
+    let bytes = text.as_bytes();
     let buf = thread
         .vm()
         .lock()

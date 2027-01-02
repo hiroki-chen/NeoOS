@@ -14,7 +14,7 @@ use core::{
     time::Duration,
 };
 
-use crate::vfs::Inode;
+use crate::vfs::{Inode, Opened};
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, VecDeque},
@@ -456,7 +456,7 @@ impl Thread {
             timers: Default::default(),
             threads: Vec::new(),
             vm: vm.clone(),
-            exec_path: lock.exec_path.clone(),
+            exe: lock.exe.clone(),
             cmdline: lock.cmdline.clone(),
             auxv: lock.auxv.clone(),
             start_ticks: super::usage::uptime_ticks(),
@@ -464,7 +464,6 @@ impl Thread {
             umask: lock.umask,
             limits: lock.limits,
             files: files.clone(),
-            fd_dir: Weak::new(),
             wait_status: 0,
             stopped: false,
             frozen: false,
@@ -562,16 +561,16 @@ impl Thread {
         args: ExecArgs,
         vm: &mut MemoryManager<KernelPageTable>,
         creds: &super::credentials::Credentials,
-        resolve: impl FnOnce(&str) -> KResult<(Arc<dyn Inode>, String)>,
+        resolve: impl FnOnce(&str) -> KResult<Opened>,
     ) -> KResult<(u64, u64, Arc<[u8]>)> {
         let elf = ElfFile::load(inode, creds, ElfRole::Program)?;
         let interpreter = if let Some(path) = &elf.interpreter {
-            let (ld, path) = resolve(path)?;
-            let loader = ElfFile::load(&ld, creds, ElfRole::Interpreter)?;
+            let ld = resolve(path)?;
+            let loader = ElfFile::load(&ld.node, creds, ElfRole::Interpreter)?;
             if loader.range.start < elf.range.end && elf.range.start < loader.range.end {
                 return Err(Errno::ENOMEM);
             }
-            Some((path, loader))
+            Some((String::from(&*ld.path), loader))
         } else {
             None
         };
@@ -626,8 +625,9 @@ impl Thread {
         };
         let (stack_top, elf_entry, auxv) =
             Self::create_memory(inode, name, args, &mut vm, &creds, |path| {
-                super::walk(ROOT_INODE.clone(), "", path, true, &creds)
-                    .map(|(inode, path, _)| (inode, path))
+                let tree = crate::fs::initial_mounts().tree.read();
+                tree.walk(ROOT_INODE.clone(), "", path, true, &|_| Ok(()), &|_| Ok(()))
+                    .map(Opened::from)
             })?;
         let vm = Arc::new(VmSpace::new(vm));
 
@@ -675,7 +675,11 @@ impl Thread {
                 timers: Default::default(),
                 threads: Vec::new(),
                 vm: vm.clone(),
-                exec_path: path.into(),
+                exe: Some(Arc::new(Opened {
+                    node: inode.clone(),
+                    path: path.into(),
+                    mount: None,
+                })),
                 cmdline,
                 auxv,
                 start_ticks: super::usage::uptime_ticks(),
@@ -684,7 +688,6 @@ impl Thread {
                 limits: Default::default(),
                 name: name.into(),
                 files,
-                fd_dir: Weak::new(),
                 wait_status: 0,
                 stopped: false,
                 frozen: false,
@@ -1045,10 +1048,10 @@ pub fn init_process(first_proc: &str, args: &str) {
                 "",
                 first_proc,
                 true,
-                |_| Ok(()),
-                |_| Ok(()),
+                &|_| Ok(()),
+                &|_| Ok(()),
             )
-            .map(|result| result.0)
+            .map(|place| place.node)
             .unwrap_or_else(|err| panic!("cannot open first process {first_proc}: {err:?}"))
     };
     let mut argv = vec![first_proc.into()];

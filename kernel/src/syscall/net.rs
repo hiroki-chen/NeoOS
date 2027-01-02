@@ -111,8 +111,10 @@ fn unix_target(thread: &Thread, local: &UnixSocket, ptr: u64, len: u64) -> KResu
         ));
     }
     let process = thread.parent.lock();
-    let (_, _, meta) =
-        process.resolve_with_metadata(crate::fs::AT_FDCWD as _, unix_path(&addr)?, true)?;
+    let path = unix_path(&addr)?;
+    let meta = process
+        .resolve_at(crate::fs::AT_FDCWD as _, path, true, &process.creds)?
+        .metadata()?;
     if meta.type_ != crate::vfs::FileType::Socket {
         return Err(Errno::ECONNREFUSED);
     }

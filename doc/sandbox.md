@@ -60,6 +60,7 @@ It did not exercise online sign-in or a remote model.
 | User namespaces | One UID and one GID map for the creator, with `setgroups` control. The kernel retains the underlying IDs for access checks. |
 | Procfs | [Process metadata](procfs.md), ID maps, namespace links, file descriptors, mount information and capability and seccomp status. |
 | Mounts | [Mounts](#mounts) in the boot namespace and in private ones, bind and recursive bind, remount, `pivot_root` and `umount2`. Mount tracking uses canonical paths. There is no propagation between namespaces. |
+| Files without a name | `memfd_create` with all seals, `execveat` with `AT_EMPTY_PATH`, and [links in `/proc/PID/fd`](procfs.md) that open deleted files again. Huge pages and `O_TMPFILE` are unsupported. |
 | Supervision | `signalfd`, `eventfd`, poll and epoll, parent death signals, child subreapers and `wait4`. |
 | PID and UTS | A PID namespace created by `clone` has its own PID 1. Nested PID namespaces and `unshare(CLONE_NEWPID)` are unsupported. Hostnames are scoped to the UTS namespace. |
 | Network and IPC | A new network namespace has a private loopback stack and abstract Unix socket names. IPC namespaces track identity only. System V IPC and POSIX message queues are unavailable. |

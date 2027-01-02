@@ -1,7 +1,7 @@
 //! Exercise the same walker and inode locks as the kernel.
 use crate::{
     error::{Errno, KResult},
-    mount::{self, MountNamespace, New, Tree, RDONLY},
+    mount::{self, MountNamespace, New, Place, Tree, NOEXEC, RDONLY},
     tmpfs,
     vfs::*,
 };
@@ -57,15 +57,18 @@ fn attach(ns: &MountNamespace, path: &str, node: &Arc<dyn Inode>, flags: u64) ->
 }
 
 fn walk(tree: &Tree, path: &str) -> KResult<(Arc<dyn Inode>, String)> {
+    place(tree, path).map(|place| (place.node, place.path))
+}
+
+fn place(tree: &Tree, path: &str) -> KResult<Place> {
     tree.walk(
         tree.point("/").unwrap(),
         "",
         path,
         true,
-        |_| Ok(()),
-        |_| Ok(()),
+        &|_| Ok(()),
+        &|_| Ok(()),
     )
-    .map(|(node, name, _)| (node, name))
 }
 
 #[test]
@@ -136,8 +139,8 @@ fn boot_mounts_are_private_to_the_boot_namespace() {
     // Names below an open directory cross mounts, and so does "..".
     let tree = boot.tree.read();
     let from = |node: &Arc<dyn Inode>, base: &str, path: &str| {
-        tree.walk(node.clone(), base, path, true, |_| Ok(()), |_| Ok(()))
-            .map(|(node, name, _)| (node, name))
+        tree.walk(node.clone(), base, path, true, &|_| Ok(()), &|_| Ok(()))
+            .map(|place| (place.node, place.path))
     };
     let (node, name) = from(&base, "/", "mnt/sub").unwrap();
     assert!(Arc::ptr_eq(&node, &tree.point("/mnt/sub").unwrap()));
@@ -183,7 +186,8 @@ fn recursive_binds_work_in_the_boot_namespace() {
     let base = boot.tree.read().point("/").unwrap();
     mkdir(&*base, "copy");
     let dev = boot.tree.read().point("/dev").unwrap();
-    boot.change(|tree| tree.bind("/copy".into(), &base, "/dev", dev.clone(), true))
+    let source = place(&boot.tree.read(), "/dev").unwrap();
+    boot.change(|tree| tree.bind("/copy".into(), &base, &source, true))
         .unwrap();
     let tree = boot.tree.read();
     let (pts, _) = walk(&tree, "/copy/pts").unwrap();
@@ -208,8 +212,8 @@ fn remounts_keep_the_flags_of_a_more_privileged_namespace() {
     let root = user.tree.read().owned("/mnt", 9);
     assert_eq!(root.err(), Some(Errno::EPERM));
     // A bind of the mount is as restricted as the original.
-    let (node, _) = walk(&user.tree.read(), "/mnt").unwrap();
-    user.change(|tree| tree.bind("/mnt".into(), &base, "/mnt", node, false))
+    let source = place(&user.tree.read(), "/mnt").unwrap();
+    user.change(|tree| tree.bind("/mnt".into(), &base, &source, false))
         .unwrap();
     assert_eq!(remount(&user, 0), Err(Errno::EPERM));
     remount(&boot, 0).unwrap();
@@ -245,10 +249,11 @@ impl Inode for ObjectLink {
         })
     }
     fn read_link(&self) -> KResult<Link<'_>> {
-        Ok(Link::Object {
-            name: "mnt:[3]".into(),
+        Ok(Link::Object(Opened {
             node: self.0.clone(),
-        })
+            path: "mnt:[3]".into(),
+            mount: None,
+        }))
     }
 }
 
@@ -256,7 +261,9 @@ impl Inode for ObjectLink {
 fn object_link_checks_access_before_follow_and_supports_nofollow() {
     let boot = boot();
     let private = MountNamespace::new(3, 1, &boot);
-    let target = root();
+    let target = root()
+        .create("namespace", Create::root(FileType::File, 0o444))
+        .unwrap();
     let object: Arc<dyn Inode> = Arc::new(ObjectLink(target.clone()));
     attach(&private, "/absolute", &object, 0).unwrap();
     let tree = private.tree.read();
@@ -266,16 +273,124 @@ fn object_link_checks_access_before_follow_and_supports_nofollow() {
             "",
             "/absolute",
             follow,
-            |_| Ok(()),
-            |_| Err(Errno::EACCES),
+            &|_| Ok(()),
+            &|_| Err(Errno::EACCES),
         )
     };
     assert_eq!(resolve(true).err(), Some(Errno::EACCES));
-    let link = resolve(false).unwrap().0;
+    let link = resolve(false).unwrap().node;
     assert!(Arc::ptr_eq(&link, &object));
     assert_eq!(link.read_link().unwrap().text(), "mnt:[3]");
     assert!(Arc::ptr_eq(&walk(&tree, "/absolute").unwrap().0, &target));
-    assert_eq!(walk(&tree, "/absolute").unwrap().1, "/absolute");
+    // The mount at the link has nothing to do with the object.
+    let found = place(&tree, "/absolute").unwrap();
+    assert_eq!((&*found.path, found.mount), ("mnt:[3]", None));
+}
+
+/// A link like those in /proc/PID/fd.
+fn link_to(dir: &MountNamespace, opened: Opened) {
+    struct Descriptor(Opened);
+    impl Inode for Descriptor {
+        fn metadata(&self) -> KResult<Metadata> {
+            Ok(Metadata {
+                type_: FileType::SymLink,
+                ..self.0.node.metadata()?
+            })
+        }
+        fn read_link(&self) -> KResult<Link<'_>> {
+            Ok(Link::Object(self.0.clone()))
+        }
+    }
+    let node: Arc<dyn Inode> = Arc::new(Descriptor(opened));
+    attach(dir, "/absolute", &node, 0).unwrap();
+}
+
+#[test]
+fn links_lead_to_deleted_files_and_their_mount() {
+    let boot = boot();
+    let base = boot.tree.read().point("/").unwrap();
+    mkdir(&*base, "mnt");
+    let volume = root();
+    let file = volume
+        .create("file", Create::root(FileType::File, 0o644))
+        .unwrap();
+    attach(&boot, "/mnt", &volume, NOEXEC).unwrap();
+    let opened = Opened::from(place(&boot.tree.read(), "/mnt/file").unwrap());
+    assert!(opened.flag(NOEXEC) && !opened.flag(RDONLY));
+    link_to(&boot, opened.clone());
+    let text = |name| {
+        let tree = boot.tree.read();
+        let link = tree.point(name).unwrap();
+        let text = link.read_link().unwrap().text().into_owned();
+        text
+    };
+    assert_eq!(text("/absolute"), "/mnt/file");
+    volume.unlink("file").unwrap();
+    assert_eq!(text("/absolute"), "/mnt/file (deleted)");
+    // Another file with the same name is not the one that was opened.
+    volume
+        .create("file", Create::root(FileType::File, 0o644))
+        .unwrap();
+    let found = place(&boot.tree.read(), "/absolute").unwrap();
+    assert_eq!(found.node.identity(), file.identity());
+    assert_eq!((&*found.path, found.mount), ("/mnt/file", opened.mount));
+    let below = place(&boot.tree.read(), "/absolute/x");
+    assert_eq!(below.err(), Some(Errno::ENOTDIR));
+
+    // The present flags of the mount count, also in another namespace.
+    let user = MountNamespace::new(3, 9, &boot);
+    user.change(|tree| tree.remount("/mnt", RDONLY | NOEXEC))
+        .unwrap();
+    let found = place(&user.tree.read(), "/absolute").unwrap();
+    assert_eq!(mount::writable(&*found.node), Err(Errno::EROFS));
+    let found = place(&boot.tree.read(), "/absolute").unwrap();
+    assert_eq!(mount::writable(&*found.node), Ok(()));
+    // Without the mount its last flags stay.
+    boot.change(|tree| tree.detach("/mnt", true)).unwrap();
+    let found = place(&boot.tree.read(), "/absolute").unwrap();
+    assert_eq!(found.mount, opened.mount);
+    assert_eq!(found.node.identity(), file.identity());
+    let source = place(&boot.tree.read(), "/absolute").unwrap();
+    assert_eq!(
+        boot.change(|tree| tree.bind("/mnt".into(), &base, &source, false)),
+        Err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn links_to_directories_respect_the_mounts_of_a_private_tree() {
+    let boot = boot();
+    let base = boot.tree.read().point("/").unwrap();
+    let dir = mkdir(&*base, "dir");
+    mkdir(&*dir, "sub");
+    let opened = Opened::from(place(&boot.tree.read(), "/dir").unwrap());
+    link_to(&boot, opened.clone());
+    let private = MountNamespace::new(3, 1, &boot);
+    let cover = root();
+    attach(&private, "/dir/sub", &cover, RDONLY).unwrap();
+    // Below the directory there is what the caller has mounted there.
+    for (ns, expected) in [(&private, &cover), (&boot, &dir.find("sub").unwrap())] {
+        let (node, name) = walk(&ns.tree.read(), "/absolute/sub").unwrap();
+        assert_eq!((node.identity(), &*name), (expected.identity(), "/dir/sub"));
+        let (node, name) = walk(&ns.tree.read(), "/absolute/sub/..").unwrap();
+        assert_eq!((node.identity(), &*name), (dir.identity(), "/dir"));
+    }
+    // A bind over the directory hides it in the private tree.
+    attach(&private, "/dir", &root(), 0).unwrap();
+    assert_eq!(
+        walk(&private.tree.read(), "/absolute").err(),
+        Some(Errno::ENOENT)
+    );
+    assert!(walk(&boot.tree.read(), "/absolute").is_ok());
+    // A link that leads back to itself has an end.
+    base.rename("dir", &base, "moved").unwrap();
+    base.create("dir", Create::symlink("/absolute", 0, 0))
+        .unwrap();
+    let late = MountNamespace::new(4, 1, &boot);
+    assert_eq!(
+        walk(&late.tree.read(), "/absolute").err(),
+        Some(Errno::ELOOP)
+    );
 }
 
 #[test]

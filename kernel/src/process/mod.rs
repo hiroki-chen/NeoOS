@@ -1,9 +1,9 @@
 use core::{future::Future, task::Poll};
 
-use crate::vfs::{Inode, Metadata};
+use crate::vfs::{Inode, Metadata, Opened};
 use crate::{
     error::{Errno, KResult},
-    fs::{file::FileObject, proc::PROC_FS, AT_FDCWD, ROOT_INODE},
+    fs::{file::FileObject, mount::Place, proc::PROC_FS, AT_FDCWD, ROOT_INODE},
     process::event::Event,
     signal::{send_signal, SigAction, SigInfo, Signal, SignalActionFlags},
     sync::mutex::SpinLockNoInterrupt as Mutex,
@@ -95,7 +95,8 @@ pub struct Process {
     /// struct mm_struct *mm; shared with threads.
     pub vm: thread::AddressSpace,
     /// Current executable path.
-    pub exec_path: String,
+    /// The program, until exit. /proc/PID/exe leads to it.
+    pub(crate) exe: Option<Arc<Opened>>,
     /// NUL-separated arguments from the last successful exec, shared across fork.
     pub cmdline: Arc<str>,
     /// Original ELF auxiliary vector through AT_NULL, shared across fork.
@@ -111,7 +112,6 @@ pub struct Process {
     pub name: String,
     /// Opened files.
     pub(crate) files: Arc<fd::FdTable>,
-    pub(crate) fd_dir: Weak<crate::fs::proc::ProcInode>,
     /// Linux wait4 status (exit code in bits 8..15 or terminating signal in bits 0..6).
     pub wait_status: i32,
     pub stopped: bool,
@@ -186,9 +186,6 @@ impl Process {
     pub(crate) fn install_fd(&mut self, fd: u64, mut file: FileObject) {
         if let FileObject::Socket(socket) = &mut file {
             socket.set_fd(fd);
-        }
-        if let Some(dir) = self.fd_dir.upgrade() {
-            dir.set_fd(fd, &file);
         }
         if let Some(old) = self.files.install(fd, file) {
             self.close_description(old);
@@ -295,7 +292,20 @@ impl Process {
         follow_symlink: bool,
     ) -> KResult<Arc<dyn Inode>> {
         self.resolve_at(dirfd, path, follow_symlink, &self.creds)
-            .map(|(inode, _)| inode)
+            .map(|place| place.node)
+    }
+
+    /// Look up the interpreter of a program that is about to start.
+    pub(crate) fn interpreter(
+        &self,
+        path: &str,
+        creds: &credentials::Credentials,
+    ) -> KResult<Opened> {
+        let program = Opened::from(self.resolve_at(AT_FDCWD as _, path, true, creds)?);
+        if program.flag(crate::fs::mount::NOEXEC) {
+            return Err(Errno::EACCES);
+        }
+        Ok(program)
     }
 
     pub fn resolve_at(
@@ -304,99 +314,35 @@ impl Process {
         path: &str,
         follow: bool,
         creds: &credentials::Credentials,
-    ) -> KResult<(Arc<dyn Inode>, String)> {
-        self.lookup_at(dirfd, path, follow, creds)
-            .map(|(node, path, _)| (node, path))
-    }
-
-    /// Look up a program or interpreter that is about to start.
-    pub(crate) fn resolve_program(
-        &self,
-        path: &str,
-        creds: &credentials::Credentials,
-    ) -> KResult<(Arc<dyn Inode>, String)> {
-        let (inode, path) = self.resolve_at(AT_FDCWD as _, path, true, creds)?;
-        if creds.mounts().tree.read().flags(&path) & crate::fs::mount::NOEXEC != 0 {
-            return Err(Errno::EACCES);
-        }
-        Ok((inode, path))
-    }
-
-    /// Reuse metadata obtained during this walk only. A subsequent syscall
-    /// must observe changes to permissions, directory entries and file size.
-    pub(crate) fn resolve_with_metadata(
-        &self,
-        dirfd: u64,
-        path: &str,
-        follow: bool,
-    ) -> KResult<(Arc<dyn Inode>, String, Metadata)> {
-        let (node, path, meta) = self.lookup_at(dirfd, path, follow, &self.creds)?;
-        let meta = match meta {
-            Some(meta) => meta,
-            None => node.metadata()?,
-        };
-        Ok((node, path, meta))
-    }
-
-    fn lookup_at(
-        &self,
-        dirfd: u64,
-        path: &str,
-        follow: bool,
-        creds: &credentials::Credentials,
-    ) -> KResult<(Arc<dyn Inode>, String, Option<Metadata>)> {
+    ) -> KResult<Place> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
-        let root = || ROOT_INODE.clone();
+        let search = |meta: &Metadata| creds.check(meta, credentials::EXEC);
+        let check = |link: &dyn Inode| crate::fs::proc::check_access(link, creds);
+        let tree = creds.mounts().tree.read();
+        let from_root =
+            |path: &str| tree.walk(ROOT_INODE.clone(), "", path, follow, &search, &check);
         if path.starts_with('/') {
-            return walk(root(), "", path, follow, creds);
+            return from_root(path);
         }
         if dirfd as i32 == AT_FDCWD as i32 {
-            return walk(
-                root(),
-                "",
-                &alloc::format!("{}/{}", self.cwd, path),
-                follow,
-                creds,
-            );
+            return from_root(&alloc::format!("{}/{}", self.cwd, path));
         }
-        match self.files.pin(dirfd)? {
-            FileObject::File(dir) if creds.mount_ns.is_some() => {
-                // Re-enter through the current root. A pre-pivot directory
-                // descriptor must not bypass a bind or read-only remount.
-                let old = dir.metadata()?;
-                let (visible, base, _) = match walk(root(), "", &dir.path, true, creds) {
-                    Err(Errno::ENOENT) => {
-                        // bubblewrap retains its procfs descriptor while
-                        // /proc moves under put_old. Recheck the visible
-                        // path, never walk from a detached inode.
-                        let alias = creds
-                            .mount_ns
-                            .as_ref()
-                            .and_then(|ns| ns.tree.read().visible_root(&old))
-                            .ok_or(Errno::ENOENT)?;
-                        walk(root(), "", &alias, true, creds)?
-                    }
-                    result => result?,
-                };
-                let new = visible.metadata()?;
-                if (old.dev, old.inode) != (new.dev, new.inode) {
-                    return Err(Errno::ENOENT);
-                }
-                walk(root(), "", &alloc::format!("{base}/{path}"), follow, creds)
-            }
-            FileObject::File(dir) => walk(dir.inode(), &dir.path, path, follow, creds),
-            _ => Err(Errno::ENOTDIR),
+        let FileObject::File(dir) = self.files.pin(dirfd)? else {
+            return Err(Errno::ENOTDIR);
+        };
+        if creds.mount_ns.is_some() {
+            // Re-enter through the current root.
+            let base = tree.revisit(&dir.path, &dir.metadata()?, &search, &check)?;
+            return from_root(&alloc::format!("{base}/{path}"));
         }
+        tree.walk(dir.inode(), &dir.path, path, follow, &search, &check)
     }
 
     #[inline]
     pub fn remove_file(&mut self, fd: u64) -> KResult<()> {
         let file = self.files.remove(fd)?;
-        if let Some(dir) = self.fd_dir.upgrade() {
-            dir.remove_fd(fd);
-        }
         self.close_description(file);
         Ok(())
     }
@@ -415,23 +361,6 @@ impl Process {
     pub fn read_inode(&self, path: &str) -> KResult<Arc<dyn Inode>> {
         self.read_inode_at(AT_FDCWD as _, path, true)
     }
-}
-
-fn walk(
-    node: Arc<dyn Inode>,
-    base: &str,
-    path: &str,
-    follow: bool,
-    creds: &credentials::Credentials,
-) -> KResult<(Arc<dyn Inode>, String, Option<Metadata>)> {
-    creds.mounts().tree.read().walk(
-        node,
-        base,
-        path,
-        follow,
-        |meta| creds.check(meta, credentials::EXEC),
-        |link| crate::fs::proc::check_access(link, creds),
-    )
 }
 
 pub const INIT_PID: u64 = 1;
@@ -544,9 +473,6 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
     p.wait_status = status;
     crate::fs::record_lock::exit(p.process_id);
     p.files.clear();
-    if let Some(dir) = p.fd_dir.upgrade() {
-        dir.clear_fds();
-    }
     if p.process_id == p.session.id {
         p.session.disconnect();
     }
@@ -567,6 +493,7 @@ pub fn exit_process(thread: &thread::Thread, status: i32) {
     }
     // Freeze the final sample before wait4 can observe the zombie.
     p.cmdline = Arc::default();
+    p.exe = None;
     PROC_FS.refresh(&p);
     p.cpu.pause();
     p.cgroup.exit(pid, threads, p.cpu.current().cycles());

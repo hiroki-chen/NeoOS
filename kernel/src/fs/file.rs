@@ -1,11 +1,7 @@
 //! Open descriptions shared by dup and fork.
 
-use crate::vfs::{Cursor, Inode, Metadata, PollStatus, Seek};
-use alloc::{
-    boxed::Box,
-    string::{String, ToString},
-    sync::Arc,
-};
+use crate::vfs::{Cursor, Inode, Metadata, Mounted, Opened, PollStatus, Seek};
+use alloc::{boxed::Box, string::ToString, sync::Arc};
 use bitflags::bitflags;
 use spin::RwLock;
 
@@ -20,6 +16,7 @@ use crate::{
     },
     net::Socket,
     process::{
+        credentials::{READ, WRITE},
         poller::Poller,
         thread::{current, Thread},
         Process,
@@ -34,6 +31,7 @@ use super::{
     devfs::tty::{Pty, Tty},
     epoll::{EdgeSource, EpollInstance},
     eventfd::EventFd,
+    mount::NOEXEC,
     pipe,
     signalfd::SignalFd,
 };
@@ -158,9 +156,8 @@ pub struct File {
     /// Immutable open-time name. Pinning the file for a syscall must not
     /// allocate and copy the path on every read or write.
     pub path: Arc<str>,
-    pub mount_id: Option<u64>,
-    /// Whether the mount forbids executing it.
-    pub noexec: bool,
+    /// None for objects that are in no mount, such as pipes.
+    pub mount: Option<Mounted>,
     path_only: bool,
     pub fd_cloexec: bool,
     pub file_option: Arc<RwLock<FileOption>>,
@@ -175,7 +172,7 @@ impl File {
         open_option: FileOpenOption,
         io: OpenFile,
     ) -> Self {
-        Self::opened(
+        Self::with_cursor(
             inode,
             path.into(),
             Cursor::default(),
@@ -185,19 +182,18 @@ impl File {
         )
     }
 
-    pub(crate) fn opened(
+    pub(crate) fn with_cursor(
         inode: Arc<dyn Inode>,
-        path: String,
+        path: Arc<str>,
         cursor: Cursor,
         fd_cloexec: bool,
         open_option: FileOpenOption,
         io: OpenFile,
     ) -> Self {
         Self {
-            mount_id: None,
-            noexec: false,
+            mount: None,
             path_only: !open_option.intersects(FileOpenOption::READ | FileOpenOption::WRITE),
-            path: path.into(),
+            path,
             fd_cloexec,
             file_option: Arc::new(RwLock::new(FileOption {
                 cursor,
@@ -215,6 +211,26 @@ impl File {
             fd_cloexec,
             ..Clone::clone(self)
         }
+    }
+
+    /// What a link to this file leads to.
+    pub fn opened(&self) -> Opened {
+        Opened {
+            node: self.inode.clone(),
+            path: self.path.clone(),
+            mount: self.mount,
+        }
+    }
+
+    /// The access mode, as in the permission bits of a file.
+    pub fn access(&self) -> u16 {
+        let options = self.file_option.read().open_option;
+        let bit = |option, bit| if options.contains(option) { bit } else { 0 };
+        bit(FileOpenOption::READ, READ) | bit(FileOpenOption::WRITE, WRITE)
+    }
+
+    fn noexec(&self) -> bool {
+        self.mount.is_some_and(|mount| mount.flags & NOEXEC != 0)
     }
 
     pub fn path_only(&self) -> bool {
@@ -273,26 +289,30 @@ impl File {
         {
             return Err(Errno::EACCES);
         }
-        if self.noexec && prot.contains(crate::sys::Prot::PROT_EXEC) {
+        if self.noexec() && prot.contains(crate::sys::Prot::PROT_EXEC) {
             return Err(Errno::EPERM);
         }
 
-        let mode = if flags & crate::sys::MAP_SHARED == 0 {
-            FileMapMode::Private
-        } else if options.contains(FileOpenOption::WRITE) {
-            FileMapMode::SharedWritable
+        let writable = options.contains(FileOpenOption::WRITE);
+        let (shared, mode) = if flags & crate::sys::MAP_SHARED == 0 {
+            (None, FileMapMode::Private)
         } else {
-            FileMapMode::SharedReadOnly
+            let shared = SharedFile::open(&self.inode, writable);
+            // A seal can forbid what the descriptor allows.
+            if shared.as_ref().map_or(writable, |shared| shared.writable()) {
+                (shared, FileMapMode::SharedWritable)
+            } else if prot.contains(crate::sys::Prot::PROT_WRITE) {
+                return Err(Errno::EPERM);
+            } else {
+                (shared, FileMapMode::SharedReadOnly)
+            }
         };
         let name = self.path.to_string().into();
         let mut backing = Box::new(FileArenaCallback {
-            shared: match mode {
-                FileMapMode::Private => None,
-                _ => SharedFile::open(&self.inode, mode == FileMapMode::SharedWritable),
-            },
+            shared,
             file: self.inode.clone(),
             mode,
-            noexec: self.noexec,
+            noexec: self.noexec(),
             mem_start: 0,
             file_start: offset,
             file_end: offset.checked_add(length).ok_or(Errno::EOVERFLOW)?,

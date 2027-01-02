@@ -3,11 +3,13 @@
 //! below its attachment, which reappear when that layer is detached.
 use crate::error::{Errno, KResult};
 use crate::sync::RcuLock;
-use crate::vfs::{make_dev, DirEntry, FileSystem, FileType, Inode, Link, Metadata};
+use crate::vfs::{
+    make_dev, DirEntry, FileSystem, FileType, Inode, Link, Metadata, Mounted, Opened,
+};
 use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 pub const RDONLY: u64 = 1;
@@ -17,6 +19,42 @@ pub const NOEXEC: u64 = 8;
 /// The flags that a mount keeps. Their values are the same in statfs.
 pub const ATTRS: u64 = RDONLY | NOSUID | NODEV | NOEXEC;
 const MAX_MOUNTS: usize = 256;
+const MAX_LINKS: usize = 4;
+
+/// Whether the caller may search a directory.
+type Search<'a> = &'a dyn Fn(&Metadata) -> KResult<()>;
+/// Whether the caller may follow a link.
+type CheckLink<'a> = &'a dyn Fn(&dyn Inode) -> KResult<()>;
+
+/// Where a path leads.
+pub struct Place {
+    pub node: Arc<dyn Inode>,
+    /// Absolute and without links. An object that a link in /proc refers to
+    /// has the name that it was opened by.
+    pub path: String,
+    /// None for an object that is in no mount, such as a pipe.
+    pub mount: Option<Mounted>,
+    meta: Option<Metadata>,
+}
+
+impl Place {
+    /// Reuse metadata obtained during this walk only. A subsequent syscall
+    /// must observe changes to permissions, directory entries and file size.
+    pub fn metadata(&self) -> KResult<Metadata> {
+        match &self.meta {
+            Some(meta) => Ok(meta.clone()),
+            None => self.node.metadata(),
+        }
+    }
+
+    pub fn flags(&self) -> u64 {
+        self.mount.map_or(0, |mount| mount.flags)
+    }
+
+    pub fn same_mount(&self, other: Option<Mounted>) -> bool {
+        self.mount.map(|mount| mount.id) == other.map(|mount| mount.id)
+    }
+}
 
 /// A device number for a filesystem without a disk. Those that exist once
 /// have fixed numbers below 32.
@@ -69,8 +107,26 @@ pub struct New<'a> {
 #[derive(Clone)]
 pub struct Tree {
     entries: Vec<Mount>,
-    next_id: u64,
     boot: bool,
+}
+
+impl From<Place> for Opened {
+    fn from(place: Place) -> Self {
+        Self {
+            node: place.node,
+            path: place.path.into(),
+            mount: place.mount,
+        }
+    }
+}
+
+impl Mount {
+    fn place(&self) -> Mounted {
+        Mounted {
+            id: self.id,
+            flags: self.flags,
+        }
+    }
 }
 
 fn under(path: &str, base: &str) -> bool {
@@ -137,7 +193,6 @@ impl Tree {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
-            next_id: 1,
             boot: true,
         }
     }
@@ -173,23 +228,75 @@ impl Tree {
     /// symlink targets. The returned path is absolute when starting at the root.
     pub fn walk(
         &self,
+        node: Arc<dyn Inode>,
+        base: &str,
+        path: &str,
+        follow: bool,
+        search: Search,
+        check_link: CheckLink,
+    ) -> KResult<Place> {
+        let mut links = MAX_LINKS;
+        self.walk_within(node, base, path, follow, search, check_link, &mut links)
+    }
+
+    /// The name of an open directory in a private tree. Its inode alone must
+    /// not lead around a bind or a read-only remount, so find it again.
+    pub fn revisit(
+        &self,
+        name: &str,
+        dir: &Metadata,
+        search: Search,
+        check_link: CheckLink,
+    ) -> KResult<String> {
+        let mut links = MAX_LINKS;
+        self.revisit_within(name, dir, search, check_link, &mut links)
+    }
+
+    fn revisit_within(
+        &self,
+        name: &str,
+        dir: &Metadata,
+        search: Search,
+        check_link: CheckLink,
+        links: &mut usize,
+    ) -> KResult<String> {
+        let root = || self.entries[self.index("/")].node.clone();
+        let place = match self.walk_within(root(), "", name, true, search, check_link, links) {
+            Err(Errno::ENOENT) => {
+                // bubblewrap retains its procfs descriptor while /proc moves
+                // under put_old. Recheck the visible path, never walk from a
+                // detached inode.
+                let alias = self.visible_root(dir).ok_or(Errno::ENOENT)?;
+                self.walk_within(root(), "", &alias, true, search, check_link, links)?
+            }
+            place => place?,
+        };
+        let found = place.metadata()?;
+        if (found.dev, found.inode) != (dir.dev, dir.inode) {
+            return Err(Errno::ENOENT);
+        }
+        Ok(place.path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_within(
+        &self,
         mut node: Arc<dyn Inode>,
         base: &str,
         path: &str,
         follow: bool,
-        search: impl Fn(&Metadata) -> KResult<()>,
-        check_link: impl Fn(&dyn Inode) -> KResult<()>,
-    ) -> KResult<(Arc<dyn Inode>, String, Option<Metadata>)> {
+        search: Search,
+        check_link: CheckLink,
+        links: &mut usize,
+    ) -> KResult<Place> {
         let root = &self.entries[self.index("/")].node;
-        if !self.boot {
-            node = root.clone();
-        } else if let Some(view) = node.downcast_ref::<ReadOnly>() {
-            // The result gets the restrictions of the mount it ends up in.
-            node = view.0.clone();
-        }
+        // The result gets the restrictions of the mount it ends up in.
+        node = match self.boot {
+            true => writable_view(&node),
+            false => root.clone(),
+        };
         let mut ancestors = Vec::new();
         let mut pending = Cow::Borrowed(path);
-        let mut remaining = 4usize;
         let mut canonical = String::with_capacity((base.len() + path.len() + 1).min(4096));
         canonical.push_str(base.trim_end_matches('/'));
         loop {
@@ -201,6 +308,8 @@ impl Tree {
             let mut current_meta: Option<Metadata> = None;
             // The mount of the current name, unless it has to be looked up.
             let mut mount = None;
+            // A link led to this object, which has a mount of its own.
+            let mut object = None;
             while !rest.is_empty() {
                 let meta = match current_meta.take() {
                     Some(meta) => meta,
@@ -243,26 +352,44 @@ impl Tree {
                     .as_ref()
                     .is_some_and(|m| m.type_ == FileType::SymLink)
                 {
-                    remaining = remaining.checked_sub(1).ok_or(Errno::ELOOP)?;
+                    *links = links.checked_sub(1).ok_or(Errno::ELOOP)?;
                     check_link(&*next)?;
-                    let target = match next.read_link()? {
-                        Link::Object { node, .. } => node,
-                        Link::Path(target) => {
-                            if target.is_empty() {
-                                return Err(Errno::ENOENT);
+                    let (text, target) = match next.read_link()? {
+                        Link::Path(path) => (path.into_owned(), None),
+                        Link::Object(Opened { node, path, mount }) => {
+                            let meta = node.metadata()?;
+                            if meta.type_ == FileType::Dir && !self.boot {
+                                let name =
+                                    self.revisit_within(&path, &meta, search, check_link, links)?;
+                                (name, None)
+                            } else {
+                                (String::from(&*path), Some((node, mount, meta)))
                             }
-                            canonical.truncate(prefix);
-                            if target.starts_with('/') {
-                                node = root.clone();
-                                ancestors.clear();
-                                canonical.clear();
-                            }
-                            link = Some(target.into_owned() + suffix);
-                            break;
                         }
                     };
-                    current_meta = Some(target.metadata()?);
+                    let Some((target, found, meta)) = target else {
+                        if text.is_empty() {
+                            return Err(Errno::ENOENT);
+                        }
+                        canonical.truncate(prefix);
+                        if text.starts_with('/') {
+                            node = root.clone();
+                            ancestors.clear();
+                            canonical.clear();
+                        }
+                        link = Some(text + suffix);
+                        break;
+                    };
+                    canonical = text;
+                    mount = None;
                     next = target;
+                    if meta.type_ == FileType::Dir {
+                        canonical.truncate(canonical.trim_end_matches('/').len());
+                        next = writable_view(&next);
+                    } else {
+                        object = Some(found);
+                    }
+                    current_meta = Some(meta);
                 }
                 match name {
                     "." => (),
@@ -294,17 +421,30 @@ impl Tree {
             if canonical.is_empty() {
                 canonical.push('/');
             }
-            let m = mount.unwrap_or_else(|| self.mount(&canonical));
-            if m.flags & RDONLY != 0 {
-                node = Arc::new(ReadOnly(node));
+            let mount = match object {
+                None => Some(mount.unwrap_or_else(|| self.mount(&canonical))),
+                // It may have got other flags since then.
+                Some(found) => found.and_then(|found| self.find(found)),
+            };
+            if let Some(mount) = mount {
+                node = writable_view(&node);
+                if mount.flags & RDONLY != 0 {
+                    node = Arc::new(ReadOnly(node));
+                }
             }
-            return Ok((node, canonical, current_meta));
+            return Ok(Place {
+                node,
+                path: canonical,
+                mount: mount.map(Mount::place).or(object.flatten()),
+                meta: current_meta,
+            });
         }
     }
 
     fn add(&mut self, mut m: Mount) {
-        m.id = self.next_id;
-        self.next_id += 1;
+        // Open files remember the mount, also in another namespace.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        m.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.entries.push(m);
     }
     fn index(&self, path: &str) -> usize {
@@ -320,15 +460,12 @@ impl Tree {
         let m = self.mount(path);
         (m.path == path).then(|| m.node.clone())
     }
-    pub fn mount_id(&self, path: &str) -> u64 {
-        self.mount(path).id
+    fn find(&self, mount: Mounted) -> Option<&Mount> {
+        self.entries.iter().find(|m| m.id == mount.id)
     }
-    pub fn id_and_flags(&self, path: &str) -> (u64, u64) {
-        let m = self.mount(path);
-        (m.id, m.flags)
-    }
-    pub fn flags_of(&self, id: u64) -> Option<u64> {
-        self.entries.iter().find(|m| m.id == id).map(|m| m.flags)
+    /// The present flags of a mount. One that is gone keeps its last ones.
+    pub fn flags_of(&self, mount: Mounted) -> u64 {
+        self.find(mount).map_or(mount.flags, |m| m.flags)
     }
     // A mount root opened before pivot_root can remain visible at a new
     // location. Only return a candidate from the current, uncovered tree.
@@ -349,9 +486,6 @@ impl Tree {
             return Err(Errno::EBUSY);
         }
         Ok(())
-    }
-    pub fn flags(&self, path: &str) -> u64 {
-        self.mount(path).flags
     }
     /// Mounts in the boot tree need the directory that contains `path`.
     fn place(&self, path: &str, parent: &Arc<dyn Inode>) -> KResult<Option<Arc<dyn Inode>>> {
@@ -389,19 +523,46 @@ impl Tree {
         &mut self,
         path: String,
         parent: &Arc<dyn Inode>,
-        src: &str,
-        node: Arc<dyn Inode>,
+        source: &Place,
         recursive: bool,
     ) -> KResult<()> {
         let parent = self.place(&path, parent)?;
-        let i = self.index(src);
-        let base = &self.entries[i];
+        let src = &*source.path;
         let mut copies = Vec::new();
-        let root = relocate(src, &base.path, &base.root);
+        let Some(mount) = source.mount else {
+            // A namespace. It is in no mount before this one.
+            let mount = Mount {
+                id: 0,
+                path,
+                root: src.into(),
+                dev: source.metadata()?.dev,
+                node: source.node.clone(),
+                source: "nsfs".into(),
+                _instance: None,
+                fs: "nsfs".into(),
+                flags: 0,
+                required: 0,
+                owner: 1,
+                locked: false,
+                parent,
+            };
+            if self.entries.len() >= MAX_MOUNTS {
+                return Err(Errno::ENOSPC);
+            }
+            self.add(mount);
+            return Ok(());
+        };
+        let i = self.entries.iter().position(|m| m.id == mount.id);
+        let i = i.ok_or(Errno::EINVAL)?;
+        let base = &self.entries[i];
         copies.push(Mount {
-            node: writable_view(&node),
+            node: writable_view(&source.node),
             path: path.clone(),
-            root,
+            // An open file can have another name by now.
+            root: match under(src, &base.path) {
+                true => relocate(src, &base.path, &base.root),
+                false => src.into(),
+            },
             locked: false,
             parent,
             ..base.clone()

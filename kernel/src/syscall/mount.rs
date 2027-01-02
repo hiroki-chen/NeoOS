@@ -7,8 +7,8 @@ use crate::{
         cgroup,
         devfs::{pts::Devpts, DEV_FS, DEV_PTS},
         initial_mounts,
-        mount::{MountNamespace, New, ATTRS, NODEV, NOEXEC, NOSUID, RDONLY},
-        proc::{PROC_FS, SYS_FS},
+        mount::{MountNamespace, New, Place, ATTRS, NODEV, NOEXEC, NOSUID, RDONLY},
+        proc::{NAMESPACE_ID, PROC_FS, SYS_FS},
         tmpfs::{self, Options},
         AT_FDCWD,
     },
@@ -64,7 +64,7 @@ fn umount(thread: &Thread, ns: &MountNamespace, target: u64, flags: u64) -> KRes
     let target = read_path(thread, target)?;
     let p = thread.parent.lock();
     let follow = flags & UMOUNT_NOFOLLOW == 0;
-    let (_, path) = p.resolve_at(AT_FDCWD as _, &target, follow, &p.creds)?;
+    let path = p.resolve_at(AT_FDCWD as _, &target, follow, &p.creds)?.path;
     ns.change(|tree| tree.detach(&path, flags & MNT_DETACH != 0))
 }
 
@@ -72,13 +72,13 @@ fn pivot_root(thread: &Thread, ns: &MountNamespace, new: u64, old: u64) -> KResu
     let new = read_path(thread, new)?;
     let old = read_path(thread, old)?;
     let mut p = thread.parent.lock();
-    let (_, old, old_meta) = p.resolve_with_metadata(AT_FDCWD as _, &old, true)?;
-    let (_, new, new_meta) = p.resolve_with_metadata(AT_FDCWD as _, &new, true)?;
-    if old_meta.type_ != FileType::Dir || new_meta.type_ != FileType::Dir {
+    let old = find(&p, &old)?;
+    let new = find(&p, &new)?;
+    if old.metadata()?.type_ != FileType::Dir || new.metadata()?.type_ != FileType::Dir {
         return Err(Errno::ENOTDIR);
     }
     let mut cwd = p.cwd.clone();
-    ns.change(|tree| tree.pivot(&new, &old, &mut cwd))?;
+    ns.change(|tree| tree.pivot(&new.path, &old.path, &mut cwd))?;
     p.cwd = cwd;
     PROC_FS.refresh(&p);
     Ok(())
@@ -104,7 +104,7 @@ fn mount(thread: &Thread, ns: &MountNamespace, args: [u64; 6]) -> KResult<()> {
         // With MS_BIND only this mount changes, not the filesystem.
         let data = text(if flags & BIND == 0 { data } else { 0 })?;
         let p = thread.parent.lock();
-        let (_, path) = p.resolve_at(AT_FDCWD as _, &target, true, &p.creds)?;
+        let path = find(&p, &target)?.path;
         if !data.is_empty() {
             let root = ns.tree.read().owned(&path, ns.owner)?;
             configure(&p, &*root, &data)?;
@@ -118,15 +118,20 @@ fn mount(thread: &Thread, ns: &MountNamespace, args: [u64; 6]) -> KResult<()> {
         // As in Linux, other attributes take a second call with MS_REMOUNT.
         let source = read_path(thread, source)?;
         let p = thread.parent.lock();
-        let (node, source, meta) = p.resolve_with_metadata(AT_FDCWD as _, &source, true)?;
+        let source = find(&p, &source)?;
+        let meta = source.metadata()?;
+        // Other objects without a mount, such as pipes, have no place here.
+        if source.mount.is_none() && meta.dev != NAMESPACE_ID {
+            return Err(Errno::EINVAL);
+        }
         let (path, parent) = mount_point(&p, &target, meta.type_ == FileType::Dir)?;
-        return ns.change(|tree| tree.bind(path, &parent, &source, node, flags & REC != 0));
+        return ns.change(|tree| tree.bind(path, &parent, &source, flags & REC != 0));
     }
     if matches!(flags & !REC, PRIVATE | SLAVE) {
         // There are no shared peer groups. A private mount already has
         // neither a master nor any propagation to a parent namespace.
         let p = thread.parent.lock();
-        let (_, path) = p.resolve_at(AT_FDCWD as _, &target, true, &p.creds)?;
+        let path = find(&p, &target)?.path;
         return match ns.tree.read().point(&path) {
             Some(_) => Ok(()),
             None => Err(Errno::EINVAL),
@@ -158,15 +163,24 @@ fn mount(thread: &Thread, ns: &MountNamespace, args: [u64; 6]) -> KResult<()> {
     })
 }
 
+fn find(p: &Process, path: &str) -> KResult<Place> {
+    p.resolve_at(AT_FDCWD as _, path, true, &p.creds)
+}
+
 /// The name of a mount point and the directory that it is in.
 fn mount_point(p: &Process, target: &str, dir: bool) -> KResult<(String, Arc<dyn Inode>)> {
-    let (_, path, meta) = p.resolve_with_metadata(AT_FDCWD as _, target, true)?;
+    let target = find(p, target)?;
+    let meta = target.metadata()?;
     if dir != (meta.type_ == FileType::Dir) {
         return Err(Errno::ENOTDIR);
     }
-    let (parent, _) = split_path(&path)?;
-    let (parent, _) = p.resolve_at(AT_FDCWD as _, parent, true, &p.creds)?;
-    Ok((path, parent))
+    // Mounts go by name. An open file can have lost its own.
+    let named = find(p, &target.path)?.metadata()?;
+    if (named.dev, named.inode) != (meta.dev, meta.inode) {
+        return Err(Errno::ENOENT);
+    }
+    let parent = find(p, split_path(&target.path)?.0)?.node;
+    Ok((target.path, parent))
 }
 
 /// Translate an ID from the mount options.

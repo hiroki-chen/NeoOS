@@ -11,8 +11,11 @@
 use super::Frame;
 use crate::arch::PAGE_SIZE;
 use crate::{
-    error::KResult,
-    fs::{mount, tmpfs},
+    error::{Errno, KResult},
+    fs::{
+        mount,
+        tmpfs::{self, seal},
+    },
     sync::mutex::{SpinLock, SpinLockNoInterrupt as Mutex},
     vfs::Inode,
 };
@@ -32,8 +35,52 @@ pub struct SharedFile {
     // This also keeps the key from being reused.
     inode: Arc<dyn Inode>,
     in_memory: bool,
+    // Set by the first writable mapping, and then it stays.
     writable: AtomicBool,
+    // The writable mappings at present.
+    writers: AtomicUsize,
     pages: Mutex<Pages>,
+}
+
+/// What a shared mapping has instead of frames of its own.
+pub struct Mapping {
+    file: Arc<SharedFile>,
+    writable: bool,
+}
+
+impl Mapping {
+    /// Whether mprotect can make it writable.
+    pub fn writable(&self) -> bool {
+        self.writable
+    }
+}
+
+impl core::ops::Deref for Mapping {
+    type Target = SharedFile;
+
+    fn deref(&self) -> &SharedFile {
+        &self.file
+    }
+}
+
+impl Clone for Mapping {
+    fn clone(&self) -> Self {
+        if self.writable {
+            self.file.writers.fetch_add(1, Ordering::Relaxed);
+        }
+        Self {
+            file: self.file.clone(),
+            writable: self.writable,
+        }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if self.writable {
+            self.file.writers.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -84,7 +131,8 @@ fn clip(index: usize, range: &Range<usize>) -> Range<usize> {
 impl SharedFile {
     /// Find the pages of a file for a new mapping. Other kinds of files
     /// have no identity to share them by, so each mapping has its own.
-    pub(crate) fn open(inode: &Arc<dyn Inode>, writable: bool) -> Option<Arc<Self>> {
+    /// The mapping is not writable if the file is sealed.
+    pub(crate) fn open(inode: &Arc<dyn Inode>, mut writable: bool) -> Option<Mapping> {
         let key = inode.identity()?;
         let shard = shard(key);
         let mut files = shard.files.lock();
@@ -94,20 +142,25 @@ impl SharedFile {
                 inode: inode.clone(),
                 in_memory: memory(&**inode).is_some(),
                 writable: AtomicBool::new(false),
+                writers: AtomicUsize::new(0),
                 pages: Mutex::new(Pages::default()),
             });
             files.insert(key, Arc::downgrade(&file));
             shard.len.store(files.len(), Ordering::SeqCst);
             file
         });
+        // `seal` holds the same lock.
+        let sealed = || memory(&**inode).is_some_and(|node| node.seals().is_ok_and(read_only));
+        writable &= !sealed();
         if writable {
             file.writable.store(true, Ordering::Release);
+            file.writers.fetch_add(1, Ordering::Relaxed);
         }
         drop(files);
         // Either a writer finds this entry after changing the inode, or the
         // first fault reads the new contents.
         fence(Ordering::SeqCst);
-        Some(file)
+        Some(Mapping { file, writable })
     }
 
     /// Pin the frame of a page, reading it from the inode if necessary.
@@ -348,6 +401,34 @@ pub(crate) fn resize(inode: &dyn Inode, size: usize) -> KResult<()> {
         file.clear(end.min(size)..usize::MAX);
     }
     Ok(())
+}
+
+/// The seals of a file in memory. Others have none.
+pub(crate) fn seals(inode: &dyn Inode) -> KResult<u32> {
+    memory(inode).ok_or(Errno::EINVAL)?.seals()
+}
+
+fn read_only(seals: u32) -> bool {
+    seals & (seal::WRITE | seal::FUTURE_WRITE) != 0
+}
+
+/// Writes that began before are complete when this returns.
+pub(crate) fn seal(inode: &dyn Inode, seals: u32) -> KResult<()> {
+    if seals & !seal::ALL != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let node = memory(inode).ok_or(Errno::EINVAL)?;
+    node.seals()?;
+    let key = inode.identity().ok_or(Errno::EINVAL)?;
+    let shard = shard(key);
+    let _io = shard.io.lock();
+    let files = shard.files.lock();
+    let file = files.get(&key).and_then(Weak::upgrade);
+    let mapped = |file: &Arc<SharedFile>| file.writers.load(Ordering::Acquire) != 0;
+    let result = node.seal(seals, file.as_ref().is_some_and(mapped));
+    // The last reference to the file takes the lock.
+    drop(files);
+    result
 }
 
 /// Whether stores through a mapping go straight to the file.

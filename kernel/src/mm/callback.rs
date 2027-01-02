@@ -13,7 +13,7 @@ use crate::{
     sync::mutex::SpinLockNoInterrupt as Mutex,
 };
 
-use super::{shared::SharedFile, ArenaFlags};
+use super::{shared::Mapping, ArenaFlags};
 
 /// Store anonymous metadata inline so splits need no callback allocation.
 /// Keep the larger file metadata out of the VMA tree nodes.
@@ -129,7 +129,7 @@ pub struct FileArenaCallback {
     pub noexec: bool,
     /// The frames of a shared mapping. Without it each page table owns its
     /// frames, as in a private mapping.
-    pub shared: Option<Arc<SharedFile>>,
+    pub shared: Option<Mapping>,
     pub mem_start: u64,
     pub file_start: u64,
     pub file_end: u64,

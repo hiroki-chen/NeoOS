@@ -236,7 +236,7 @@ fn cpu_id() -> usize {
 }
 mod sync {
     pub use crate::rcu::RcuLock;
-    pub use std::sync::OnceLock;
+    pub use std::sync::{LazyLock, OnceLock};
 }
 mod memory {
     pub fn physical_memory_bytes() -> (usize, usize) {

@@ -1,6 +1,6 @@
 //! Inodes are shared by path lookup, open files and file-backed mappings.
 use crate::error::{Errno, KResult};
-use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
 use core::any::Any;
 
 pub trait FileSystem: Send + Sync {
@@ -172,19 +172,48 @@ impl Change<'_> {
     }
 }
 
+/// The mount that an object was found in, with its flags at that time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mounted {
+    pub id: u64,
+    pub flags: u64,
+}
+
+/// An open file or a running program.
+#[derive(Clone)]
+pub struct Opened {
+    pub node: Arc<dyn Inode>,
+    /// The name at that time.
+    pub path: Arc<str>,
+    pub mount: Option<Mounted>,
+}
+
+impl Opened {
+    /// Whether the mount has the given flag. Objects without one have none.
+    pub fn flag(&self, flag: u64) -> bool {
+        self.mount.is_some_and(|mount| mount.flags & flag != 0)
+    }
+}
+
 pub enum Link<'a> {
     Path(Cow<'a, str>),
-    Object {
-        name: Cow<'a, str>,
-        node: Arc<dyn Inode>,
-    },
+    /// The name can be gone by now, or belong to another file.
+    Object(Opened),
 }
 
 impl Link<'_> {
-    pub fn text(&self) -> &str {
+    /// The text for readlink.
+    pub fn text(&self) -> Cow<'_, str> {
         match self {
-            Self::Path(path) => path,
-            Self::Object { name, .. } => name,
+            Self::Path(path) => Cow::Borrowed(path),
+            Self::Object(Opened { node, path, .. }) => {
+                let gone = || node.metadata().is_ok_and(|meta| meta.nlinks == 0);
+                if path.starts_with('/') && gone() {
+                    format!("{path} (deleted)").into()
+                } else {
+                    Cow::Borrowed(path)
+                }
+            }
         }
     }
 }
@@ -379,6 +408,12 @@ pub struct Anonymous(pub Metadata);
 impl Inode for Anonymous {
     fn metadata(&self) -> KResult<Metadata> {
         Ok(self.0.clone())
+    }
+
+    /// A link in /proc leads here, but only the descriptor has the object.
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn open(&self, _: &mut crate::fs::file::OpenContext) -> KResult<crate::fs::file::OpenFile> {
+        Err(Errno::ENXIO)
     }
 }
 

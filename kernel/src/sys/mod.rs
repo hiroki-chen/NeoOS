@@ -520,6 +520,8 @@ pub enum FcntlCommand {
     /// Duplicate
     FDupfdCloexec = 1030,
     FGetpipeSz = 1032,
+    FAddSeals = 1033,
+    FGetSeals = 1034,
     FGetFileRwHint = 1037,
     FSetFileRwHint = 1038,
     #[num_enum(default)]
@@ -553,16 +555,13 @@ pub fn to_stat_mode(metadata: &Metadata) -> u32 {
     (type_ | mode).bits
 }
 
-impl Stat {
-    pub fn socket(inode: usize) -> Self {
-        Self {
-            st_dev: 6,
-            st_ino: inode as u64,
-            st_mode: StatMode::SOCKET.bits() | 0o777,
-            st_nlink: 1,
-            st_blksize: 4096,
-            ..Self::default()
-        }
+/// The attributes of a socket that is open.
+pub fn socket(inode: usize) -> Metadata {
+    Metadata {
+        dev: 6,
+        type_: FileType::Socket,
+        mode: 0o777,
+        ..crate::fs::eventfd::anonymous_metadata(inode)
     }
 }
 

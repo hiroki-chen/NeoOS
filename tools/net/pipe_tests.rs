@@ -184,9 +184,44 @@ fn blocked_writer_sees_broken_pipe_on_reader_close() {
     assert_eq!(write.poll(&mut cx), Poll::Ready(Err(Errno::EPIPE)));
 }
 
+/// The inode of a FIFO on a disk.
+fn fifo(inode: usize) -> Arc<dyn crate::vfs::Inode> {
+    let (reader, _) = PipeEnd::pair();
+    let meta = crate::pipe::Node::new(inode, 0, 0, &reader);
+    let meta = crate::vfs::Inode::metadata(&meta).unwrap();
+    Arc::new(crate::vfs::Anonymous(meta))
+}
+
+#[test]
+fn anonymous_pipes_open_again_without_waiting() {
+    let (reader, writer) = PipeEnd::pair();
+    let node = Arc::new(crate::pipe::Node::new(7, 0, 0, &reader));
+    let open = |read, write| ready(PipeEnd::open_fifo(node.clone(), read, write, false)).unwrap();
+    assert_eq!(ready(writer.write(b"ab", true)), Ok(2));
+    let second = open(true, false);
+    let mut byte = [0];
+    assert_eq!(ready(second.read(&mut byte, true)), Ok(1));
+    assert_eq!(ready(reader.read(&mut byte, true)), Ok(1));
+    assert_eq!(byte, *b"b");
+    // Each open end counts.
+    let more = open(false, true);
+    drop(writer);
+    assert!(!second.readiness().1);
+    drop(more);
+    assert!(second.readiness().1);
+    assert_eq!(ready(second.read(&mut byte, true)), Ok(0));
+    let last = open(false, true);
+    drop((reader, second));
+    assert_eq!(ready(last.write(b"x", true)), Err(Errno::EPIPE));
+    // Without any end there is nothing to wait for, as in Linux.
+    drop(last);
+    let reader = open(true, false);
+    assert!(reader.readiness().1);
+}
+
 #[test]
 fn fifo_multiple_opens_eof_reconnect_and_last_close() {
-    let node = Arc::new(crate::pipe::Node::new(101, 0, 0));
+    let node = fifo(101);
     let open = |read, write| ready(PipeEnd::open_fifo(node.clone(), read, write, true));
     assert!(matches!(open(false, true), Err(Errno::ENXIO)));
     let reader = open(true, false).unwrap();
@@ -217,7 +252,7 @@ fn fifo_multiple_opens_eof_reconnect_and_last_close() {
 
 #[test]
 fn fifo_blocking_open_observes_short_lived_peer_and_cancellation() {
-    let node = Arc::new(crate::pipe::Node::new(102, 0, 0));
+    let node = fifo(102);
     let count = Arc::new(Counter::default());
     let waker = Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);

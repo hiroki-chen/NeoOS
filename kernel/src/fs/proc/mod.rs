@@ -2,7 +2,9 @@
 
 use core::sync::atomic::Ordering;
 
-use crate::vfs::{DirEntry, FileSystem, FileType, FsInfo, Inode, Link, Metadata, Timestamp};
+use crate::vfs::{
+    Anonymous, DirEntry, FileSystem, FileType, FsInfo, Inode, Link, Metadata, Opened, Timestamp,
+};
 use alloc::{
     collections::BTreeMap,
     format,
@@ -17,6 +19,7 @@ use crate::{
     fs::file::{Control, FileObject, OpenContext, OpenFile},
     process::{
         credentials::Credentials,
+        fd::FdTable,
         namespace::{MapFile, UserNamespace},
         thread::current,
         Process, KERNEL_PROCESS_LIST,
@@ -199,19 +202,13 @@ impl ProcFileSystem {
             INODE_COUNT.fetch_add(1, Ordering::Relaxed),
             Some(Arc::new(Task::new(process.clone()))),
         );
+        let files = process.upgrade().map(|p| Arc::downgrade(&p.lock().files));
         let fds = ProcInode::with_id(
             Some(&dir),
-            Content::Descriptors,
+            Content::Descriptors(files.unwrap_or_default()),
             INODE_COUNT.fetch_add(1, Ordering::Relaxed),
             dir.task.clone(),
         );
-        if let Some(p) = process.upgrade() {
-            let mut p = p.lock();
-            p.fd_dir = Arc::downgrade(&fds);
-            for (&fd, file) in p.files.read().iter() {
-                fds.set_fd(fd, file);
-            }
-        }
         dir.children.write().insert("fd".into(), Entry::Node(fds));
         let namespaces = ProcInode::with_id(
             Some(&dir),
@@ -295,21 +292,22 @@ enum Entry {
     Node(Arc<dyn Inode>),
     Generated { id: u64, render: Render },
     SelfLink(u64),
-    Descriptor { id: u64, path: String },
     Task { id: u64, kind: TaskFile },
 }
 
 enum Content {
     Directory,
     NetDevices,
-    Descriptors,
+    // Lookups hold the process lock of the caller. Files open and close all
+    // the time, so nothing else keeps track of them.
+    Descriptors(Weak<FdTable>),
+    Descriptor(Weak<FdTable>, u64),
     File(String),
     IdMap(MapFile, Option<Arc<UserNamespace>>, String),
     Link(String),
-    /// A link to an object rather than a path.
     Namespace(String, u64),
     Exe {
-        path: String,
+        file: Option<Arc<Opened>>,
         reader: Option<(u32, u32)>,
     },
     Cmdline {
@@ -326,7 +324,10 @@ enum Content {
 
 impl Content {
     fn is_dir(&self) -> bool {
-        matches!(self, Self::Directory | Self::NetDevices | Self::Descriptors)
+        matches!(
+            self,
+            Self::Directory | Self::NetDevices | Self::Descriptors(_)
+        )
     }
 }
 
@@ -346,7 +347,8 @@ pub(crate) fn check_access(inode: &dyn Inode, creds: &Credentials) -> KResult<()
                 }
                 Content::Link(_)
                 | Content::Namespace(..)
-                | Content::Descriptors
+                | Content::Descriptors(_)
+                | Content::Descriptor(..)
                 | Content::Task(TaskFile::Maps, _) => false,
                 _ => true,
             };
@@ -412,33 +414,9 @@ impl ProcInode {
         child
     }
 
-    // Directory lookup already holds the caller's process lock. Maintain
-    // links as descriptors change, without keeping open files alive.
-    pub(crate) fn set_fd(self: &Arc<Self>, fd: u64, file: &FileObject) {
-        let id = INODE_COUNT.fetch_add(1, Ordering::Relaxed);
-        let path = match file {
-            FileObject::File(f) => String::from(f.path.as_ref()),
-            FileObject::Socket(socket) => {
-                let ino = socket
-                    .as_any_ref()
-                    .downcast_ref::<crate::net::unix::UnixSocket>()
-                    .map_or(id as usize, |s| s.inode());
-                format!("socket:[{ino}]")
-            }
-            FileObject::Epoll(_) => "anon_inode:[eventpoll]".into(),
-        };
-        // Most links are never looked up. Build a ProcInode only on find().
-        self.children
-            .write()
-            .insert(format!("{fd}"), Entry::Descriptor { id, path });
-    }
-
-    pub(crate) fn remove_fd(&self, fd: u64) {
-        self.children.write().remove(&format!("{fd}"));
-    }
-
-    pub(crate) fn clear_fds(&self) {
-        self.children.write().clear();
+    /// The inode number of the link for a descriptor.
+    fn descriptor_id(&self, fd: u64) -> u64 {
+        self.id << 32 | fd
     }
 
     fn generated_file(&self, name: &str, render: impl Fn() -> String + Send + Sync + 'static) {
@@ -447,6 +425,38 @@ impl ProcInode {
         self.children
             .write()
             .insert(name.into(), Entry::Generated { id, render });
+    }
+}
+
+/// The number of a descriptor, in the only spelling that names it.
+fn descriptor(name: &str) -> KResult<u64> {
+    let digits = name.bytes().all(|b| b.is_ascii_digit());
+    let fd = name.parse().ok();
+    fd.filter(|_| digits && (name == "0" || !name.starts_with('0')))
+        .ok_or(Errno::ENOENT)
+}
+
+/// What the link for a descriptor leads to. Objects without an inode of their
+/// own get the given number.
+fn opened(file: &FileObject, id: usize) -> Opened {
+    let (meta, path) = match file {
+        FileObject::File(file) => return file.opened(),
+        FileObject::Socket(socket) => {
+            let socket = socket.as_any_ref();
+            let inode = socket
+                .downcast_ref::<crate::net::unix::UnixSocket>()
+                .map_or(id, |socket| socket.inode());
+            (crate::sys::socket(inode), format!("socket:[{inode}]"))
+        }
+        FileObject::Epoll(_) => (
+            super::eventfd::anonymous_metadata(id),
+            "anon_inode:[eventpoll]".into(),
+        ),
+    };
+    Opened {
+        node: Arc::new(Anonymous(meta)),
+        path: path.into(),
+        mount: None,
     }
 }
 
@@ -505,13 +515,22 @@ impl Control for IdMap {
 impl Inode for ProcInode {
     fn read_link(&self) -> KResult<Link<'_>> {
         match &self.contents {
-            Content::Namespace(name, id) => Ok(Link::Object {
-                name: name.as_str().into(),
+            Content::Namespace(name, id) => Ok(Link::Object(Opened {
                 node: Arc::new(NamespaceFile(*id)),
-            }),
-            Content::Link(text) | Content::Exe { path: text, .. } => {
-                Ok(Link::Path(text.as_str().into()))
+                path: name.as_str().into(),
+                mount: None,
+            })),
+            Content::Descriptor(files, fd) => {
+                let files = files.upgrade().ok_or(Errno::ENOENT)?;
+                let files = files.read();
+                let file = files.get(fd).ok_or(Errno::ENOENT)?;
+                Ok(Link::Object(opened(file, self.id as usize)))
             }
+            Content::Exe { file, .. } => {
+                let file = file.as_deref().ok_or(Errno::ENOENT)?;
+                Ok(Link::Object(file.clone()))
+            }
+            Content::Link(text) => Ok(Link::Path(text.as_str().into())),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -553,14 +572,14 @@ impl Inode for ProcInode {
 
     fn read(&self, offset: usize, buf: &mut [u8], _direct: bool) -> KResult<usize> {
         let data: &[u8] = match &self.contents {
-            Content::Directory | Content::NetDevices | Content::Descriptors => {
+            Content::Directory | Content::NetDevices | Content::Descriptors(_) => {
                 return Err(Errno::EISDIR)
             }
-            Content::File(text)
-            | Content::IdMap(_, _, text)
-            | Content::Namespace(text, _)
-            | Content::Link(text)
-            | Content::Exe { path: text, .. } => text.as_bytes(),
+            Content::Namespace(..)
+            | Content::Descriptor(..)
+            | Content::Link(_)
+            | Content::Exe { .. } => return Err(Errno::EINVAL),
+            Content::File(text) | Content::IdMap(_, _, text) => text.as_bytes(),
             Content::Cmdline { args, .. } => args.as_bytes(),
             Content::Auxv { bytes, .. } => bytes,
             Content::Task(_, data) | Content::Generated(_, data) => {
@@ -577,6 +596,15 @@ impl Inode for ProcInode {
     fn list(&self) -> KResult<Vec<DirEntry>> {
         if !self.contents.is_dir() {
             return Err(Errno::ENOTDIR);
+        }
+        if let Content::Descriptors(files) = &self.contents {
+            let files = files.upgrade().ok_or(Errno::ENOENT)?;
+            let entry = |fd: &u64| DirEntry {
+                inode: self.descriptor_id(*fd) as usize,
+                kind: FileType::SymLink,
+                name: format!("{fd}"),
+            };
+            return Ok(files.read().keys().map(entry).collect());
         }
         let view = self.pid_view();
         let private = matches!(self.contents, Content::NetDevices) && net::isolated();
@@ -602,9 +630,7 @@ impl Inode for ProcInode {
                         let meta = node.metadata()?;
                         (meta.inode, meta.type_)
                     }
-                    Entry::Descriptor { id, .. } | Entry::SelfLink(id) => {
-                        (*id as usize, FileType::SymLink)
-                    }
+                    Entry::SelfLink(id) => (*id as usize, FileType::SymLink),
                     Entry::Generated { id, .. } => (*id as usize, FileType::File),
                     Entry::Task { id, kind } => {
                         let ty = match kind {
@@ -616,7 +642,8 @@ impl Inode for ProcInode {
                             | TaskFile::PidNs
                             | TaskFile::IpcNs
                             | TaskFile::MountNs
-                            | TaskFile::UtsNs => FileType::SymLink,
+                            | TaskFile::UtsNs
+                            | TaskFile::CgroupNs => FileType::SymLink,
                             _ => FileType::File,
                         };
                         (*id as usize, ty)
@@ -643,6 +670,20 @@ impl Inode for ProcInode {
             ".." => self.parent_ptr.upgrade().ok_or(Errno::ENOENT)?,
             "." => self.self_ptr.upgrade().ok_or(Errno::ENOENT)?,
             name => {
+                let parent = self.self_ptr.upgrade().ok_or(Errno::ENOENT)?;
+                if let Content::Descriptors(files) = &self.contents {
+                    let fd = descriptor(name)?;
+                    let table = files.upgrade().ok_or(Errno::ENOENT)?;
+                    if !table.read().contains_key(&fd) {
+                        return Err(Errno::ENOENT);
+                    }
+                    return Ok(Self::with_id(
+                        Some(&parent),
+                        Content::Descriptor(files.clone(), fd),
+                        self.descriptor_id(fd),
+                        self.task.clone(),
+                    ));
+                }
                 if matches!(self.contents, Content::NetDevices) && name != "lo" && net::isolated() {
                     return Err(Errno::ENOENT);
                 }
@@ -661,7 +702,6 @@ impl Inode for ProcInode {
                     .ok_or(Errno::ENOENT)?;
                 let (id, content) = match entry {
                     Entry::Node(node) => return Ok(node),
-                    Entry::Descriptor { id, path } => (id, Content::Link(path)),
                     Entry::Generated { id, render } => (id, Content::Generated(render, None)),
                     Entry::SelfLink(id) => {
                         let thread = current().map_err(|_| Errno::ENOENT)?;
@@ -677,7 +717,6 @@ impl Inode for ProcInode {
                         (id, task.content(kind))
                     }
                 };
-                let parent = self.self_ptr.upgrade().ok_or(Errno::ENOENT)?;
                 Self::with_id(Some(&parent), content, id, self.task.clone())
             }
         })
@@ -685,14 +724,23 @@ impl Inode for ProcInode {
 
     fn metadata(&self) -> KResult<Metadata> {
         let (type_, mode, nlinks, size) = match &self.contents {
-            Content::Descriptors => (FileType::Dir, 0o500, 2, self.children.read().len()),
+            Content::Descriptors(files) => {
+                let open = files.upgrade().map_or(0, |files| files.read().len());
+                (FileType::Dir, 0o500, 2, open)
+            }
+            Content::Descriptor(files, fd) => {
+                let files = files.upgrade().ok_or(Errno::ENOENT)?;
+                let mode = match files.read().get(fd).ok_or(Errno::ENOENT)? {
+                    FileObject::File(file) => file.access() << 6,
+                    _ => 0o600,
+                };
+                (FileType::SymLink, 0o100 | mode, 1, 64)
+            }
             Content::Directory | Content::NetDevices => {
                 (FileType::Dir, 0o555, 2, self.children.read().len())
             }
-            Content::Link(text) | Content::Exe { path: text, .. } => {
-                (FileType::SymLink, 0o777, 1, text.len())
-            }
-            Content::Namespace(..) => (FileType::SymLink, 0o777, 1, 0),
+            Content::Link(text) => (FileType::SymLink, 0o777, 1, text.len()),
+            Content::Namespace(..) | Content::Exe { .. } => (FileType::SymLink, 0o777, 1, 0),
             Content::File(text) => (FileType::File, 0o444, 1, text.len()),
             Content::IdMap(..) => (FileType::File, 0o644, 1, 0),
             Content::Auxv { .. } | Content::Task(TaskFile::Io, _) => (FileType::File, 0o400, 1, 0),

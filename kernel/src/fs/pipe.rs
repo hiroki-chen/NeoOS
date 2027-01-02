@@ -106,19 +106,21 @@ impl PipeEnd {
         nonblocking: bool,
     ) -> KResult<Arc<Self>> {
         let meta = node.metadata()?;
-        let state = {
-            let mut table = FIFOS.lock();
-            table.retain(|_, state| state.strong_count() != 0);
-            let slot = table.entry((meta.dev, meta.inode)).or_default();
-            slot.upgrade().unwrap_or_else(|| {
-                let state = Arc::new(Mutex::new(State::default()));
-                *slot = Arc::downgrade(&state);
-                state
-            })
+        // A link in /proc can lead to an anonymous pipe. Those do not wait
+        // for a peer.
+        let pipe = node.downcast_ref::<Node>();
+        let state = match pipe {
+            Some(pipe) => State::shared(&mut pipe.state.lock()),
+            None => {
+                let mut table = FIFOS.lock();
+                table.retain(|_, state| state.strong_count() != 0);
+                State::shared(table.entry((meta.dev, meta.inode)).or_default())
+            }
         };
+        let named = pipe.is_none();
         let (wait, initial_writers, wake_readers, wake_writers, polled) = {
             let mut s = state.lock();
-            if nonblocking && writer && !reader && s.read_ends == 0 {
+            if named && nonblocking && writer && !reader && s.read_ends == 0 {
                 return Err(Errno::ENXIO);
             }
             let mut wake_readers = Waiters::default();
@@ -133,9 +135,9 @@ impl PipeEnd {
                 s.write_epoch = s.write_epoch.wrapping_add(1);
                 wake_readers = mem::take(&mut s.readers);
             }
-            let missing_writer = (s.write_ends == 0).then_some(s.write_epoch);
+            let missing_writer = (named && s.write_ends == 0).then_some(s.write_epoch);
             let wait = if writer {
-                (s.read_ends == 0).then_some(s.read_epoch)
+                (named && s.read_ends == 0).then_some(s.read_epoch)
             } else {
                 missing_writer
             };
@@ -333,6 +335,15 @@ impl PipeEnd {
 }
 
 impl State {
+    /// The state of a pipe that is open, or a new one.
+    fn shared(slot: &mut Weak<Mutex<Self>>) -> Arc<Mutex<Self>> {
+        slot.upgrade().unwrap_or_else(|| {
+            let state = Arc::new(Mutex::new(Self::default()));
+            *slot = Arc::downgrade(&state);
+            state
+        })
+    }
+
     // Pipes publish edge notifications through these sequence counters.
     // The active and blocking paths must update them identically.
     fn consume(&mut self, len: usize, dst: Option<&mut [u8]>) -> KResult<usize> {
@@ -457,12 +468,16 @@ impl Drop for PipeEnd {
 }
 
 /// Both ends of an anonymous pipe share this inode. A FIFO uses that of its file.
-pub struct Node(Mutex<Metadata>);
+pub struct Node {
+    meta: Mutex<Metadata>,
+    // The open ends keep it alive.
+    state: Mutex<Weak<Mutex<State>>>,
+}
 
 impl Node {
-    pub fn new(inode: usize, uid: u32, gid: u32) -> Self {
+    pub fn new(inode: usize, uid: u32, gid: u32, end: &PipeEnd) -> Self {
         let time = Timestamp::default();
-        Self(Mutex::new(Metadata {
+        let meta = Metadata {
             dev: DEVICE_ID,
             inode,
             size: 0,
@@ -477,17 +492,21 @@ impl Node {
             uid,
             gid,
             rdev: 0,
-        }))
+        };
+        Self {
+            meta: Mutex::new(meta),
+            state: Mutex::new(Arc::downgrade(&end.state)),
+        }
     }
 }
 
 impl Inode for Node {
     fn metadata(&self) -> KResult<Metadata> {
-        Ok(self.0.lock().clone())
+        Ok(self.meta.lock().clone())
     }
 
     fn update(&self, change: Change<'_>) -> KResult<()> {
-        let mut meta = self.0.lock();
+        let mut meta = self.meta.lock();
         let patch = change.resolve(meta.permissions())?;
         patch.apply(&mut meta);
         Ok(())
